@@ -2342,6 +2342,68 @@ mod tests {
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
+    /// The reflections' lists have three numbers for each point: 24.9 million at 3840x2160 with a ray for each pixel, 95 MiB. Each is written and read
+    /// where it belongs, also behind number 2^24 and 64 MiB.
+    #[test]
+    #[ignore = "takes 200 MB of the card's memory"]
+    fn a_long_list_of_numbers_is_whole() {
+        const LONG: u32 = 3 * 3840 * 2160;
+        const WRITES: &str = "RWBuffer<float> of : register(u1);
+            [RootSignature(\"DescriptorTable(UAV(u1)), UAV(u0)\")] [numthreads(1024, 1, 1)] void main(uint3 at : SV_DispatchThreadID) { of[at.x] = asfloat(0x3f800000 + at.x); }";
+        const READS: &str = "Buffer<float> of : register(t0); RWByteAddressBuffer o : register(u0);
+            [RootSignature(\"DescriptorTable(SRV(t0)), UAV(u0)\")] [numthreads(1024, 1, 1)] void main(uint3 at : SV_DispatchThreadID) { o.Store(4 * at.x, asuint(of[at.x])); }";
+        let (Some(gpu), Some(writes), Some(reads)) =
+            (Gpu::get(), crate::render::pipelines::tests::compiled("cs_6_6", WRITES), crate::render::pipelines::tests::compiled("cs_6_6", READS))
+        else {
+            return;
+        };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space.clone(), textures, tables, Files::new(&gpu.device).expect("the books")).expect("views");
+        let bytes = 4 * u64::from(LONG);
+        let (list, out) = ((9u64 << 30) + 0x1_0000, (20u64 << 30) + 0x1_0000);
+        for at in [list, out] {
+            space.hold(at, bytes).expect("held");
+        }
+        v.described_buffer(70, &[42, 1, 0, 0, LONG, 0, 0, 0, 0, 0], true, list, &NOTHING, false);
+        v.described_buffer(71, &[42, 1, 0, 0, 0, 0, LONG, 0, 0, 0], false, list, &NOTHING, false);
+        let (window, _) = space.place(list).expect("a window");
+        // SAFETY: programs of ours with their own signatures; heaps, views and memory that live until the list has run.
+        unsafe {
+            let made = [&writes, &reads].map(|code| {
+                let signature: ID3D12RootSignature = gpu.device.CreateRootSignature(0, code).expect("a signature");
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(signature.clone())),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                };
+                let state: ID3D12PipelineState = gpu.device.CreateComputePipelineState(&desc).expect("a pipeline");
+                (signature, state)
+            });
+            gpu.run(|l| {
+                l.SetDescriptorHeaps(&v.heaps());
+                for ((signature, state), slot) in made.iter().zip([70, 71]) {
+                    l.SetComputeRootSignature(signature);
+                    l.SetPipelineState(state);
+                    l.SetComputeRootDescriptorTable(0, v.card(slot));
+                    l.SetComputeRootUnorderedAccessView(1, space.va(out));
+                    l.Dispatch(LONG.div_ceil(1024), 1, 1);
+                    let all = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+                    l.ResourceBarrier(&[all]);
+                }
+            });
+        }
+        let wrong = |from: &ID3D12Resource, at: u64| {
+            let read = gpu.read_buffer(from, at, bytes);
+            let wrong: Vec<usize> = read.as_chunks::<4>().0.iter().enumerate().filter(|(n, b)| u32::from_le_bytes(**b) != 0x3f80_0000 + *n as u32).map(|(n, _)| n).collect();
+            (wrong.len(), wrong.first().copied())
+        };
+        let (own, at) = space.place(out).expect("memory");
+        assert_eq!((wrong(window, space.place(list).expect("memory").1), wrong(own, at)), ((0, None), (0, None)), "written, then read");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
     /// Corners' positions begin on any four bytes of the game's buffers. A program reads two of them through each view.
     #[test]
     fn three_floats_are_read_wherever_they_begin() {
