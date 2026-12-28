@@ -53,7 +53,36 @@ LocalLight directLamp(float3 p, SurfaceHit h) {
     float best = 0, distance = 0, factor = 0;
     float3 dir = 0, energy = 0;
     uint number = 0;
+    // The title's light grid only establishes the frame-wide active set.
+    // These private cells are in the producer's camera space, including
+    // positions behind the trace camera. Outside, visit every lamp.
+    float3 location = (p-delta)/CELL_SIZE + 4;
+    bool useCell = header.y == 1 && all(location >= 0) && all(location < 8);
+    uint address = useCell ? cellAddress(uint3(clamp(location,0,7))) : 0;
+    uint word = 0, bits = 0;
+#ifdef PROOF_TRACE
+    float nextScore = 0, nextDistance = 0;
+    float3 nextDir = 0;
+    uint nextID = 0, tested = 0, missing = 0;
+#endif
     [loop] for (uint i = 0; i < header.x; ++i) {
+#ifdef PROOF_TRACE
+        // Check the conservative bound against *every* light in proof mode.
+        bool listed = true;
+        [branch] if (useCell) listed = (snapshot.Load(address+4*(i>>5)) & (1u<<(i&31))) != 0;
+        tested += uint(listed);
+#else
+        [branch] if (useCell) {
+            [loop] while (!bits && word < 8) {
+                bits = snapshot.Load(address+4*word);
+                ++word;
+            }
+            if (!bits) break;
+            i = (word-1)*32 + firstbitlow(bits);
+            bits &= bits-1;
+            if (i >= header.x) break;
+        }
+#endif
         uint at = LAMP_DATA + 64 + i*64;
         float4 lamp = asfloat(snapshot.Load4(at));
         float3 centre = lamp.xyz + delta - p;
@@ -63,6 +92,9 @@ LocalLight directLamp(float3 p, SurfaceHit h) {
         v += shape.xyz * clamp(-dot(v,shape.xyz),-shape.w,shape.w);
         float d2 = dot(v,v);
         if (!(d2>0.0001 && d2*lamp.w<1)) continue;
+#ifdef PROOF_TRACE
+        missing += uint(!listed);
+#endif
         float4 rgb = asfloat(snapshot.Load4(at+16));
         uint4 params = snapshot.Load4(at+32);
         float3 l = v * rsqrt(d2);
@@ -77,6 +109,12 @@ LocalLight directLamp(float3 p, SurfaceHit h) {
         gain *= profile * roomWeight(params.z,params.w,-centre);
         float score = dot(rgb.rgb*h.reflectance,float3(.2126,.7152,.0722))*gain;
         if (score > best || (score == best && params.z < (number & 255))) {
+#ifdef PROOF_TRACE
+            nextID = number & 255;
+            nextScore = best;
+            nextDir = dir;
+            nextDistance = distance;
+#endif
             dir=l;
             number=params.z | (type<<8);
             energy=rgb.rgb;
@@ -84,14 +122,39 @@ LocalLight directLamp(float3 p, SurfaceHit h) {
             best=score;
             factor=gain;
         }
+#ifdef PROOF_TRACE
+        else if (score > nextScore || (score == nextScore && params.z < nextID)) {
+            nextID = params.z;
+            nextScore = score;
+            nextDir = l;
+            nextDistance = sqrt(d2);
+        }
+#endif
     }
-    if (!(best>0 && isfinite(best))) return result;
 #ifdef PROOF_TRACE
     uint ignored;
+    snapshot.InterlockedAdd(CELL_STATS,1,ignored);
+    if (useCell) snapshot.InterlockedAdd(CELL_STATS+4,1,ignored);
+    snapshot.InterlockedAdd(CELL_STATS+8,header.x,ignored);
+    snapshot.InterlockedAdd(CELL_STATS+12,tested,ignored);
+    if (missing) snapshot.InterlockedAdd(CELL_STATS+16,missing,ignored);
+#endif
+    if (!(best>0 && isfinite(best))) return result;
+#ifdef PROOF_TRACE
     snapshot.InterlockedAdd(LAMP_STATS+36,1,ignored);
 #endif
     RayDesc shadow={p + h.geometric*0.012,0.004,dir,max(distance-0.35,0.01)};
-    if (viptSkyBlocked(scene,shadow) || viptSkyBlocked(scene1,shadow)) return result;
+    if (viptSkyBlocked(scene,shadow) || viptSkyBlocked(scene1,shadow)) {
+#ifdef PROOF_TRACE
+        if (nextScore > 0) {
+            snapshot.InterlockedAdd(CELL_STATS+24,1,ignored);
+            RayDesc other={shadow.Origin,shadow.TMin,nextDir,max(nextDistance-0.35,0.01)};
+            if (!viptSkyBlocked(scene,other) && !viptSkyBlocked(scene1,other))
+                snapshot.InterlockedAdd(CELL_STATS+20,1,ignored);
+        }
+#endif
+        return result;
+    }
     float3 contribution = h.reflectance * energy * factor;
     if (!viptSkyFinite(contribution)) return result;
     result.value = contribution;

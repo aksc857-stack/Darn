@@ -370,7 +370,7 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     let mut pass = passes::Pass::with_buffers(device, code, 24, 7, 2, [3, 2]).unwrap();
     let start = secondary::MEASURED / 4;
     let lamp = start + 32768 * 4 + 16400 / 4;
-    let mut header = vec![0u32; lamp + 16 + 248 * 64];
+    let mut header = vec![0u32; lamp + 16 + 248 * 64 + 512 * 8];
     header[lamp + 8] = 1;
     header[lamp + 16..lamp + 20].copy_from_slice(&[-3., 0., 0., 0.01].map(f32::to_bits));
     header[lamp + 20..lamp + 24].copy_from_slice(&[8., 16., 4., 1.].map(f32::to_bits));
@@ -381,6 +381,7 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     #[derive(Clone, Copy)]
     enum Emitter {
         Point,
+        Cells(bool),
         Tube,
         Spot(f32),
         Room(bool),
@@ -392,12 +393,22 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
         let place = |top| r.beside(top).unwrap() as u32;
         gpu.write_buffer(&gate, 0, &words(&[valid, 42, 43, 0, place(left), place(right), 1, 1]));
         header[lamp + 8] = 1;
+        header[lamp + 9] = 0;
         header[lamp + 10] = 0;
         header[lamp + 17] = 0;
         header[lamp + 27..lamp + 32].fill(0);
         let bounds = lamp + 16 + 248 * 16;
         match source.get() {
             Emitter::Point => (),
+            Emitter::Cells(included) => {
+                // A compact index in the last mask word. Other lamps have zero range.
+                header[lamp + 8] = 248;
+                header[lamp + 9] = 1;
+                header.copy_within(lamp + 16..lamp + 32, lamp + 16 + 247 * 16);
+                for mask in header[lamp + 16 + 248 * 64..].chunks_exact_mut(8) {
+                    mask[7] = u32::from(included) << 23;
+                }
+            }
             Emitter::Tube => {
                 // Centre offset by 1.5 along Y. The closest point is the same as the point light.
                 header[lamp + 17] = 1.5f32.to_bits();
@@ -537,6 +548,10 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
         assert!((point[i] - factor * power).abs() < 1e-5);
     }
     assert_eq!(trace([a, blocker], 102, 0, 1, 0, sun), [0.; 4]);
+    source.set(Emitter::Cells(true));
+    assert_eq!(trace([a, b], 102, 0, 1, 0, sun), point);
+    source.set(Emitter::Cells(false));
+    assert_eq!(trace([a, b], 102, 0, 1, 0, sun), [0.; 4]);
     source.set(Emitter::Tube);
     assert_eq!(trace([a, b], 102, 0, 1, 0, sun), point);
     assert_eq!(trace([blocker, a], 102, 0, 1, 0, sun), [0.; 4]);

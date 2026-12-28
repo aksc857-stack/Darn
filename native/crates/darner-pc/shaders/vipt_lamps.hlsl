@@ -13,6 +13,10 @@ Buffer<float4> grid : register(t1);
 [RootSignature("RootConstants(num32BitConstants=4,b0), UAV(u0), SRV(t0), DescriptorTable(SRV(t1,numDescriptors=1,flags=DESCRIPTORS_VOLATILE | DATA_VOLATILE))")]
 [numthreads(64,1,1)]
 void main(uint i : SV_DispatchThreadID) {
+    if (params.y && i<512) {
+        capture.Store4(CELLS+i*32,0);
+        capture.Store4(CELLS+i*32+16,0);
+    }
     uint n = min(frameData.Load(params.x + 1772),64u);
     uint cells = 6*n*n*n;
     uint elements;
@@ -42,6 +46,7 @@ cbuffer Camera : register(b1) { float4 viewRows[13]; };
 [numthreads(64,1,1)]
 void main(uint i : SV_DispatchThreadID) {
     if (!i) {
+        capture.Store(LAMP_DATA+36,(params.w>>20)&1);
         capture.Store2(LAMP_DATA+40,capture.Load2(0));
         capture.Store3(LAMP_DATA+48,asuint(-viewRows[12].xyz));
     }
@@ -112,6 +117,18 @@ void main(uint i : SV_DispatchThreadID) {
     capture.Store4(dest+16,asuint(float4(rgb,radius*radius)));
     capture.Store4(dest+32,uint4(asuint(fade),i,type | (count<<8) | (uint(invert)<<16)));
     capture.Store4(dest+48,asuint(shape));
+    if (params.w & (1u<<20)) {
+        // Bound by the entire influence sphere, extended along a tube.
+        // Clipping and attenuation stay in the exact per-hit evaluation.
+        float3 extent = (1.001 * rsqrt(inv) + 0.001) + abs(shape.xyz)*shape.w;
+        float3 cell = asfloat(pos.xyz)/CELL_SIZE + 4;
+        int3 lo = int3(floor(clamp(cell-extent/CELL_SIZE,0,8)));
+        int3 hi = int3(floor(clamp(cell+extent/CELL_SIZE,-1,7)));
+        [loop] for (int z=lo.z; z<=hi.z; ++z)
+        [loop] for (int y=lo.y; y<=hi.y; ++y)
+        [loop] for (int x=lo.x; x<=hi.x; ++x)
+            capture.InterlockedOr(cellAddress(uint3(x,y,z))+4*(index>>5),1u<<(index&31));
+    }
     if (measure) capture.InterlockedAdd(LAMP_STATS+32,1,ignored);
 }
 #endif

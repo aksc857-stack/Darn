@@ -18,6 +18,8 @@ vipt-probe = []
 # DARNER_VIPT_GI=materials uses matched raster albedo on later hits.
 # DARNER_VIPT_GI=sky also lights verified continuation misses.
 # DARNER_VIPT_GI=lights adds one visible local light at the first hit.
+# DARNER_VIPT_GI=cells tests a conservative spatial filter for the same
+# local lights, with full traversal outside the grid. Both require depth >= 2.
 # DARNER_VIPT_SAMPLES=4 opts into four stratified screen samples on rough
 # receivers in secondary mode. The normal shader uses one.
 vipt = ["vipt-probe"]

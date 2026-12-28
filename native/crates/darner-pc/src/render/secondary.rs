@@ -15,6 +15,7 @@ const MAX_RECORDS: u32 = 32768;
 const SKY_CAPTURE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SKY_CAPTURE.dxil"));
 const LIGHT_MASK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_LIGHT_MASK.dxil"));
 const LIGHT_COPY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_LIGHT_COPY.dxil"));
+const CELL_BYTES: u64 = 512 * 32;
 const LAMP_BYTES: u64 = 64 + 248 * (64 + 192);
 const SKY_BYTES: u64 = 16 + 32 * 32 * 16;
 // 64 header words followed by the two colors of the 25 pixels affected
@@ -25,7 +26,7 @@ const PROOF: usize = 256 + 25 * 32;
 const MAX_DEPTH: usize = 8;
 // Matches MAX_COMPARE in vipt_frame.hlsli. The optional list never crosses the fence to the CPU.
 pub(super) const MAX_COMPARE: u32 = 262144;
-pub(super) const COMPARE_START: u64 = MEASURED as u64 + MAX_RECORDS as u64 * 16 + SKY_BYTES + LAMP_BYTES;
+pub(super) const COMPARE_START: u64 = MEASURED as u64 + MAX_RECORDS as u64 * 16 + SKY_BYTES + LAMP_BYTES + CELL_BYTES;
 const PATH_BYTES: usize = 256;
 const SEGMENT_WORDS: usize = PATH_BYTES / 4;
 const PATH_END: usize = PROOF + (MAX_DEPTH - 1) * PATH_BYTES;
@@ -166,7 +167,7 @@ impl Slot {
         } else {
             None
         };
-        let lamps = if sky.is_some() && gi == 3 {
+        let lamps = if sky.is_some() && gi >= 3 {
             match (Kernel::new(device, LIGHT_MASK), Kernel::new(device, LIGHT_COPY)) {
                 (Ok(mask), Ok(copy)) => Some([mask, copy]),
                 _ => {
@@ -181,7 +182,14 @@ impl Slot {
         let bytes = if extra != 0 {
             COMPARE_START + extra
         } else {
-            MEASURED as u64 + records + if sky.is_some() { SKY_BYTES } else { 0 } + if lamps.is_some() { LAMP_BYTES } else { 0 }
+            MEASURED as u64
+                + records
+                + if sky.is_some() { SKY_BYTES } else { 0 }
+                + if lamps.is_some() {
+                    LAMP_BYTES + if gi == 4 { CELL_BYTES } else { 0 }
+                } else {
+                    0
+                }
         };
         let data = rays::own_buffer(device, bytes)?;
         let measurement = if let Some(witness) = witness {
@@ -456,8 +464,13 @@ impl Hold {
                     self.frame,
                     &metrics[7..21]
                 );
+                tracing::info!(
+                    "VIPT selection frame={} hits/in_grid/full/tested/range_missing/visible_second/second_tested={:?}",
+                    self.frame,
+                    &metrics[21..28]
+                );
             }
-            for (id, counts) in metrics.chunks_exact(7).enumerate().skip(3) {
+            for (id, counts) in metrics.chunks_exact(7).enumerate().skip(4) {
                 if counts[0] != 0 || counts[6] != 0 {
                     let _ = write!(rows, " {id}={counts:?}");
                 }
@@ -826,12 +839,13 @@ impl State {
             (1.., Ok("materials")) => 1,
             (1.., Ok("sky")) => 2,
             (1.., Ok("lights")) => 3,
+            (1.., Ok("cells")) => 4,
             _ => 0,
         };
         let witness = std::env::var_os("DARNER_VIPT_WITNESS").filter(|p| !p.is_empty()).map(|file| {
             Arc::new(Witness {
                 steps,
-                gi,
+                gi: gi.min(3),
                 file: file.into(),
                 writer: Mutex::default(),
             })
@@ -913,7 +927,7 @@ impl State {
                 r.rays.pool(),
             ]
         };
-        let mut gi = self.gi;
+        let mut gi = self.gi.min(3);
         if gi == 3 && (a.slot.lamps.is_none() || !a.slot.set_eye(eye)) {
             gi = 2;
         }
@@ -1153,6 +1167,7 @@ impl Recorder {
                 self.sets[0].anew(0);
                 p.colors = true;
             } else {
+                let cells = u32::from(state.gi == 4);
                 let Some(p) = state.pending.as_mut().filter(|p| p.frame == frame && p.list == self.number) else {
                     return;
                 };
@@ -1204,11 +1219,14 @@ impl Recorder {
                 {
                     let ptr = start + u64::from(offset) * (r.views.card(1).ptr - r.views.card(0).ptr);
                     self.mark(0x5649_5054_0000_0006, || "VIPT lamps".into());
-                    mask.set(list, &p.slot, [t, 0, 0, 0]);
+                    mask.set(list, &p.slot, [t, cells, 0, 0]);
                     list.SetComputeRootShaderResourceView(2, time);
                     list.SetComputeRootDescriptorTable(3, D3D12_GPU_DESCRIPTOR_HANDLE { ptr });
                     list.Dispatch(64, 1, 1);
-                    let limits = (bytes / 512).min(248) | ((len / 16).min(512) << 8) | (u32::from(p.slot.measurement.is_some()) << 31);
+                    let limits = (bytes / 512).min(248)
+                        | ((len / 16).min(512) << 8)
+                        | (cells << 20)
+                        | (u32::from(p.slot.measurement.is_some()) << 31);
                     copy.set(list, &p.slot, [a, b, t, limits]);
                     list.SetComputeRootShaderResourceView(2, from);
                     list.SetComputeRootShaderResourceView(3, colors);

@@ -17,7 +17,13 @@ static const uint SKY_DATA = MATERIAL_IDS + 32768 * 16;
 static const uint LAMP_DATA = SKY_DATA + 16400;
 static const uint LAMP_COUNT = 248;
 static const uint LAMP_BYTES = 64 + LAMP_COUNT * (64 + 192);
-uint compareRow(uint index) { return LAMP_DATA + LAMP_BYTES + index*16; }
+// Optional, camera-relative. Each 8 m cube holds every overlapping
+// lamp (8 words for up to 248 compact indices), without truncation.
+static const uint CELLS = LAMP_DATA + LAMP_BYTES;
+static const uint CELL_STATS = METRICS + 3*28;
+static const float CELL_SIZE = 8;
+uint cellAddress(uint3 p) { return CELLS + 32*(p.x + 8*p.y + 64*p.z); }
+uint compareRow(uint index) { return CELLS + 512*32 + index*16; }
 uint3 packedRGB(float3 a, float3 b) { return f32tof16(a) | (f32tof16(b) << 16); }
 float3 firstRGB(uint3 packed) { return f16tof32(packed & 65535); }
 float3 secondRGB(uint3 packed) { return f16tof32(packed >> 16); }
