@@ -538,8 +538,12 @@ PathTracer::Surface Bridge::loadSurface(
                 bool isStrandHair = (mat.matId == 6u);
                 float3 smoothRefN = isStrandHair ? mat.hairHeadNormalW : mat.normalW;
                 float mismatch = hasTriVerts ? (1.0f - saturate(dot(smoothRefN, faceN))) : 0.0f;
+                // BUG-28: Keep hard-surface close furniture/prop lifts compact (`2.5-12 mm` within 6 m)
+                // so slatted wooden chairs & small architectural crevices aren't pushed `2.5 cm` out of
+                // `1.5 cm` gaps, while preserving full curved-skin (`matId == 29`) terminator lift!
+                bool closeHardProp = !isCurvedSkin && !isStrandHair && (gbufDist < 6.0f);
                 float minViewMargin = (min(dot(smoothRefN, V), hasTriVerts ? dot(faceN, V) : 1.0f) < 0.25f)
-                    ? clamp(gbufDist * 0.0015f, 0.008f, 0.022f)
+                    ? (closeHardProp ? clamp(gbufDist * 0.0008f, 0.0025f, 0.012f) : clamp(gbufDist * 0.0015f, 0.008f, 0.022f))
                     : 0.0f;
                 float mismatchThresh = isCurvedSkin ? 0.005f : 0.02f;
                 if (isStrandHair)
@@ -555,7 +559,10 @@ PathTracer::Surface Bridge::loadSurface(
                 else if (mismatch > mismatchThresh || minViewMargin > 0.0f)
                 {
                     float liftWeight = smoothstep(mismatchThresh, isCurvedSkin ? 0.24f : 0.40f, mismatch);
-                    float foldPush = max(clamp(gbufDist * 0.0022f, 0.006f, 0.028f) * liftWeight, minViewMargin);
+                    float maxLift = closeHardProp
+                        ? clamp(gbufDist * 0.0012f, 0.0025f, 0.014f)
+                        : clamp(gbufDist * 0.0022f, 0.006f, 0.028f);
+                    float foldPush = max(maxLift * liftWeight, minViewMargin);
                     float3 outerBase = (hitT < gbufDist) ? posW : gbufPosW;
                     float3 liftDir = normalize(V + (isCurvedSkin ? smoothRefN : faceN) * saturate(dot(faceN, V)));
                     posW = outerBase + liftDir * foldPush;
@@ -680,7 +687,8 @@ PathTracer::Surface Bridge::loadSurface(
             mat,
             sampledTex,
             rejectMask,
-            !frontFacing);
+            !frontFacing,
+            InstanceID());
 #if DARNER_ENABLE_FORENSIC_PROBE
         if (enableMatAudit)
         {

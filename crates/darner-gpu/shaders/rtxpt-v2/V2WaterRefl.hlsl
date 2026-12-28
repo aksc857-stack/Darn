@@ -969,7 +969,7 @@ inline void TraceWaterRadianceSample(
             RageDecodeSecondarySurface(
                 wInstIdx, wGeomIdx, wPrimIdx, wBary, wObjToW, oReflDir,
                 wHasVerts, wt0, wt1, wt2, wFaceN, wRouteIdx, wMip, true,
-                wMat, wSampled, wReject, wIsBackFace);
+                wMat, wSampled, wReject, wIsBackFace, rq.CommittedInstanceID());
 
             float3 wLit = wMat.emissive;
             if (Bridge::HasEnvMap())
@@ -1135,7 +1135,8 @@ inline void TraceWaterRadianceSample(
             secMat,
             sampledTex,
             rejectMask,
-            isBackFace);
+            isBackFace,
+            rq.CommittedInstanceID());
         float3 albedo = secMat.diffuse;
         float3 shadeN = secMat.normalW;
         float sharcBlend = (!clampHorizon && ((g_MiniConst.params2.z & 524288u) != 0u) && g_Const.ptConsts.sharc.EntriesNum > 0)
@@ -1454,7 +1455,7 @@ inline void TraceWaterRadianceSample(
                 RageDecodeSecondarySurface(
                     b2Inst, b2Geom, b2Prim, b2Bary, b2O2W, giDir,
                     b2HasV, b2W0, b2W1, b2W2, b2FaceN, b2Route, 3.0f, false,
-                    b2Mat, b2Tex, b2Rej, !rq.CommittedTriangleFrontFace());
+                    b2Mat, b2Tex, b2Rej, !rq.CommittedTriangleFrontFace(), rq.CommittedInstanceID());
                 bool gotB2Sharc = false;
                 if (!isRefMode && hasSharcActive)
                 {

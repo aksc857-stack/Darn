@@ -1208,7 +1208,8 @@ inline void RageDecodeSecondarySurface(
     out RageDecodedMaterial mat,
     out bool outSampledTex,
     out uint outRejectMask,
-    bool isBackFace = false)
+    bool isBackFace = false,
+    uint instanceID = 0u)
 {
     const float3 V = -rayDir;
     const uint routeBase = routeIdx * 116u;
@@ -1473,9 +1474,10 @@ inline void RageDecodeSecondarySurface(
     // 2-layer terrain decode via `t_RageMatHeap[R[+0x40] + 0..28]`:
     //   +0=L0 PRM (UV0), +4=L0 Diffuse (UV0), +20=L1 PRM (UV1), +28=L1 Diffuse (UV1)
     // blended by barycentric-interpolated `vb[+48]` (`+0x30`) `.g / 255.0`!
-    // NOTE: Must gate on `layeredKind == 0u` so `standard_uber_{2,4,8}lyr*` (`schema_kind == 2`,
-    // `layeredKind == 5..6`) does NOT collide with `terrain_lod_2lyr` offsets!
-    if (schemaKind == 2u && layeredKind == 0u && hasUv && heapLim > 1024u)
+    // NOTE: Must gate on `layeredKind == 0u` AND non-cutout/non-foliage (`!hasCutoff && (word0 & 0x100) == 0
+    // && (instanceID & 0x800000) == 0`) so `standard_uber_{2,4,8}lyr*` and `schema_kind == 2` bushes/shrubs
+    // (BUG-32) do NOT collide with `terrain_lod_2lyr` hardcoded `+0/+4/+20/+28` offsets!
+    if (schemaKind == 2u && layeredKind == 0u && !hasCutoff && (word0 & 0x100u) == 0u && (instanceID & 0x800000u) == 0u && hasUv && heapLim > 1024u)
     {
         uint matHeapBytes = 0u;
         t_RageMatHeap.GetDimensions(matHeapBytes);
@@ -1975,7 +1977,9 @@ inline void RageDecodeSecondarySurface(
     }
 
     // Sidecar PBR detail (`BumpTex`, `SpecularTex` PRM, `EmissiveTex`) on sharp/reflection hits.
-    bool isFoliage = !isPedEntity && !isPedHair && !hasStudioPed && !hasPedTint && hasCutoff;
+    // BUG-32: Include hardware foliage bit 23 (`instanceID & 0x800000u`) so bushes/shrubs with
+    // `rawCutoff == 0` still receive soft foliage roughness & translucency instead of plastic defaults.
+    bool isFoliage = !isPedEntity && !isPedHair && !hasStudioPed && !hasPedTint && (hasCutoff || ((instanceID & 0x800000u) != 0u));
     if (hasSidecar && hasUv && !resolvedLayeredGround)
     {
         if (wantDetail && hasTriVerts && sidecar.bumpSrv >= 16u && sidecar.bumpSrv < heapLim)

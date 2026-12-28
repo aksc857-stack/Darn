@@ -157,12 +157,16 @@ void main(uint3 tid : SV_DispatchThreadID)
     }
 
     // Shadow-only cards (`0x1A00`) are rejected by primary/scatter (`0x3DA00`) and accepted by shadows (`0x3C000`).
+    // BUG-32: Alpha-tested cutout meshes (`word0 & 0x100`) without an explicit `rawCutoff` or foliage bit 23
+    // must NEVER bake to `OMM_SPECIAL_OPAQUE` (which turns cutout bush leaf cards into solid opaque boxes!);
+    // keep them `OMM_SPECIAL_UNKNOWN_OPAQUE` so hardware AnyHit evaluates their alpha cutout cleanly.
     bool shadowOnlyCard = hasExplicitCutoff && ((word0 & 0x1A00u) != 0u);
+    bool isCutoutBucket = ((word0 & 0x100u) != 0u);
     // Match `RageGeometry.hlsli:170`: exact 0.15 foliage default cutoff.
     float cutoff = hasExplicitCutoff ? rawCutoff : (((g_InstanceId & 0x800000u) != 0u) ? 0.15f : 0.0f);
     if (!(cutoff > 0.0f))
     {
-        u_OmmIndex.Store(ommIdx * 4u, shadowOnlyCard ? OMM_SPECIAL_UNKNOWN_OPAQUE : OMM_SPECIAL_OPAQUE);
+        u_OmmIndex.Store(ommIdx * 4u, (shadowOnlyCard || isCutoutBucket) ? OMM_SPECIAL_UNKNOWN_OPAQUE : OMM_SPECIAL_OPAQUE);
         return;
     }
 

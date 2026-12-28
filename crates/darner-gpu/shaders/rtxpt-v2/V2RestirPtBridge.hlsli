@@ -795,7 +795,8 @@ inline RAB_Surface PtBuildHitSurface(RAB_RayPayload rp, float3 rayOrigin, float3
             mat,
             sampledTex,
             rejectMask,
-            rp.frontFace == 0u);
+            rp.frontFace == 0u,
+            rp.instanceID);
     }
     outEmissive = mat.emissive;
 

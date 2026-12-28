@@ -1153,6 +1153,9 @@ static BVH_CLUTTER_GET_DRAWABLE_FN: AtomicUsize = AtomicUsize::new(0);
 static BVH_CLUTTER_RT_SHADER_IDX_FN: AtomicUsize = AtomicUsize::new(0);
 static BVH_CLUTTER_PROMOTED_MODELS: AtomicU64 = AtomicU64::new(0);
 static BVH_CLUTTER_PROMOTED_ENTITIES: AtomicU64 = AtomicU64::new(0);
+static BVH_CLUTTER_CALLS: AtomicU64 = AtomicU64::new(0);
+static BVH_CLUTTER_RAD_OK: AtomicU64 = AtomicU64::new(0);
+static BVH_CLUTTER_MASK_OK: AtomicU64 = AtomicU64::new(0);
 /// Live squared-distance threshold (IEEE-754 non-negative `f32` bits) for bypassing `rt_scene_collect`'s
 /// `5m x 5m` winner-take-all grid eviction (`0x32635FF`). Updated every frame on the BVH render thread:
 /// `0` in vanilla Stock (never bypasses), `15.0^2` outdoors in PT, `1e12` indoors in PT.
@@ -1185,7 +1188,9 @@ extern "system" fn clutter_init_rt_flags_detour(model_info: *mut u8) {
     type Orig = extern "system" fn(*mut u8);
     // SAFETY: `BVH_CLUTTER_INIT_RT_ORIG` stores the verified `0x52EC7A0` detour trampoline.
     let original: Orig = unsafe { std::mem::transmute(BVH_CLUTTER_INIT_RT_ORIG.load(Ordering::Acquire)) };
+    let mut any_promoted_model = false;
     if BVH_CLUTTER_PROMOTE_ENABLED.load(Ordering::Relaxed) && !model_info.is_null() {
+        BVH_CLUTTER_CALLS.fetch_add(1, Ordering::Relaxed);
         let get_drawable_addr = BVH_CLUTTER_GET_DRAWABLE_FN.load(Ordering::Relaxed);
         let rt_shader_idx_addr = BVH_CLUTTER_RT_SHADER_IDX_FN.load(Ordering::Relaxed);
         if get_drawable_addr != 0 && rt_shader_idx_addr != 0 {
@@ -1197,6 +1202,7 @@ extern "system" fn clutter_init_rt_flags_detour(model_info: *mut u8) {
                 let radius = model_info.add(0x2C).cast::<f32>().read();
                 let kind_bits = model_info.add(0x99).read() & 7;
                 if radius.is_finite() && (0.005..=3.0).contains(&radius) && kind_bits != 4 {
+                    BVH_CLUTTER_RAD_OK.fetch_add(1, Ordering::Relaxed);
                     type GetDrawable = extern "system" fn(*mut u8) -> *mut u8;
                     type GetRtShaderIdx = extern "system" fn(u32) -> u32;
                     let get_drawable: GetDrawable = std::mem::transmute(get_drawable_addr);
@@ -1208,6 +1214,7 @@ extern "system" fn clutter_init_rt_flags_detour(model_info: *mut u8) {
                         // (reject decal/alpha-blend/water buckets `0x0006`).
                         let is_opaque_or_cutout = (lod0_mask & 0x0009) != 0;
                         if (lod0_mask & 0x2000) == 0 && is_opaque_or_cutout {
+                            BVH_CLUTTER_MASK_OK.fetch_add(1, Ordering::Relaxed);
                             let lod0 = drawable.add(0x50).cast::<*const u8>().read();
                             let shader_group = drawable.add(0x10).cast::<*const u8>().read();
                             if !lod0.is_null() && !shader_group.is_null() {
@@ -1266,6 +1273,7 @@ extern "system" fn clutter_init_rt_flags_detour(model_info: *mut u8) {
                                         }
                                     }
                                     if any_promoted {
+                                        any_promoted_model = true;
                                         drawable.add(0x80).cast::<u32>().write(lod0_mask | 0x2000);
                                         let mi_mask = model_info.add(0x94).cast::<u32>().read();
                                         model_info.add(0x94).cast::<u32>().write(mi_mask | 0x2000);
@@ -1289,6 +1297,17 @@ extern "system" fn clutter_init_rt_flags_detour(model_info: *mut u8) {
         }
     }
     original(model_info);
+    // BUG-26: Re-assert `mi+0xBA` bit 7 & `mi+0x94` bit 0x2000 AFTER `original(model_info)` in case
+    // `0x52EC854` cleared RT flags based on asset metadata flags.
+    if any_promoted_model && !model_info.is_null() {
+        // SAFETY: `model_info` was just validated non-null and initialized by `original(model_info)`.
+        unsafe {
+            let mi_mask = model_info.add(0x94).cast::<u32>().read();
+            model_info.add(0x94).cast::<u32>().write(mi_mask | 0x2000);
+            let mi_ba = model_info.add(0xBA).read();
+            model_info.add(0xBA).write(mi_ba | 0x80);
+        }
+    }
 }
 
 /// Preserves `CEntity+0x98` bit 7 (`0x0080` = `VIS_PHASE_MASK_RAYTRACING`) for small RT-capable props
@@ -1541,8 +1560,10 @@ extern "system" fn bvh_scene_apply_detour(quality: u32) {
             cfg.add(0x3C).cast::<f32>().write(int_cull.min(0.15));
         }
     }
+    // BUG-28: Match retail Tier-4 static prop LOD distances (`2.5x` * `[4,8,12,16]` = `[10,20,30,40]`)
+    // and raise `high_lod_cap` (`128 -> 256`) so foreground slatted wooden chairs & deck props stay LOD0!
     if let Some(lod_scale) = parse_bvh_f32_env("DARNER_BVH_LOD_SCALE", 0.25, 8.0)
-        .or_else(|| unified.then_some(1.8))
+        .or_else(|| unified.then_some(2.5))
     {
         // SAFETY: offsets +0x90, +0xB0, +0xC0 hold three 4-float LOD distance tables.
         for base_off in [0x90usize, 0xB0, 0xC0] {
@@ -1554,7 +1575,7 @@ extern "system" fn bvh_scene_apply_detour(quality: u32) {
         }
     }
     if let Some(cap) = parse_bvh_u32_env("DARNER_BVH_HIGH_LOD_CAP", 1, 4096)
-        .or_else(|| unified.then_some(128))
+        .or_else(|| unified.then_some(256))
     {
         // SAFETY: offsets +0x70 and +0x80 hold the per-scene high-LOD entity caps (Stock Tier 2 is only 8).
         unsafe {
@@ -1568,9 +1589,12 @@ extern "system" fn bvh_scene_apply_detour(quality: u32) {
         // SAFETY: offset +0x74 holds the primary BVH range in metres.
         unsafe { cfg.add(0x74).cast::<f32>().write(range_m) };
     }
+    // BUG-23: Enable retail Tier-4 native GPU wind-animated foliage RT BLASes (`cfg+0x44=1`, `cfg+0x48=48m`,
+    // `ALLOW_UPDATE` + `g_dynSkinQueue`, `InstanceMask=0x60`) so tree/palm/bush shadows sway live with wind!
+    // Auto-reverts to vanilla Stock (`wind_m=0`) via `BVH_CFG_SNAPSHOTS` on Stock mode switch.
     if let Some(wind_m) = parse_bvh_f32_env("DARNER_BVH_WIND_FOLIAGE_M", 0.0, 256.0)
         .or_else(|| parse_bvh_f32_env("DARNER_BVH_DYN_BLAS_M", 0.0, 512.0))
-        .or_else(|| unified.then_some(0.0))
+        .or_else(|| unified.then_some(24.0))
     {
         BVH_WIND_FOLIAGE_M_BITS.store(wind_m.to_bits(), Ordering::Release);
         // SAFETY: Retail Tier 4 PC-Max (`0x145C137B0` / `0x143269CD0`): `+0x44` enables wind-animated
@@ -1582,7 +1606,7 @@ extern "system" fn bvh_scene_apply_detour(quality: u32) {
     }
     if let Some(grass_m) = parse_bvh_f32_env("DARNER_BVH_GRASS_M", 0.0, 128.0)
         .or_else(|| parse_bvh_f32_env("DARNER_BVH_DETAIL_M", 0.0, 256.0))
-        .or_else(|| unified.then_some(48.0))
+        .or_else(|| unified.then_some(24.0))
     {
         BVH_GRASS_M_BITS.store(grass_m.to_bits(), Ordering::Release);
         // SAFETY: Retail Tier 4 PC-Max (`0x140A1EDD1` `scanDesc+0x790` & `0x143268480` `rt_grass_batch_collect`):
@@ -1610,8 +1634,11 @@ extern "system" fn bvh_scene_apply_detour(quality: u32) {
         }
     }
     if unified {
-        let out_batch_deg = parse_bvh_f32_env("DARNER_BVH_OUTDOOR_BATCH_DEG", 0.15, 5.0).unwrap_or(1.25);
-        let out_prop_deg = parse_bvh_f32_env("DARNER_BVH_OUTDOOR_PROP_DEG", 0.15, 5.0).unwrap_or(1.35);
+        // BUG-26: Relax outdoor angular cull (`1.25/1.35 -> 0.55/0.65 deg`, which GTA VI multiplies by
+        // live timecycle ~1.5-2x) so potted plants, deck props, bushes & 3D leaf clusters enter `SceneBVH`
+        // while staying safely below the 8192 TLAS/attribute capacity. Auto-reverts on Stock!
+        let out_batch_deg = parse_bvh_f32_env("DARNER_BVH_OUTDOOR_BATCH_DEG", 0.15, 5.0).unwrap_or(0.85);
+        let out_prop_deg = parse_bvh_f32_env("DARNER_BVH_OUTDOOR_PROP_DEG", 0.15, 5.0).unwrap_or(0.80);
         BVH_OUTDOOR_BATCH_DEG_BITS.store(out_batch_deg.to_bits(), Ordering::Release);
         BVH_OUTDOOR_PROP_DEG_BITS.store(out_prop_deg.to_bits(), Ordering::Release);
         // SAFETY: `cfg + 0x28` (slot 10 = `CEntityBatch` ferns/bushes/weeds) & `cfg + 0x30` (slot 12 = small props).
@@ -1670,6 +1697,7 @@ extern "system" fn bvh_scene_apply_detour(quality: u32) {
         grid_cell_m = grid_cur,
         range_m,
         high_lod_cap,
+        wind_m = f32::from_bits(BVH_WIND_FOLIAGE_M_BITS.load(Ordering::Relaxed)),
         pass1_glass = bucket4,
         prebuilt = prebuilt_cur,
         impostor_cull_deg = imp_cur,
@@ -1907,6 +1935,9 @@ extern "system" fn bvh_scene_collect_detour(scene: *mut u8) {
                             cloth_entities = BVH_CLOTH_ADDED.load(Ordering::Relaxed),
                             clutter_models = BVH_CLUTTER_PROMOTED_MODELS.load(Ordering::Relaxed),
                             clutter_entities = BVH_CLUTTER_PROMOTED_ENTITIES.load(Ordering::Relaxed),
+                            clutter_calls = BVH_CLUTTER_CALLS.load(Ordering::Relaxed),
+                            clutter_rad_ok = BVH_CLUTTER_RAD_OK.load(Ordering::Relaxed),
+                            clutter_mask_ok = BVH_CLUTTER_MASK_OK.load(Ordering::Relaxed),
                             "hook: live SceneBVH render config overridden (0x3261FD0)"
                         );
                     }
