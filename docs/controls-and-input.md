@@ -138,6 +138,8 @@ Every row applies at once and is kept in `controls.ini`; the defaults (100%, all
 
   In Native a passenger (in a taxi, say) feels only crashes and landings. A bicycle, a boat and an aircraft have no gear shifts there, and a speed that sways a little is no new shift.
 
+A controller lies still while the keyboard and mouse are in use, from a second after its own last press, and vibrates again at its next one.
+
 The game's own rumble cannot be split by situation: it reaches Darner only as motor levels, with nothing saying what caused them. `DARNER_IMPULSE_TRIGGERS=0` still turns the impulse triggers off entirely.
 
 ```ini
