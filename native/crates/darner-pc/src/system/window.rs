@@ -275,6 +275,14 @@ fn below_its_rate(now: u32, most: u32) -> Option<String> {
     (now > 1 && most > now + 1).then(|| format!("window: this screen runs at {now} Hz and has {most} Hz at this size: Windows' settings, System, Display, Advanced display"))
 }
 
+/// The screen the window is on, as Windows calls it; empty before there is one.
+static SCREEN_NAME: Mutex<String> = Mutex::new(String::new());
+
+/// [`SCREEN_NAME`].
+pub(crate) fn screen_name() -> String {
+    lock(&SCREEN_NAME).clone()
+}
+
 /// Says in the log which screen the window is on and how that runs, if it is not as was said last.
 fn says_screen(window: HWND) {
     static SAID: Mutex<String> = Mutex::new(String::new());
@@ -295,6 +303,7 @@ fn says_screen(window: HWND) {
     /// (Windows' own name for it.)
     const MAIN: u32 = 1;
     let name = String::from_utf16_lossy(&info.szDevice).trim_end_matches('\0').to_owned();
+    lock(&SCREEN_NAME).clone_from(&name);
     let ([w, h], r) = (size(&at), info.monitorInfo.rcMonitor);
     let line = format!(
         "window: {w}x{h} at {},{} on the screen {name}{}: {}x{} at {},{}, {} Hz, {} bits; screens: {screens}",

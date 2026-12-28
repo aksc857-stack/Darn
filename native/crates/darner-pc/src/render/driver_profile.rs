@@ -160,6 +160,38 @@ pub(super) fn busy() -> Option<f32> {
     (answer == 0 && states.parts[0][0] & 1 != 0).then_some(states.parts[0][1] as f32)
 }
 
+/// What the driver's word for a screen's variable refresh (G-Sync) comes to: `NV_GET_VRR_INFO`'s bits.
+fn refresh_says(bits: u32) -> &'static str {
+    let [ENABLED, POSSIBLE, ASKED, IN_IT]: [u32; 4] = [1, 2, 4, 16];
+    match bits {
+        b if b & (ENABLED | IN_IT) != 0 => "on: the screen follows the pictures (G-Sync)",
+        b if b & ASKED != 0 => "asked for, but not in use now",
+        b if b & POSSIBLE != 0 => "off, though the screen can do it",
+        _ => "not to be had on this screen",
+    }
+}
+
+/// Whether the screen `name` (as Windows calls it, `\\.\DISPLAY1`) refreshes when a picture is there, by NVIDIA's driver. None: it does not say.
+pub(super) fn follows_the_pictures(name: &str) -> Option<&'static str> {
+    #[repr(C)]
+    struct Said {
+        version: u32,
+        bits: u32,
+        more: [u32; 4],
+    }
+    type Find = unsafe extern "C" fn(*const std::ffi::c_char, *mut u32) -> i32;
+    type Ask = unsafe extern "C" fn(u32, *mut Said) -> i32;
+    static ASKS: OnceLock<Option<(Find, Ask)>> = OnceLock::new();
+    // SAFETY: the driver's functions as its header has them.
+    let functions = || Driver::load().and_then(|driver| unsafe { Ok((driver.get::<Find>(0xae45_7190)?, driver.get::<Ask>(0xdf8f_da57)?)) }).ok();
+    let &(find, ask) = ASKS.get_or_init(functions).as_ref()?;
+    let name = std::ffi::CString::new(name).ok()?;
+    let (mut screen, mut said) = (0, Said { version: size_of::<Said>() as u32 | 1 << 16, bits: 0, more: [0; 4] });
+    // SAFETY: a name that ends, and room for both answers; the structure says its size.
+    let answered = unsafe { find(name.as_ptr(), &mut screen) == 0 && ask(screen, &mut said) == 0 };
+    answered.then(|| refresh_says(said.bits))
+}
+
 /// A path as the driver knows programs: without the mark (`\\?\`) of one that Windows is to take as it stands.
 fn plain(path: &str) -> &str {
     path.strip_prefix(r"\\?\").filter(|rest| rest.as_bytes().get(1) == Some(&b':')).unwrap_or(path)
@@ -420,6 +452,16 @@ mod tests {
         let (said, less) = held_back(Some(0x4781_4940), Some(58));
         assert!(less && said.contains("vertical sync on") && said.contains("58"), "{said}");
         assert!(!held_back(Some(0x4781_4940), None).1);
+    }
+
+    #[test]
+    fn a_screen_that_follows_the_pictures_is_told_from_one_that_only_could() {
+        for (bits, begins) in [(0b1_0111, "on"), (0b0_0001, "on"), (0b0_0110, "asked"), (0b0_1010, "off"), (0b0_1000, "not"), (0, "not")] {
+            assert!(refresh_says(bits).starts_with(begins), "{bits:#b}: {}", refresh_says(bits));
+        }
+        assert_eq!(follows_the_pictures("no screen"), None);
+        // (Whichever this PC has: only asked.)
+        println!("{:?}", follows_the_pictures(r"\\.\DISPLAY1"));
     }
 
     #[test]

@@ -262,6 +262,19 @@ pub(crate) fn keep_room(mib: u32) -> Result<(), String> {
     driver_profile::keep_room(mib)
 }
 
+/// The log says whether the game's screen follows the pictures (G-Sync), at first and when that changes: with it, frame rates have stood still at one
+/// figure that nothing else in the log explains.
+pub(crate) fn says_refresh() {
+    static SAID: std::sync::Mutex<Option<(String, &'static str)>> = std::sync::Mutex::new(None);
+    let screen = crate::system::window::screen_name();
+    let Some(now) = driver_profile::follows_the_pictures(&screen).map(|how| (screen, how)) else { return };
+    let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if said.as_ref() != Some(&now) {
+        tracing::info!("the screen {}: variable refresh is {}", now.0, now.1);
+        *said = Some(now);
+    }
+}
+
 /// How busy the card is, in percent, by its driver's word and by the time of our own lists ([`work`]).
 pub(crate) fn card_busy() -> Option<f32> {
     work::busier(driver_profile::busy(), work::share())

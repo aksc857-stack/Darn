@@ -262,6 +262,7 @@ fn run(card: (u32, u32, u32)) {
                     tracing::info!("{line}");
                 }
                 lanes_seen(&looks);
+                crate::render::says_refresh();
                 looks.clear();
             }
         }
