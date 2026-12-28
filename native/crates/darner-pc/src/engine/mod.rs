@@ -17,6 +17,7 @@ pub mod effects;
 mod event_room;
 mod fast_sim;
 pub mod first_person;
+mod hair_shadow;
 mod instance_list;
 pub(crate) mod jobs;
 pub mod map_cursor;
@@ -128,6 +129,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         event_room::install(base)?;
         shared_shader::install(base)?;
         water_order::install(base)?;
+        hair_shadow::install(base)?;
     }
     cutscene_bars::install(base);
     // SAFETY: by contract.
