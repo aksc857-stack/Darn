@@ -1125,6 +1125,8 @@ static BVH_DYN_CULL_DEG_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
 static BVH_INTERIOR_CULL_DEG_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
 static BVH_OUTDOOR_BATCH_DEG_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
 static BVH_OUTDOOR_PROP_DEG_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+static BVH_OUTDOOR_OBJECT_DEG_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+static BVH_OUTDOOR_DUMMY_DEG_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
 static BVH_GRASS_M_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
 static BVH_GRASS_CULL_DEG_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
 static BVH_WIND_FOLIAGE_M_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -1210,74 +1212,92 @@ extern "system" fn clutter_init_rt_flags_detour(model_info: *mut u8) {
                     let drawable = get_drawable(model_info);
                     if !drawable.is_null() {
                         let lod0_mask = drawable.add(0x80).cast::<u32>().read();
-                        // Retail `0x52ED425`: opaque bucket = `0x0001`, cutout bucket = `0x0008`
-                        // (reject decal/alpha-blend/water buckets `0x0006`).
+                        let mi_ba = model_info.add(0xBA).read();
+                        // Retail `0x52ED152`/`0x52ED425`: opaque (`0x0001`) or cutout (`0x0008`).
+                        // Also catch models whose `.ytyp` left `mi+0xBA & 0x80 == 0` even with `0x2000` set.
                         let is_opaque_or_cutout = (lod0_mask & 0x0009) != 0;
-                        if (lod0_mask & 0x2000) == 0 && is_opaque_or_cutout {
+                        if ((lod0_mask & 0x2000) == 0 || (mi_ba & 0x80) == 0) && is_opaque_or_cutout {
                             BVH_CLUTTER_MASK_OK.fetch_add(1, Ordering::Relaxed);
-                            let lod0 = drawable.add(0x50).cast::<*const u8>().read();
                             let shader_group = drawable.add(0x10).cast::<*const u8>().read();
-                            if !lod0.is_null() && !shader_group.is_null() {
-                                let model_count = usize::from(lod0.add(0x08).cast::<u16>().read());
-                                let models_arr = lod0.cast::<*const *mut u8>().read();
+                            if !shader_group.is_null() {
                                 let shaders_arr = shader_group.add(0x10).cast::<*const *mut u8>().read();
                                 let shader_count = usize::from(shader_group.add(0x18).cast::<u16>().read());
-                                if !models_arr.is_null()
-                                    && !shaders_arr.is_null()
-                                    && model_count > 0
-                                    && model_count <= 64
-                                    && shader_count > 0
-                                    && shader_count <= 512
-                                {
+                                if !shaders_arr.is_null() && shader_count > 0 && shader_count <= 512 {
                                     let mut any_promoted = false;
-                                    for m in 0..model_count {
-                                        let grm_model = *models_arr.add(m);
-                                        if grm_model.is_null() {
+                                    // Walk LOD0 (+0x50) and LOD1 (+0x58) so small props, potted plants,
+                                    // 3D leaf clusters & small `CGrassBatch` models get real hit records!
+                                    for lod_idx in 0..2usize {
+                                        let lod = drawable.add(0x50 + lod_idx * 8).cast::<*const u8>().read();
+                                        if lod.is_null() {
                                             continue;
                                         }
-                                        let geom_count = usize::from(grm_model.add(0x36).cast::<u16>().read());
-                                        let shader_indices = grm_model.add(0x20).cast::<*const u16>().read();
-                                        if shader_indices.is_null() || geom_count == 0 || geom_count > 64 {
+                                        let model_count = usize::from(lod.add(0x08).cast::<u16>().read());
+                                        let models_arr = lod.cast::<*const *mut u8>().read();
+                                        if models_arr.is_null() || model_count == 0 || model_count > 64 {
                                             continue;
                                         }
-                                        let mut model_promoted = false;
-                                        for g in 0..geom_count {
-                                            let si = usize::from(*shader_indices.add(g));
-                                            if si >= shader_count {
+                                        let mut lod_promoted = false;
+                                        for m in 0..model_count {
+                                            let grm_model = *models_arr.add(m);
+                                            if grm_model.is_null() {
                                                 continue;
                                             }
-                                            let grm_shader = *shaders_arr.add(si);
-                                            if grm_shader.is_null() {
+                                            let m_flags = grm_model.add(0x34).read();
+                                            let geom_count = usize::from(grm_model.add(0x36).cast::<u16>().read());
+                                            let shader_indices = grm_model.add(0x20).cast::<*const u16>().read();
+                                            if shader_indices.is_null() || geom_count == 0 || geom_count > 64 {
                                                 continue;
                                             }
-                                            let sh_mask = grm_shader.add(0x3C).cast::<u32>().read();
-                                            let sh_ok = (sh_mask & 0x0009) != 0 && (sh_mask & 0x0006) == 0;
-                                            if !sh_ok || (sh_mask & 0x2000) != 0 {
-                                                continue;
+                                            let mut model_promoted = false;
+                                            for g in 0..geom_count {
+                                                let si = usize::from(*shader_indices.add(g));
+                                                if si >= shader_count {
+                                                    continue;
+                                                }
+                                                let grm_shader = *shaders_arr.add(si);
+                                                if grm_shader.is_null() {
+                                                    continue;
+                                                }
+                                                let sh_mask = grm_shader.add(0x3C).cast::<u32>().read();
+                                                // Retail `0x52ED152`/`0x52ED425`: opaque (`0x0001`) or cutout (`0x0008`).
+                                                // CRITICAL (`grmModel::ComputeBucketMask` `0x144FF0810`): retail shaders
+                                                // ALREADY have `sh_mask & 0x2000` set (`0x7F01`/`0x7F08`) while artists
+                                                // exclude clutter by clearing `grmModel+0x34 & 0x20`! Never skip just
+                                                // because `(sh_mask & 0x2000) != 0`!
+                                                if (sh_mask & 0x0009) == 0 {
+                                                    continue;
+                                                }
+                                                if (m_flags & 0x20) != 0 && (sh_mask & 0x2000) != 0 && (mi_ba & 0x80) != 0 {
+                                                    continue;
+                                                }
+                                                let shader_def = grm_shader.cast::<*const u8>().read();
+                                                if shader_def.is_null() {
+                                                    continue;
+                                                }
+                                                let shader_type_id =
+                                                    u32::from(shader_def.add(0xD14).cast::<u16>().read());
+                                                if (get_rt_shader_idx(shader_type_id) & 0x3FF) != 0x3FF {
+                                                    if (sh_mask & 0x2000) == 0 {
+                                                        grm_shader.add(0x3C).cast::<u32>().write(sh_mask | 0x2000);
+                                                    }
+                                                    model_promoted = true;
+                                                }
                                             }
-                                            let shader_def = grm_shader.cast::<*const u8>().read();
-                                            if shader_def.is_null() {
-                                                continue;
-                                            }
-                                            let shader_type_id =
-                                                u32::from(shader_def.add(0xD14).cast::<u16>().read());
-                                            if (get_rt_shader_idx(shader_type_id) & 0x3FF) != 0x3FF {
-                                                grm_shader.add(0x3C).cast::<u32>().write(sh_mask | 0x2000);
-                                                model_promoted = true;
+                                            if model_promoted {
+                                                grm_model.add(0x34).write(m_flags | 0x20);
+                                                lod_promoted = true;
+                                                any_promoted = true;
                                             }
                                         }
-                                        if model_promoted {
-                                            let flags = grm_model.add(0x34).read();
-                                            grm_model.add(0x34).write(flags | 0x20);
-                                            any_promoted = true;
+                                        if lod_promoted {
+                                            let lm_ptr = drawable.add(0x80 + lod_idx * 4).cast::<u32>();
+                                            lm_ptr.write(lm_ptr.read() | 0x2000);
                                         }
                                     }
                                     if any_promoted {
                                         any_promoted_model = true;
-                                        drawable.add(0x80).cast::<u32>().write(lod0_mask | 0x2000);
                                         let mi_mask = model_info.add(0x94).cast::<u32>().read();
                                         model_info.add(0x94).cast::<u32>().write(mi_mask | 0x2000);
-                                        let mi_ba = model_info.add(0xBA).read();
                                         model_info.add(0xBA).write(mi_ba | 0x80);
                                         let n = BVH_CLUTTER_PROMOTED_MODELS.fetch_add(1, Ordering::Relaxed) + 1;
                                         if n == 1 || n == 32 || n.is_multiple_of(512) {
@@ -1337,11 +1357,18 @@ extern "system" fn clutter_init_phase_vis_detour(entity: *mut u8, a2: u32, a3: u
                     );
                 }
             } else if vis != 0 && (vis & 0x0080) == 0 {
+                // P1 (0x145291290): `.ymap` entities often spawn BEFORE their drawable streams in and
+                // runs `0x1452EC7A0`; preserve `entity+0x98 |= 0x0080` and `entity+0x32 |= 0x1000`
+                // (`0x14529146C`) without requiring `mi+0xBA & 0x80` yet (`0x144F3FE75` safely strips
+                // `0x0080` on stream-in for any model that still lacks RT support).
                 let model_info = entity.add(0x20).cast::<*const u8>().read();
-                if !model_info.is_null() && (model_info.add(0xBA).read() & 0x80) != 0 {
+                if !model_info.is_null() {
+                    let kind_bits = model_info.add(0x99).read() & 7;
                     let radius = model_info.add(0x2C).cast::<f32>().read();
-                    if radius.is_finite() && (0.005..=3.0).contains(&radius) {
+                    if kind_bits != 4 && radius.is_finite() && (0.005..=3.0).contains(&radius) {
                         entity.add(0x98).cast::<u16>().write(vis | 0x0080);
+                        let f32_ptr = entity.add(0x32).cast::<u16>();
+                        f32_ptr.write(f32_ptr.read() | 0x1000);
                         let n = BVH_CLUTTER_PROMOTED_ENTITIES.fetch_add(1, Ordering::Relaxed) + 1;
                         if n == 1 || n == 64 || n.is_multiple_of(2048) {
                             tracing::info!(
@@ -1639,10 +1666,19 @@ extern "system" fn bvh_scene_apply_detour(quality: u32) {
         // while staying safely below the 8192 TLAS/attribute capacity. Auto-reverts on Stock!
         let out_batch_deg = parse_bvh_f32_env("DARNER_BVH_OUTDOOR_BATCH_DEG", 0.15, 5.0).unwrap_or(0.85);
         let out_prop_deg = parse_bvh_f32_env("DARNER_BVH_OUTDOOR_PROP_DEG", 0.15, 5.0).unwrap_or(0.80);
+        // P0 (`0x140A1EEFF`/`0x140A1EF21`): slot 2 (`cfg+0x08` = `CObject`) & slot 3 (`cfg+0x0C` =
+        // `CDummyObject`) control outdoor potted plants, deck chairs, bottles & porch clutter!
+        // Stock `1.50 deg * tcMult(1.5-2x) = 2.25-3.0 deg` culled 20 cm potted plants at 2.3 m!
+        let out_obj_deg = parse_bvh_f32_env("DARNER_BVH_OUTDOOR_OBJECT_DEG", 0.10, 5.0).unwrap_or(0.55);
+        let out_dummy_deg = parse_bvh_f32_env("DARNER_BVH_OUTDOOR_DUMMY_DEG", 0.10, 5.0).unwrap_or(0.55);
         BVH_OUTDOOR_BATCH_DEG_BITS.store(out_batch_deg.to_bits(), Ordering::Release);
         BVH_OUTDOOR_PROP_DEG_BITS.store(out_prop_deg.to_bits(), Ordering::Release);
-        // SAFETY: `cfg + 0x28` (slot 10 = `CEntityBatch` ferns/bushes/weeds) & `cfg + 0x30` (slot 12 = small props).
+        BVH_OUTDOOR_OBJECT_DEG_BITS.store(out_obj_deg.to_bits(), Ordering::Release);
+        BVH_OUTDOOR_DUMMY_DEG_BITS.store(out_dummy_deg.to_bits(), Ordering::Release);
+        // SAFETY: `cfg + 0x08/0x0C` (`CObject`/`CDummyObject`), `cfg + 0x28` (`CEntityBatch`), `cfg + 0x30` (non-HD batch).
         unsafe {
+            cfg.add(0x08).cast::<f32>().write(out_obj_deg);
+            cfg.add(0x0C).cast::<f32>().write(out_dummy_deg);
             cfg.add(0x28).cast::<f32>().write(out_batch_deg);
             cfg.add(0x30).cast::<f32>().write(out_prop_deg);
         }
@@ -1882,6 +1918,16 @@ extern "system" fn bvh_scene_collect_detour(scene: *mut u8) {
                         let out_v = if out_prop_bits != u32::MAX { f32::from_bits(out_prop_bits) } else { 1.50 };
                         scene.add(0x2E0).cast::<f32>().write(if in_interior { int_cull_f } else { out_v });
                         scene.add(0x2EC).cast::<f32>().write(int_cull_f.min(0.15));
+                    }
+                    let out_obj_bits = BVH_OUTDOOR_OBJECT_DEG_BITS.load(Ordering::Relaxed);
+                    if out_obj_bits != u32::MAX {
+                        let v = if in_interior { 0.15f32 } else { f32::from_bits(out_obj_bits) };
+                        scene.add(0x2B8).cast::<f32>().write(v);
+                    }
+                    let out_dummy_bits = BVH_OUTDOOR_DUMMY_DEG_BITS.load(Ordering::Relaxed);
+                    if out_dummy_bits != u32::MAX {
+                        let v = if in_interior { 0.15f32 } else { f32::from_bits(out_dummy_bits) };
+                        scene.add(0x2BC).cast::<f32>().write(v);
                     }
                     let grass_deg_bits = BVH_GRASS_CULL_DEG_BITS.load(Ordering::Relaxed);
                     if grass_deg_bits != u32::MAX {

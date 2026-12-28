@@ -2554,6 +2554,13 @@ bool Bridge::HasEnvMap()
 // Lights, Specular, Characters/Skin/Hair/Eyes, Pure Mirrors, and POM Grate Cavities 100% untouched!
 inline float RageEvalBentConeDiffuseMicroVis(uint2 pixelPos, float3 N, uint matId, float transEff, float linearDepth)
 {
+    // Pure Path Traced GI: now that `CGrassBatch`, wind-animated foliage, 214+ small clutter models
+    // (`0x1452EC7A0`), and `CObject`/`CDummyObject` props (`cfg+0x08/0x0C`) are natively inside
+    // `SceneBVH`, do NOT stack screen-space `t_RageBentCones` diffuse AO on top of real PT GI
+    // (which double-darkened grass bases & created black screen-space halos around grass clumps!).
+    // POM-only cavities (e.g. storm drain grates) are still handled cleanly via `pomSubOcc`.
+    return 1.0f;
+#if 0
 #if RTXPT_SHARC_TRAIN || defined(DARNER_RTXDI_PASS) || defined(NON_PATH_TRACING_PASS)
     return 1.0f;
 #else
@@ -2621,6 +2628,7 @@ inline float RageEvalBentConeDiffuseMicroVis(uint2 pixelPos, float3 N, uint matI
     float strength = isTrans ? lerp(opaqueStr, transStr, saturate(2.0f * transEff)) : opaqueStr;
     float aoEff = lerp(1.0f, aoPow, saturate(strength));
     return saturate(aoEff * (2.0f - aoEff));
+#endif
 #endif
 }
 
