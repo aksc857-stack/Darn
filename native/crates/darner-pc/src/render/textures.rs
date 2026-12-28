@@ -45,11 +45,14 @@ const CASTS: [(u32, u32); 1] = [(42, 67)];
 /// Formats some cards do not both render to and let shaders write, and what stands in.
 const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
 
+/// So many kinds of textures the game copies into are named in the log ([`Textures::took_over`]).
+const KINDS: usize = 64;
+
 /// How often something was done with one whose place another had taken already: what was written then is lost.
 static LATE: AtomicU64 = AtomicU64::new(0);
 
 /// The title's description of a texture, read out of `D3D12_RESOURCE_DESC`'s words.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Shape {
     pub(crate) dimension: u32,
     pub(crate) width: u64,
@@ -481,6 +484,8 @@ pub(crate) struct Textures {
     left: OnceLock<Box<dyn Fn(u64, u64) + Send + Sync>>,
     /// Some may lie beside the card.
     beside: AtomicBool,
+    /// Those the log has heard of ([`Self::took_over`]).
+    kinds: Mutex<HashSet<(Shape, bool)>>,
 }
 
 #[derive(Default)]
@@ -535,6 +540,7 @@ impl Textures {
             born: OnceLock::new(),
             left: OnceLock::new(),
             beside: AtomicBool::new(false),
+            kinds: Mutex::default(),
         })
     }
 
@@ -1027,6 +1033,17 @@ impl Textures {
         }
     }
 
+    /// The game copies into a texture of the files' kind for the first time; `begun`: what the files say is in it first. The log hears of each kind
+    /// once. (They are the ones the game puts together itself, as skin with its tattoos.)
+    pub(crate) fn took_over(&self, t: &Shape, begun: bool) {
+        self.counts.taken_over.fetch_add(1, Relaxed);
+        let mut kinds = self.kinds.lock().unwrap_or_else(|e| e.into_inner());
+        if kinds.len() < KINDS && kinds.insert((*t, begun)) {
+            let first = if begun { "what the files say is in it first" } else { "filled by copies alone" };
+            tracing::info!("PC renderer: the game copies into a texture of the files' kind: {}x{}x{} f{}, {} levels, {first}", t.width, t.height, t.depth, t.format, t.mips);
+        }
+    }
+
     /// Every texture there is, for the debug view.
     pub(crate) fn all(&self) -> Vec<(usize, Arc<Tex>)> {
         self.by_object.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(&o, t)| (o, t.clone())).collect()
@@ -1093,6 +1110,19 @@ mod tests {
 
     fn words(dimension: u32, width: u32, height: u32, depth: u32, mips: u32, format: u32, samples: u32, flags: u32) -> [u32; 14] {
         [dimension, 0, 0, 0, width, 0, height, depth | mips << 16, format, samples, 0, 0, flags, 0]
+    }
+
+    #[test]
+    fn the_log_hears_of_each_kind_the_game_copies_into_once() {
+        let Some(gpu) = Gpu::get() else { return };
+        let all = Textures::new(&gpu.device).expect("textures");
+        let ground = Shape::of(&words(3, 1024, 1024, 1, 11, 98, 1, 0));
+        for begun in [true, true, false, true] {
+            all.took_over(&ground, begun);
+        }
+        assert_eq!((all.counts.taken_over.load(Relaxed), all.kinds.lock().unwrap().len()), (4, 2));
+        (0..200).for_each(|n| all.took_over(&Shape { width: 1 << 14 | n, ..ground }, true));
+        assert_eq!((all.counts.taken_over.load(Relaxed), all.kinds.lock().unwrap().len()), (204, KINDS));
     }
 
     #[test]

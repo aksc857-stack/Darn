@@ -754,12 +754,12 @@ impl Recorder {
                         // (One nobody has looked at yet is filled by copies alone.)
                         None => r.views.whole_in_memory(address, &desc, true),
                     };
-                    if let Some(file) = file {
+                    if let Some(file) = &file {
                         self.filled_from(&t, file.resource());
                     }
                     r.textures.copied(address, api);
                     r.views.became_ours(api, address);
-                    r.textures.counts.taken_over.fetch_add(1, Relaxed);
+                    r.textures.took_over(&t.title, file.is_some());
                 }
                 return Ok(Side::Ours(t));
             }
