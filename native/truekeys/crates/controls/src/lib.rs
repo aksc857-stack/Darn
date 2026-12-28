@@ -2045,7 +2045,8 @@ mod game {
             k.log.line("DEVICE host_pad = auto needs the pad hooks, the input update hook and the supported build's listener registry, which are not all there: the host's pad is ignored");
         }
         let switched = if auto && auto_ok {
-            k.device.step(now, keys_down, moved, pad_seen && focus.is_some() || host_presses)
+            let pad = crate::device::pad_counts(pad_seen, focus.is_some(), host::darner::pads_behind_windows());
+            k.device.step(now, keys_down, moved, pad || host_presses)
         } else {
             k.device.reset()
         };
