@@ -876,6 +876,16 @@ unsafe fn rate(block: Block) -> Option<u32> {
 /// The output whose picture is as large as the engine's usual interface.
 const INTERFACE: (u32, u32) = (3840, 2160);
 
+/// Whether Frame Warp turns the interface with the scene until the next start, because it was turned on after this one.
+pub(crate) fn warp_waits() -> bool {
+    let at_start = state().as_ref().map(|s| (s.output, s.layered));
+    at_start.is_some_and(|(output, layered)| warp_is_late(output, layered, crate::render::warp::meant()))
+}
+
+fn warp_is_late(output: Option<(u32, u32)>, layered: bool, warp: bool) -> bool {
+    warp && !layered && output == Some(INTERFACE)
+}
+
 /// Keep the interface dimensions in agreement with the back buffer allocation. An output of [`INTERFACE`] has no picture for the interface alone
 /// unless Frame Warp was on at the start (`layered`), which would turn it with the scene.
 ///
@@ -1582,6 +1592,10 @@ mod tests {
         assert!(in_vain(Target::HudPlacement, (2560, 1440), false) && !in_vain(Target::HudPlacement, (3440, 1440), false));
         assert!(in_vain(Target::HudScale, (3840, 2160), false) && !in_vain(Target::HudScale, (2560, 1440), false));
         assert!(!in_vain(Target::HudScale, (3840, 2160), true));
+        // Turned on after the start, at the one size where that matters.
+        assert!(warp_is_late(Some((3840, 2160)), false, true));
+        assert!(!warp_is_late(Some((3840, 2160)), true, true) && !warp_is_late(Some((3840, 2160)), false, false));
+        assert!(!warp_is_late(Some((2560, 1440)), false, true) && !warp_is_late(None, false, true));
     }
 
     #[test]

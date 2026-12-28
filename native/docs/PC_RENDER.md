@@ -850,7 +850,9 @@ red and blue of the same light, one up and one down, so that grey stays as brigh
 lower left corner of the interface's picture (a fifth of its width, a quarter of its height) is laid down larger, smaller or further left than the rest.
 A menu may have something in that corner, so this is done only while the engine draws into the texture its radar has for itself. On a picture wider than
 the interface, that lies in the middle in its own shape. At 3840x2160 the interface has no picture of its own, and neither option does anything, unless Frame Warp
-was on at the start: then it gets one there too, for 64 MiB of the card's memory (`settings::load`), and Frame Warp does not move it.
+was on at the start: then it gets one there too, for 64 MiB of the card's memory (`settings::load`), and Frame Warp does not move it. Only Frame Warp decides that. With it off, everything
+else that wants the interface apart from the scene still gets both in one picture at this size: frame generation by FSR and XeSS, DLSS 5, and `DARNER_HDR_PAPER_WHITE`,
+which then does not reach the interface.
 
 On an output wider than 16:9 the interface's picture is as wide as the output (`engine/budget.rs`: 7680x2160 for 5120x1440, 64 MiB more on the card), and
 `engine/wide_interface.rs` has the engine use all of it. Until then what stands beside something in the world was too close to the middle: the engine works
@@ -1210,7 +1212,7 @@ then. The player's own `nvngx_latewarp.dll`, version 310, does it; it is looked 
   leave holes.
 * `warp_edges.hlsl` lays 96 mirrored pixels around the picture, so that the strip a turn brings into view shows something.
 * The interface and the panels are laid over it afterwards and stay where they are. At 3840x2160 the engine draws its interface into the picture, unless Frame Warp was on at the
-  start; turned on while the game runs, it turns the interface too until the next start.
+  start; turned on while the game runs, it turns the interface too until the next start, and its row in F1 says that a restart is due.
 * With DLSS frame generation the engine's picture is turned before the others are made from it, only about the eye, and `warp_field.hlsl` writes for DLSS where
   everything went. If DLSS refuses that, pictures of that size are not turned any more. Streamline is told the same. With FSR's nothing is turned.
 
