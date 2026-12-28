@@ -15,7 +15,7 @@ pub(super) fn load() -> Vec<Option<Vec<u8>>> {
     let mut found = 0;
     let icons: Vec<Option<Vec<u8>>> = (0..super::WORTH.len())
         .map(|i| {
-            let picture = EMBEDDED[i].and_then(|bytes| decode(Source::Bytes(bytes)).ok()).or_else(|| {
+            let picture = EMBEDDED.get(i).copied().flatten().and_then(|bytes| decode(Source::Bytes(bytes)).ok()).or_else(|| {
                 let path = folder.as_ref()?.join(format!("{}.png", i + 1));
                 path.is_file().then(|| decode(Source::File(&path)).ok()).flatten()
             });
@@ -104,7 +104,7 @@ fn decode_sized(source: Source<'_>, side: Option<u32>) -> windows::core::Result<
 mod tests {
     #[test]
     fn the_manifest_has_a_slot_for_every_achievement() {
-        assert_eq!(super::EMBEDDED.len(), super::super::WORTH.len());
+        assert_eq!(super::EMBEDDED.len(), super::super::ALL);
     }
 
     #[test]

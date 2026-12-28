@@ -279,7 +279,7 @@ mod tests {
 
     #[test]
     fn pins_read_back_and_skip_bad_lines() {
-        assert_eq!(read_pins("3\n1\nx\n0\n55\n3\n"), vec![2, 0]);
+        assert_eq!(read_pins("3\n1\nx\n0\n56\n3\n"), vec![2, 0]);
         assert_eq!(read_pins(&pins_text(&[5, 0, 53])), vec![5, 0, 53]);
     }
 
@@ -295,7 +295,7 @@ mod tests {
         assert_eq!(listed(3, title, &p, &[7, 0]), vec![0, 7]);
         assert_eq!(listed(1, Order::Rarest, &p, &[]), vec![3, 1]);
         let rare = listed(4, Order::Rarest, &p, &[]);
-        assert_eq!((rare.len(), rare[0]), (21, 12), "all of the game done is the rarest");
+        assert_eq!((rare.len(), rare[0]), (22, 54), "all of the game done is the rarest");
     }
 
     #[test]
@@ -303,8 +303,9 @@ mod tests {
         let mut h = Hub { tab: 0, order: Order::Rarest, at: 0, pins: None, save_failed: false, pad: false, opened: None };
         let v = view(&mut h, &Progress::default());
         assert!(v.count_left.ends_with(&text("achievements.hub.rarest")), "{}", v.count_left);
-        assert_eq!((v.rows[0].index, v.rows[0].share.as_str(), v.rows[0].rare), (12, "0.6%", true));
-        assert!(v.detail.is_some_and(|d| d.index == 12 && d.share.contains("0.6%")));
+        assert_eq!((v.rows[0].index, v.rows[0].share.as_str(), v.rows[0].rare), (54, "< 0.6%", true));
+        assert_eq!((v.rows[1].index, v.rows[1].share.as_str(), v.rows[1].rare), (12, "0.6%", true));
+        assert!(v.detail.is_some_and(|d| d.index == 54 && d.share.contains("0.6%")));
     }
 
     /// The order is kept from tab to tab, and each change of either starts at the top.
@@ -333,7 +334,7 @@ mod tests {
         let mut h = Hub { tab: 0, order: Order::Title, at: 9, pins: None, save_failed: false, pad: false, opened: None };
         let v = view(&mut h, &Progress::default());
         assert_eq!((v.page, v.selected, v.pages, v.rows.len()), (1, 1, 7, ROWS));
-        assert_eq!(v.counter, "10 / 54");
+        assert_eq!(v.counter, "10 / 55");
         let mut h = Hub { tab: 1, order: Order::Title, at: 30, pins: None, save_failed: false, pad: false, opened: None };
         let v = view(&mut h, &Progress::default());
         assert!(v.rows.is_empty() && v.detail.is_none() && v.empty.is_some() && h.at == 0);
