@@ -22,6 +22,7 @@ use windows::core::Interface;
 
 use super::dlss::{self, Map, NGX, ONE, Params, held, well};
 use super::generate::{self, Inputs, Lie, View, turn};
+use super::mfg::{Arch, arch};
 use super::passes::{self, Pass};
 
 mod foretell;
@@ -67,9 +68,10 @@ pub(crate) fn ask_reach(degrees: Option<f64>) {
 /// What the environment says beyond the settings (`DARNER_FRAME_WARP_...`), once.
 struct Tuning {
     camera: CameraTuning,
-    /// With generated pictures too (`WITH_FG`), told of the turn (`FG_FIELD`).
+    /// With generated pictures too (`WITH_FG`).
     generated: bool,
-    field: bool,
+    /// DLSS is told of the turn, if somebody said so or not ([`tells`], `FG_FIELD`).
+    field: Option<bool>,
     /// How much of the picture is mirrored on each side (`EDGE_PAD`).
     edge: u32,
     /// So late does what was read count (`INPUT_DELAY_MS`), to see what it does.
@@ -78,12 +80,22 @@ struct Tuning {
     trace: bool,
 }
 
-fn yes(value: Option<&str>, usual: bool) -> bool {
+fn yes_or_no(value: Option<&str>) -> Option<bool> {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "off" | "false" | "no") => false,
-        Some("1" | "on" | "true" | "yes") => true,
-        _ => usual,
+        Some("0" | "off" | "false" | "no") => Some(false),
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        _ => None,
     }
+}
+
+fn yes(value: Option<&str>, usual: bool) -> bool {
+    yes_or_no(value).unwrap_or(usual)
+}
+
+/// Whether DLSS is told of a turn before it makes pictures of a turned one. On an RTX 20 or 30 NVIDIA has no frame generation, and whoever has it there has
+/// an add-on that makes the pictures. With one of those (RTX 3070) they were full of small squares when it was told, and clean when it was not.
+fn tells(said: Option<bool>, arch: Arch) -> bool {
+    said.unwrap_or(arch != Arch::AmpereTuring)
 }
 
 /// 96 pixels unless a number is given, in steps of a group of the program's.
@@ -99,7 +111,7 @@ fn tuning() -> &'static Tuning {
         Tuning {
             camera: CameraTuning::parse(said("ORBIT").as_deref(), said("PITCH").as_deref()),
             generated: yes(said("WITH_FG").as_deref(), true),
-            field: yes(said("FG_FIELD").as_deref(), true),
+            field: yes_or_no(said("FG_FIELD").as_deref()),
             edge: edge(said("EDGE_PAD").as_deref()),
             late_ns: (late.clamp(0.0, 50.0) * 1e6) as u64,
             trace: yes(said("TRACE").as_deref(), false),
@@ -548,7 +560,7 @@ impl Warp {
         window: [u32; 2],
         keeps: &mut Keeps,
     ) -> Option<(ID3D12Resource, Field)> {
-        if !wanted() || !tuning().generated || !tuning().field || picture.size != window {
+        if !wanted() || !tuning().generated || !tells(tuning().field, arch()) || picture.size != window {
             self.aside();
             return None;
         }
@@ -593,12 +605,15 @@ impl Warp {
             note(Now::Aside);
             return None;
         }
-        if t.field && self.refused == Some(picture.size) {
+        let tells = tells(t.field, arch());
+        if tells && self.refused == Some(picture.size) {
             note(Now::FieldRefused);
             return None;
         }
-        let to = foretold(view, inputs.consumed, reset, t.field);
-        if !t.field {
+        let to = foretold(view, inputs.consumed, reset, tells);
+        if !tells {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::info!("Frame Warp: DLSS frame generation is not told of the turns (on an RTX 20 or 30 an add-on makes its pictures; DARNER_FRAME_WARP_FG_FIELD=1 tells it)"));
             if let Some(to) = to {
                 self.turned(device, list, picture, inputs, view, &to, picture.texture, keeps);
             }

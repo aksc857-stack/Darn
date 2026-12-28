@@ -37,6 +37,15 @@ fn the_mirrored_edge_is_96_unless_said_otherwise() {
 }
 
 #[test]
+fn an_add_on_that_makes_the_pictures_is_not_told_of_a_turn() {
+    // NVIDIA's own, from the RTX 40 on, is told, and so is one we do not know. On an RTX 20 or 30 it is somebody else's.
+    for (arch, usual) in [(Arch::Blackwell, true), (Arch::Ada, true), (Arch::Other, true), (Arch::AmpereTuring, false)] {
+        assert_eq!([None, Some(true), Some(false)].map(|said| tells(said, arch)), [usual, true, false], "{arch:?}");
+    }
+    assert_eq!([None, Some("x"), Some(" ON "), Some("0")].map(yes_or_no), [None, None, Some(true), Some(false)]);
+}
+
+#[test]
 fn a_wider_picture_has_a_wider_camera() {
     let format = DXGI_FORMAT_R10G10B10A2_UNORM;
     let layout = Layout::new([2560, 1440], format, [1280, 720], 96).unwrap();
