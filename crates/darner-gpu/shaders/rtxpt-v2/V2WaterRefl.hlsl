@@ -316,7 +316,7 @@ inline bool WaterTraceLocalLightVisibility(float3 origin, float3 dir, float dist
                 continue;
             if (!lq.CandidateTriangleFrontFace() && (dist - ct) < backLim)
                 continue;
-            if (RageGlassShadowTransmittance(cRoute, lq.CandidatePrimitiveIndex(), lq.CandidateTriangleBarycentrics()) > 0.25f)
+            if (RageGlassShadowTransmittance(cRoute, lq.CandidatePrimitiveIndex(), lq.CandidateTriangleBarycentrics(), true) > 0.25f)
                 continue;
             float3 cHitPos = lray.Origin + lray.Direction * ct;
             [branch] if (RageAlphaTestShadow(
@@ -342,7 +342,7 @@ inline bool WaterTraceLocalLightVisibility(float3 origin, float3 dir, float dist
         return true;
     if (!lq.CommittedTriangleFrontFace() && (dist - hitT) < backLim)
         return true;
-    if (RageGlassShadowTransmittance(hRoute, lq.CommittedPrimitiveIndex(), lq.CommittedTriangleBarycentrics()) > 0.25f)
+    if (RageGlassShadowTransmittance(hRoute, lq.CommittedPrimitiveIndex(), lq.CommittedTriangleBarycentrics(), true) > 0.25f)
         return true;
     return false;
 }

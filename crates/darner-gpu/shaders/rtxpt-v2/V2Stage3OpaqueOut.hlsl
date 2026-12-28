@@ -391,15 +391,51 @@ void V2Stage3OpaqueOutCS(
             }
             else if (opMatId == 7u || opMatId == 18u || opMatId == 19u || opMatId == 20u)
             {
-                // BUG-30: Export Charlie microfiber sheen directional albedo & roughness into
-                // DLSS-RR specular guides so satin/silk cloth sheen isn't smeared away as flat matte!
+                // BUG-30 + BUG-34: Export exact retail Charlie microfiber sheen AND `matId 18/19`
+                // `25 * f0Raw * sheenColor` + Heitz anisotropic minor roughness into DLSS-RR specular guides!
                 float drynessS = 1.0f - saturate(t_RageExtra3[px].y);
                 float4 e4S = t_RageExtra4[px];
-                float3 shCol = (opMatId == 18u || opMatId == 19u)
-                    ? (saturate(t_RageSpecular[px].rgb) * drynessS)
-                    : (saturate(e4S.rgb) * drynessS);
+                float3 shCol;
+                float anisoMinRough = curNR.w;
+                float3 anisoF0Boost = float3(0.0f, 0.0f, 0.0f);
+                if (opMatId == 18u || opMatId == 19u)
+                {
+                    uint ebS = (uint)round(saturate(e4S.b) * 255.0f);
+                    uint eaS = (uint)round(saturate(e4S.a) * 255.0f);
+                    uint u16S = (eaS << 8u) | ebS;
+                    float3 shSrgb = float3((float)(u16S & 31u), (float)((u16S >> 5u) & 31u), (float)((u16S >> 10u) & 31u)) * (1.0f / 31.0f);
+                    shCol = RageIecSrgbToLinear(shSrgb) * drynessS;
+                    float3 spIn = (opMatId == 19u) ? t_RageSpecular[px].rrr : t_RageSpecular[px].rgb;
+                    float3 x2S = saturate(spIn) * saturate(spIn);
+                    float3 f0RawS = saturate(x2S * (2.0f - x2S));
+                    float3 f0Sh = saturate(25.0f * f0RawS * shCol);
+                    if ((u16S & 0x8000u) != 0u)
+                    {
+                        float desatS = (t_CloudShadowParams[507u].z > 0.5f) ? saturate(t_CloudShadowParams[507u].y) : 0.5f;
+                        float lS = dot(f0Sh, float3(0.2125f, 0.7154f, 0.0721f));
+                        f0Sh = lerp(f0Sh, lS.xxx, desatS);
+                    }
+                    float shW = drynessS;
+                    if (opMatId == 19u)
+                    {
+                        float tS = saturate(33.333336f * max(shCol.r, max(shCol.g, shCol.b)));
+                        shW *= tS * tS * (3.0f - 2.0f * tS);
+                    }
+                    anisoF0Boost = lerp(f0RawS, f0Sh, shW);
+                    // Effective minor roughness from anisotropic GGX `alpha_minor = alpha * (1 - |aniso|)`
+                    float e4gS = saturate(e4S.g);
+                    uint qS = (uint)floor(e4gS * (255.0f / 128.0f) + (1.0f / 255.0f));
+                    float a01S = saturate((e4gS - (float)qS * (128.0f / 255.0f)) * (255.0f / 127.0f));
+                    float anisoAbs = abs(clamp(a01S * 2.0f - 1.0f, -0.95f, 0.95f) * drynessS);
+                    float baseR = clamp(curNR.w, 0.045f, 1.0f);
+                    anisoMinRough = clamp(sqrt(max(0.001f, baseR * baseR * (1.0f - anisoAbs))), 0.08f, baseR);
+                }
+                else
+                {
+                    shCol = saturate(e4S.rgb) * drynessS;
+                }
                 float maxSh = max(shCol.r, max(shCol.g, shCol.b));
-                if (maxSh > 0.01f && (flags & 16u) == 0u)
+                if ((maxSh > 0.01f || any(anisoF0Boost > 0.05f)) && (flags & 16u) == 0u)
                 {
                     float shRough = clamp(saturate(1.0f - t_RageNormals[px].r), 0.12f, 1.0f);
                     Ray shCamRay = Bridge::computeCameraRay(px);
@@ -407,10 +443,11 @@ void V2Stage3OpaqueOutCS(
                     float shE = saturate(lerp(0.07f + 0.28f * shRough * shRough, 0.95f - 0.37f * shRough,
                         pow(max(1.0f - shNoV, 0.0f), lerp(4.5f, 1.8f, shRough))));
                     float3 shSpecAdd = shCol * shE;
-                    float shBlend = saturate(maxSh * shE * 0.85f);
-                    coatRoughOut = lerp(curNR.w, min(curNR.w, shRough), shBlend);
+                    float shBlend = saturate(max(maxSh * shE * 0.85f, (opMatId == 18u || opMatId == 19u) ? 0.65f : 0.0f));
+                    float targetRough = min(shRough, anisoMinRough);
+                    coatRoughOut = lerp(curNR.w, min(curNR.w, targetRough), shBlend);
                     u_RRNormalsAndRoughness[px] = float4(curNR.xyz, coatRoughOut);
-                    sAlb = saturate(max(sAlb, sAlb + shSpecAdd * (1.0f - sAlb)));
+                    sAlb = saturate(max(max(sAlb, anisoF0Boost), sAlb + shSpecAdd * (1.0f - sAlb)));
                     u_RRSpecAlbedo[px] = float4(sAlb, 1.0f);
                 }
             }
@@ -450,28 +487,20 @@ void V2Stage3OpaqueOutCS(
             }
             else if ((flags & 16u) == 0u && curNR.w < 0.045f)
             {
-                // BUG-17(b) + BUG-21: Keep flat planar mirrors (`curv <= 0.025`, e.g. bathroom oval
-                // mirror & flat chrome sides) razor-sharp in DLSS-RR, while flooring curved bevels
-                // (`curv > 0.025`, e.g. curved car rocker underside) to `0.045f` using immutable
-                // G-buffer `t_RageNormals` (zero UAV race!) so 1-spp shadow edges denoise cleanly.
-                int2 nrMax = int2(int(g_Const.ptConsts.imageWidth) - 1, int(g_Const.ptConsts.imageHeight) - 1);
-                int2 ipx = int2(px);
-                float3 gN  = RageDecodeOct24(t_RageNormals[px].gba);
-                float3 gNL = RageDecodeOct24(t_RageNormals[clamp(ipx + int2(-1, 0), int2(0, 0), nrMax)].gba);
-                float3 gNR = RageDecodeOct24(t_RageNormals[clamp(ipx + int2( 1, 0), int2(0, 0), nrMax)].gba);
-                float3 gNU = RageDecodeOct24(t_RageNormals[clamp(ipx + int2(0, -1), int2(0, 0), nrMax)].gba);
-                float3 gND = RageDecodeOct24(t_RageNormals[clamp(ipx + int2(0,  1), int2(0, 0), nrMax)].gba);
-                float curv = max(max(length(gN - gNL), length(gN - gNR)),
-                                 max(length(gN - gNU), length(gN - gND)));
-                if (curv > 0.025f)
-                    u_RRNormalsAndRoughness[px] = float4(curNR.xyz, 0.045f);
+                // BUG-17(b) + BUG-21 + BUG-38: Under Arch 2A (`allow_psr = false`), DLSS-RR receives
+                // only primary surface guides (no reflected-room PSR). Keeping `u_RRNormalsAndRoughness.w`
+                // at `0.004f` disables DLSS-RR spatial denoising on 1-spp indoor mirror reflections
+                // (leaving mottled noise inside `ch1-sarc0010` oval bathroom mirror!), while flooring
+                // the DLSS-RR guide roughness to `0.045f` lets DLSS-RR denoise cleanly while keeping
+                // the path tracer's `bsdf.roughness = 0.004f` mirror ray razor-sharp!
+                u_RRNormalsAndRoughness[px] = float4(curNR.xyz, 0.045f);
             }
             // Exact retail GTA VI `CS_ScreenSpaceBentCones` (`fd6bee808eca9976` -> `*scene+0x10C0` `t67`)
             // cone-cone micro-crevice & POM specular/cavity occlusion (`1cd9bc63:004a30` / `d45b2b89:0055f0`):
-            // applies to BOTH `NEE-AT` and `Mode::Reference` on glossy/metallic/clearcoat surfaces
-            // (carving embossed `434` badges & car door seams) and recessed POM cavities (carving flat-BVH
-            // storm drain grates in `ch2-sarc0006`) while protecting the unoccluded top flat water-film
-            // sky reflection above submerged puddles (`05a8a301`)!
+            // BUG-33: NEVER run screen-space `Stage3EvalBentConeSpecOcc` on Ped stencil pixels
+            // (`(stVal & 3u) == 1u`): characters' thin metallic necklaces, watches, buckles & zippers sit
+            // directly on curved animated bodies where 3D BVH already traces reflections and 2D screen-space
+            // BentCones bleeds chest-crevice depth into the 2-px rim, carving a hard black outline!
             if (opMatId != 21u && opMatId != 22u && opMatId != 29u)
             {
                 float specMul = 1.0f;
@@ -481,18 +510,26 @@ void V2Stage3OpaqueOutCS(
                 Ray bcCamRay = Bridge::computeCameraRay(px);
                 float dLum = dot(dAlb, float3(0.2125f, 0.7154f, 0.0721f));
                 float sLum = dot(sAlb, float3(0.2125f, 0.7154f, 0.0721f));
-                if (bcW > 1u && bcH > 1u && (stVal & 7u) != 6u)
+                if (bcW > 1u && bcH > 1u && (stVal & 7u) != 6u && (stVal & 3u) != 1u)
                 {
-                    // Edge-preserving directional `[0.25, 0.5, 0.25]` filter on full-res `t_RageBentCones`
-                    // cancels 2x2 blue-noise dither while keeping sharp micro-crevice & badge boundaries!
+                    // BUG-33: Depth-gated edge-preserving directional `[0.25, 0.5, 0.25]` filter on
+                    // `t_RageBentCones` cancels 2x2 blue-noise dither without bleeding background
+                    // crevice vectors across foreground metallic silhouettes!
                     int2 bcDim = int2(int(bcW), int(bcH));
                     int2 bcMax = max(bcDim - int2(1, 1), int2(0, 0));
                     int2 bcPx = clamp(int2((float2(px) + 0.5f.xx) * g_Const.view.viewportSizeInv * float2(bcW, bcH)), int2(0, 0), bcMax);
+                    int2 dMax = int2(int(g_Const.ptConsts.imageWidth) - 1, int(g_Const.ptConsts.imageHeight) - 1);
+                    int2 ipx = clamp(int2(px), int2(0, 0), dMax);
+                    float dTol = max(hwDepth * 0.015f, 1e-5f);
                     float3 bcC = t_RageBentCones[bcPx].rgb * 2.0f - 1.0f;
-                    float3 bcL = t_RageBentCones[clamp(bcPx + int2(-1, 0), int2(0, 0), bcMax)].rgb * 2.0f - 1.0f;
-                    float3 bcR = t_RageBentCones[clamp(bcPx + int2( 1, 0), int2(0, 0), bcMax)].rgb * 2.0f - 1.0f;
-                    float3 bcU = t_RageBentCones[clamp(bcPx + int2(0, -1), int2(0, 0), bcMax)].rgb * 2.0f - 1.0f;
-                    float3 bcD = t_RageBentCones[clamp(bcPx + int2(0,  1), int2(0, 0), bcMax)].rgb * 2.0f - 1.0f;
+                    float3 bcL = (abs(abs(t_RageDepth[clamp(ipx + int2(-1, 0), int2(0, 0), dMax)]) - hwDepth) <= dTol)
+                        ? (t_RageBentCones[clamp(bcPx + int2(-1, 0), int2(0, 0), bcMax)].rgb * 2.0f - 1.0f) : bcC;
+                    float3 bcR = (abs(abs(t_RageDepth[clamp(ipx + int2( 1, 0), int2(0, 0), dMax)]) - hwDepth) <= dTol)
+                        ? (t_RageBentCones[clamp(bcPx + int2( 1, 0), int2(0, 0), bcMax)].rgb * 2.0f - 1.0f) : bcC;
+                    float3 bcU = (abs(abs(t_RageDepth[clamp(ipx + int2( 0,-1), int2(0, 0), dMax)]) - hwDepth) <= dTol)
+                        ? (t_RageBentCones[clamp(bcPx + int2( 0,-1), int2(0, 0), bcMax)].rgb * 2.0f - 1.0f) : bcC;
+                    float3 bcD = (abs(abs(t_RageDepth[clamp(ipx + int2( 0, 1), int2(0, 0), dMax)]) - hwDepth) <= dTol)
+                        ? (t_RageBentCones[clamp(bcPx + int2( 0, 1), int2(0, 0), bcMax)].rgb * 2.0f - 1.0f) : bcC;
                     float gX = abs(length(bcR) - length(bcL));
                     float gY = abs(length(bcD) - length(bcU));
                     float3 B = (gX <= gY) ? (0.25f * (bcL + bcR) + 0.5f * bcC) : (0.25f * (bcU + bcD) + 0.5f * bcC);
@@ -508,29 +545,14 @@ void V2Stage3OpaqueOutCS(
                         // Exact retail `1cd9bc63`/`d45b2b89` contract: `t_RageBentCones` modulates specular only.
                         float specShare = saturate(max(sLum / max(dLum + sLum, 1e-4f), bcCoatW * 0.55f));
                         specMul = lerp(1.0f, specOcc, specShare);
-
-                        // BUG-28: Reflect `t_RageBentCones` micro-crevice visibility gently into DLSS-RR
-                        // `u_RRDiffuseAlbedo` (matching `hairDiffAO` & `pomSubOcc`, skipped on Reference
-                        // & characters/hair/eyes/mirrors) so DLSS-RR demodulation preserves razor-sharp
-                        // 3 cm slatted wooden chair & under-pot contact crevices instead of blurring flat!
-                        if ((flags & 16u) == 0u && opMatId != 6u && opMatId != 5u && dLum > 0.02f)
+                        if ((flags & 16u) == 0u && specMul < 0.99f && sLum > 0.02f)
                         {
-                            float3 bcPosW;
-                            float bcDist = 4.0f;
-                            if (Stage3ReconstructPosW(px, hwDepth, bcPosW, bcDist))
-                            {
-                                float bcDiffVis = RageEvalBentConeDiffuseMicroVis(px, N, opMatId, 0.0f, bcDist);
-                                if (bcDiffVis < 0.995f)
-                                {
-                                    float guideMul = lerp(1.0f, sqrt(max(bcDiffVis, 0.09f)), 0.75f);
-                                    dAlb = max(dAlb * guideMul, float3(0.035f, 0.035f, 0.035f));
-                                    u_RRDiffuseAlbedo[px] = float4(dAlb, 1.0f);
-                                }
-                            }
+                            sAlb = max(sAlb * lerp(1.0f, specMul, 0.5f), float3(0.02f, 0.02f, 0.02f));
+                            u_RRSpecAlbedo[px] = float4(sAlb, 1.0f);
                         }
                     }
                 }
-                // Note: recessed POM cavity occlusion (`disp0 > 0.005 m`) is applied physically to
+                // Note: recessed POM cavity occlusion (`relDepth > 0.0015 m`) is applied physically to
                 // the submerged substrate inside `PathTracerSurfaceBridgeDonut.hlsli::loadSurface`,
                 // keeping top puddle reflections 100% unoccluded and DLSS-RR albedo guides crisp!
                 outCol *= specMul;
@@ -544,6 +566,9 @@ void V2Stage3OpaqueOutCS(
             // indoors (`stencil bit 3` set).
             if ((flags & 16u) == 0u)
             {
+                // Keep 100% full-res `Stage3TraceSpecHitT` on sharp mirror/chrome/puddle surfaces
+                // (`coatRoughOut < 0.12f`) and 2x2 quarter-rate on semi-gloss surfaces (`0.12..0.65f`,
+                // where `V2FinalizeRrGuides` already averages 4-9 flat-floor hits inside its 5x5 window).
                 bool needSpecHitT = (coatRoughOut < 0.12f)
                     || (coatRoughOut < 0.65f && ((px.x & 1u) == 0u) && ((px.y & 1u) == 0u));
                 if (needSpecHitT)

@@ -117,6 +117,38 @@ fn classify_shader_layered_kind(joaat: u32) -> u8 {
     }
 }
 
+/// Returns `true` strictly for GTA VI non-BVH fur-ground & grass-terrain shaders (`standard_fur*`,
+/// `terrain_*grass*`, `terrain_uber_*`, `grass_batch*`). Packed into bit 3 of `SHADER_LAYERED_TABLE`
+/// -> bit 24 of `RageMaterialSidecar::shader_type_flags`, so screen-space `t_RageBentCones` diffuse
+/// micro-occlusion runs ONLY on non-BVH grass/fur terrain and NEVER on buildings, walls, cars,
+/// interiors, furniture, asphalt, or 3D BVH props (100% pure Path-Traced GI everywhere else!).
+#[inline]
+fn is_fur_or_grass_terrain_shader(joaat: u32) -> bool {
+    matches!(
+        joaat,
+        0x4FD1_F714 // standard_fur
+        | 0x9B45_DC3D // standard_fur_ground
+        | 0x6A00_337C // standard_with_fur
+        | 0x375D_7F6F // standard_with_fur_ground
+        | 0x3187_3A26 // terrain_lod_2lyr_grass_wetness
+        | 0xD76A_D078 // terrain_lod_grass_wetness
+        | 0xD0CC_DBFB // terrain_uber_4lyr_dpm_dm_hbb
+        | 0x2CB1_9C4A // terrain_uber_4lyr_quicksand_dm_hbb
+        | 0x7584_B19B // terrain_uber_4lyr_snow_dm_hbb
+        | 0x8A0B_759D // terrain_cb_w_4lyr_2tex_blend
+        | 0x10D7_3576 // grass_batch
+        | 0xC54B_6CB2 // grass_batch_camera_aligned
+        | 0x2719_C90F // grass_batch_camera_facing_wind
+        | 0xF309_36D2 // grass_batch_filler
+        | 0x4FC7_0B35 // grass_batch_floating_veg
+        | 0x453B_500C // grass_batch_floating_veg_tess
+        | 0x3917_F504 // grass_batch_floating_veg_wind
+        | 0xC2F0_94ED // grass_batch_nobump
+        | 0xFFD4_3C48 // grass_batch_underwater
+        | 0x3B0C_BEDB // grass_batch_wind
+    )
+}
+
 /// Lazily scans GTA VI's live shader registry once and returns layered_kind (0..=4) for 	ype_id.
 ///
 /// # Safety
@@ -138,6 +170,7 @@ unsafe fn lookup_shader_layered_kind(type_id: u16) -> u8 {
             let pool_base = unsafe { *(pool_g as *const usize) };
             if count > 0 && count <= 16_384 && is_valid_user_ptr(slots_ptr) && is_valid_user_ptr(pool_base) {
                 let mut matched = 0u32;
+                let mut matched_fur_grass = 0u32;
                 let mut f_counts = [0u32; 7];
                 for i in 0..count {
                     // SAFETY: i < count within live retail registry array.
@@ -148,7 +181,8 @@ unsafe fn lookup_shader_layered_kind(type_id: u16) -> u8 {
                         continue;
                     }
                     let kind = classify_shader_layered_kind(joaat);
-                    if kind == 0 {
+                    let is_fur_grass = is_fur_or_grass_terrain_shader(joaat);
+                    if kind == 0 && !is_fur_grass {
                         continue;
                     }
                     let def_addr = pool_base.wrapping_add(def_off);
@@ -163,21 +197,28 @@ unsafe fn lookup_shader_layered_kind(type_id: u16) -> u8 {
                     // SAFETY: def + 0xD14 holds u16 	ype_id.
                     let tid = unsafe { *((def_addr + 0xD14) as *const u16) } as usize;
                     if tid < SHADER_LAYERED_TABLE.len() {
-                        SHADER_LAYERED_TABLE[tid].store(kind, Ordering::Relaxed);
-                        matched += 1;
-                        f_counts[kind as usize] += 1;
+                        let packed = (kind & 7) | if is_fur_grass { 8 } else { 0 };
+                        SHADER_LAYERED_TABLE[tid].store(packed, Ordering::Relaxed);
+                        if kind != 0 {
+                            matched += 1;
+                            f_counts[kind as usize] += 1;
+                        }
+                        if is_fur_grass {
+                            matched_fur_grass += 1;
+                        }
                     }
                 }
                 tracing::info!(
                     registry_count = count,
                     matched_layered = matched,
+                    matched_fur_grass,
                     f2 = f_counts[1],
                     f2_pxm = f_counts[2],
                     f3 = f_counts[3],
                     f4 = f_counts[4],
                     f5_uber2 = f_counts[5],
                     f6_uber4 = f_counts[6],
-                    "hook: initialized retail multi-layer ground/road shader registry (BUG-17a)"
+                    "hook: initialized retail multi-layer ground/road & fur-grass shader registry (BUG-17a/36)"
                 );
             }
         }
@@ -491,7 +532,7 @@ extern "system" fn mat_build_hit_record_detour(
     let original: Original = unsafe { std::mem::transmute(MAT_BUILD_HIT_REC_ORIG.load(Ordering::Acquire)) };
     original(ctx, out_rec, mask_a, mask_b, vb_srv_extra, flag);
 
-    if !crate::render::rtxpt_v2::is_enabled() || ctx.is_null() || out_rec.is_null() {
+    if !crate::render::rtxpt_v2::is_armed() || ctx.is_null() || out_rec.is_null() {
         return;
     }
     let resolve_addr = MAT_RESOLVE_TEX_FN.load(Ordering::Relaxed);
@@ -522,6 +563,13 @@ extern "system" fn mat_build_hit_record_detour(
         };
         let out_rec_38 = *(out_rec.add(0x38) as *const u32);
         let diffuse_srv = (*(out_rec.add(0x34) as *const u32)) & 0x07FF_FFFF;
+        // During Stock (!is_enabled() while armed), fast-skip already-captured static routes (~1 atomic load)
+        // so Stock FPS pays zero steady-state overhead while still capturing boot-time static routes (BUG-35/39)!
+        if !crate::render::rtxpt_v2::is_enabled()
+            && crate::render::rtxpt_v2::material_sidecar::has_exact_route_diff(route_idx, diffuse_srv)
+        {
+            return;
+        }
         let tex_heap_base = *(heap_global as *const usize);
 
         let entity_type = if !entity.is_null() { *entity.add(0x138) } else { 0xFF };
@@ -901,6 +949,7 @@ extern "system" fn mat_build_hit_record_detour(
             }
         }
 
+
         crate::render::rtxpt_v2::material_sidecar::publish(
             route_idx,
             crate::render::rtxpt_v2::material_sidecar::RageMaterialSidecar {
@@ -920,7 +969,11 @@ extern "system" fn mat_build_hit_record_detour(
                     | (u32::from(is_alpha_glass) << 18)
                     | (u32::from(diff_is_non_albedo) << 19)
                     | (u32::from(has_diffuse_alpha) << 20)
-                    | (u32::from(if schema_kind == 0 || schema_kind == 2 { lookup_shader_layered_kind(type_id) & 7 } else { 0 }) << 21),
+                    | {
+                        let lp = lookup_shader_layered_kind(type_id);
+                        (u32::from(if schema_kind == 0 || schema_kind == 2 { lp & 7 } else { 0 }) << 21)
+                            | (u32::from((lp >> 3) & 1) << 24)
+                    },
                 pbr_packed0: flags,
                 diffuse_srv_check: diffuse_srv,
             },
@@ -978,7 +1031,7 @@ extern "system" fn mat_ped_patch_hit_record_detour(
     let original: Original = unsafe { std::mem::transmute(MAT_PED_PATCH_ORIG.load(Ordering::Acquire)) };
     original(hit_rec, table, count, packed);
 
-    if !crate::render::rtxpt_v2::is_enabled() || hit_rec.is_null() || table.is_null() {
+    if !crate::render::rtxpt_v2::is_armed() || hit_rec.is_null() || table.is_null() {
         return;
     }
     let comp_idx = ((packed >> 16) & 0xFF) as usize;

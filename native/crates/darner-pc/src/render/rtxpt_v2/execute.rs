@@ -40,7 +40,7 @@ use super::resources::{
 };
 use super::root_sig::{
     MAT_TABLES_COUNT, OFF_MAT_TABLES, OFF_REF_ACCUM_UAVS, OFF_SHARC_BINDLESS, OFF_SRV,
-    OFF_UAV_DEBUG, OFF_UAV_LAYERS, OFF_UAV_LIGHT_FB, OFF_UAV_OUT, OFF_UAV_PROBE,
+    OFF_UAV_DEBUG, OFF_UAV_LAYERS, OFF_UAV_LIGHT_FB, OFF_UAV_LIGHT_FB_NULL, OFF_UAV_OUT, OFF_UAV_PROBE,
     OFF_UAV_RR_GUIDES, RP_MAT_TABLES, RP_MINI_CONSTS, RP_SAMPLE_CBV, RP_SRV_TABLE, RP_UAV_DEBUG,
     RP_UAV_LAYERS, RP_UAV_LIGHT_FB, RP_UAV_OUT, RP_UAV_PROBE, RP_UAV_RR_GUIDES,
     TOTAL_FRAME_DESCRIPTORS,
@@ -3155,6 +3155,8 @@ fn run_frame_inner(
         }
         write_null_uav_tex2d(device, DXGI_FORMAT_R32_FLOAT, slot_cpu(OFF_UAV_LIGHT_FB + 0));
         write_null_uav_tex2d(device, DXGI_FORMAT_R32_UINT, slot_cpu(OFF_UAV_LIGHT_FB + 1));
+        write_null_uav_tex2d(device, DXGI_FORMAT_R32_FLOAT, slot_cpu(OFF_UAV_LIGHT_FB_NULL + 0));
+        write_null_uav_tex2d(device, DXGI_FORMAT_R32_UINT, slot_cpu(OFF_UAV_LIGHT_FB_NULL + 1));
         for i in 0..super::root_sig::UAV_LAYERS_COUNT {
             write_null_uav_buf(device, slot_cpu(OFF_UAV_LAYERS + i));
         }
@@ -3297,6 +3299,21 @@ fn run_frame_inner(
             list.keep(&spm.resource);
         } else {
             write_null_raw_srv(device, slot_cpu(OFF_SRV + 9));
+        }
+        // BUG-39/40: Bind live Frame-N `t_EntityTintTable` (`t39`) and `t_TintRowTable` (`t40`)
+        // BEFORE `LightsBaker::update_begin` so `V2ScanEmissiveGeomsCS` can look up `emSlot` into
+        // `t_EntityEmissive` (`t54`) on the very first frame and stays submit-order synced!
+        if let Some(ref ett) = snap.entity_tint_table {
+            write_raw_srv(device, &ett.resource, ett.offset, ett.size, slot_cpu(OFF_SRV + 39));
+            list.keep(&ett.resource);
+        } else {
+            write_null_raw_srv(device, slot_cpu(OFF_SRV + 39));
+        }
+        if let Some(ref trt) = snap.tint_row_table {
+            write_raw_srv(device, &trt.resource, trt.offset, trt.size, slot_cpu(OFF_SRV + 40));
+            list.keep(&trt.resource);
+        } else {
+            write_null_raw_srv(device, slot_cpu(OFF_SRV + 40));
         }
         let cube = snap.sky_cube.as_ref().unwrap_or(&engine.persistent.fallback_cube);
         write_cube_srv(device, cube, slot_cpu(OFF_SRV + 10));
@@ -3618,11 +3635,17 @@ fn run_frame_inner(
     } else {
         [0.0, 0.0, 1.0, 1.0]
     };
+    let cloth_tuning = if snap.has_cloth_tuning {
+        [snap.cloth_base_rough, snap.cloth_sheen_desat, 1.0, 0.0]
+    } else {
+        [0.88, 0.5, 0.0, 0.0]
+    };
     let (cloud_params_off, _cloud_params_count) = engine
         .persistent
         .write_cloud_params(
             ring,
             &engine.light_scratch.distant_cloud_params,
+            cloth_tuning,
             bent_cone_diff_params,
             bent_cone_params,
             pom_params,
@@ -3852,8 +3875,11 @@ fn run_frame_inner(
         // supplies exact virtual reflection parallax (matching Stock `dlss/rr/specular_motion.rs`).
         allow_primary_surface_replacement: u32::from(preset_cfg.allow_psr && !is_stage3),
         nee_type: nee_mode as u32,
-        nee_candidate_samples: preset_cfg.nee_candidate_samples,
-        nee_full_samples: preset_cfg.nee_full_samples,
+        // BUG-38: Give `Mode::Reference` 16 WRS candidates / 2 full shadow rays over ~9k indoor
+        // lights (eliminates `1e-3` indoor WRS PDF spikes & grainy walls on `ch1-sarc0010` and
+        // smooths 64-spp moving characters on `bridge-water`!).
+        nee_candidate_samples: if mode == Mode::Reference { 16 } else { preset_cfg.nee_candidate_samples },
+        nee_full_samples: if mode == Mode::Reference { 2 } else { preset_cfg.nee_full_samples },
         ..Default::default()
     };
     let cb_gpu = engine.persistent.write_sample_cb(ring, &cb);
@@ -4044,20 +4070,8 @@ fn run_frame_inner(
     bind_gbuf(36, glass_trans.as_ref(), false);
     bind_gbuf(37, glass_smudge.transparency_layer.as_ref(), false);
     bind_gbuf(38, gbuf_wetness.as_ref(), false);
-    // t39..t41: live 1D tint indirection tables + 48B Skin SSS profile buffer (always bound directly
-    // from `snap` on Native so live frames have 1D entity tints and live Skin SSS profiles!).
-    if let Some(ref ett) = snap.entity_tint_table {
-        write_raw_srv(device, &ett.resource, ett.offset, ett.size, slot_cpu(OFF_SRV + 39));
-        list.keep(&ett.resource);
-    } else {
-        write_null_raw_srv(device, slot_cpu(OFF_SRV + 39));
-    }
-    if let Some(ref trt) = snap.tint_row_table {
-        write_raw_srv(device, &trt.resource, trt.offset, trt.size, slot_cpu(OFF_SRV + 40));
-        list.keep(&trt.resource);
-    } else {
-        write_null_raw_srv(device, slot_cpu(OFF_SRV + 40));
-    }
+    // t39..t40 (`t_EntityTintTable` / `t_TintRowTable`) are already bound before `LightsBaker::update_begin`
+    // and submit-patched in `on_list_submit`; bind t41 (`t_RageSssProfiles`) here.
     if let Some(ref sss) = snap.sss_profiles {
         write_raw_srv(device, &sss.resource, sss.offset, sss.size, slot_cpu(OFF_SRV + 41));
         list.keep(&sss.resource);
@@ -4364,6 +4378,16 @@ fn run_frame_inner(
                 sample_mini[0] = sample_idx;
                 if k > 0 {
                     bind_common();
+                    // BUG-38: Keep NEE-AT temporal feedback writes on `k == 0` ONLY (1 spp/frame
+                    // trains NEE-AT cleanly without overflowing FP16 `FeedbackTotalWeight` across
+                    // 64 burst passes while `k = 1..63` still read the trained light table!).
+                    // SAFETY: open list, live root signature and null UAV descriptors.
+                    unsafe {
+                        list.raw().SetComputeRootDescriptorTable(
+                            RP_UAV_LIGHT_FB,
+                            view_heap.gpu_handle(base_slot + OFF_UAV_LIGHT_FB_NULL),
+                        );
+                    }
                 }
                 // SAFETY: open list, live root signature and 16-dword mini constants.
                 unsafe {
@@ -4386,7 +4410,11 @@ fn run_frame_inner(
                         super::bridge::emit_enhanced_from_legacy(list, &[uav_barrier(&fr.output_color)]);
                     }
                     let exp_ratio_k = if k == 0 { frame_ref_exp_ratio } else { 1.0f32 };
-                    let acc_consts = [render[0], render[1], sample_idx, exp_ratio_k.to_bits()];
+                    // BUG-34/37: Bit 31 marks the first burst pass (`k == 0`) of a new game frame so
+                    // `V2RefAccum.hlsl` resets animated moving pixels ONCE per frame (accumulating a
+                    // full smooth 64 spp across `k = 0..63` instead of resetting down to 1 spp!).
+                    let acc_count_packed = (sample_idx & 0x7FFF_FFFF) | if k == 0 { 0x8000_0000u32 } else { 0u32 };
+                    let acc_consts = [render[0], render[1], acc_count_packed, exp_ratio_k.to_bits()];
                     list.raw().SetComputeRootSignature(&engine.pipelines.ref_accum_rs);
                     list.raw().SetComputeRoot32BitConstants(0, 4, acc_consts.as_ptr().cast(), 0);
                     list.raw().SetComputeRootDescriptorTable(1, view_heap.gpu_handle(base_slot + OFF_REF_ACCUM_UAVS));
@@ -5267,6 +5295,8 @@ fn run_frame_inner(
             has_routing = snap.routing.is_some(),
             attrs_bytes = snap.attributes.as_ref().map_or(0, |b| b.size),
             cards_bytes = snap.shadow_cards.as_ref().map_or(0, |b| b.size),
+            ent_tint_bytes = snap.entity_tint_table.as_ref().map_or(0, |b| b.size),
+            tint_row_bytes = snap.tint_row_table.as_ref().map_or(0, |b| b.size),
             cloud_active,
             cloud_base,
             has_water,

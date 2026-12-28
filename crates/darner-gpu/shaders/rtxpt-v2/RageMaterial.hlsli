@@ -136,6 +136,7 @@ struct RageDecodedMaterial
     float3 emissive;
     float3 hairHeadNormalW;
     float3 hairTangentW;
+    float  anisotropy;
     float  darnerAux;
     float  darnerParam6;
     uint   darnerMatClass;
@@ -168,15 +169,26 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
     bool isBlurTrans = (m.matFlags & RAGE_MAT_BLUR_TRANS) != 0u;
     bool isEmissive  = ((m.matFlags & RAGE_MAT_EMISSIVE) != 0u) && !isClearcoat;
     bool isRetro     = (m.matId == 9u || m.matId == 23u || m.matId == 25u);
-    // Live `*scene + 0x2C0` iridescence thickness fade (`+0x144`), packed at `t_CloudShadowParams[511].z`.
+    // Live `*scene + 0x2C0` iridescence thickness fade (`+0x144` at `[511].z`) and
+    // cloth sheen/aniso tuning (`+0x13C` `clothBaseRough`, `+0x140` `clothSheenDesat` at `[507].xy`).
     uint csCount = 0u, csStride = 0u;
     t_CloudShadowParams.GetDimensions(csCount, csStride);
     float iridFade = 0.05f;
+    float clothBaseRough = 0.88f;
+    float clothSheenDesat = 0.5f;
     if (csCount >= 512u)
     {
         float4 mt = t_CloudShadowParams[511u];
         if (mt.w > 0.5f && isfinite(mt.z) && mt.z > 1e-5f && mt.z <= 1.0f)
             iridFade = mt.z;
+        float4 ct = t_CloudShadowParams[507u];
+        if (ct.z > 0.5f)
+        {
+            if (isfinite(ct.x) && ct.x >= 0.01f && ct.x <= 1.0f)
+                clothBaseRough = ct.x;
+            if (isfinite(ct.y) && ct.y >= 0.0f && ct.y <= 1.0f)
+                clothSheenDesat = ct.y;
+        }
     }
     // Retail `Game\shaders.rpf` audit: `matId 2` is `ANISOTROPY` (brushed metal) and `matId 27` is
     // `TERRAIN_GLINTS_TRANSLUCENCY` — NEVER vegetation! Foliage uses `matId 5` (`TRANSLUCENCY`).
@@ -243,6 +255,48 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
     }
     if (nDotV < 0.04f)
         n = normalize(n - V * (nDotV - 0.04f));
+
+    // BUG-34: Exact retail Duff-2017 ONB tangent & signed anisotropy decode across ALL 4 anisotropic
+    // materials (`matId 2` `e9dc7a3a`, `matId 13` `509c6f56`, `matId 18` `eb85ee57`, `matId 19` `677ea27c`).
+    if (m.matId == 2u || m.matId == 13u || m.matId == 18u || m.matId == 19u)
+    {
+        float drynessA = 1.0f - saturate(extra3.g);
+        float sA = 0.0f;
+        bool swapA = false;
+        float anisoRaw = 0.0f;
+        if (m.matId == 13u)
+        {
+            uint e4r8 = (uint)round(saturate(extra4.r) * 255.0f);
+            swapA = (e4r8 & 64u) != 0u;
+            bool negA = (e4r8 & 128u) != 0u;
+            float ang01 = (float)(e4r8 & 63u) * (1.0f / 63.0f);
+            sA = 0.70710678f * ang01;
+            anisoRaw = negA ? -0.8f : 0.8f;
+        }
+        else
+        {
+            float e4gS = saturate(extra4.g);
+            uint qA = (uint)floor(e4gS * (255.0f / 128.0f) + (1.0f / 255.0f));
+            swapA = (qA & 1u) != 0u;
+            float aniso01 = saturate((e4gS - (float)qA * (128.0f / 255.0f)) * (255.0f / 127.0f));
+            anisoRaw = clamp(aniso01 * 2.0f - 1.0f, -0.95f, 0.95f);
+            sA = 0.70710678f * saturate(extra4.r);
+        }
+        float anisoEff = clamp(anisoRaw, -0.95f, 0.95f) * drynessA;
+        if (abs(anisoEff) > 0.01f)
+        {
+            float cA = sqrt(saturate(1.0f - sA * sA));
+            float uA = swapA ? cA : sA;
+            float vA = swapA ? sA : cA;
+            float sgnA = (n.z >= 0.0f) ? 1.0f : -1.0f;
+            float invZA = rcp(sgnA + n.z);
+            float bA = n.x * n.y * invZA;
+            float3 e1A = float3(sgnA * n.x * n.x * invZA - 1.0f, sgnA * bA, sgnA * n.x);
+            float3 e2A = float3(bA, n.y * n.y * invZA - sgnA, n.y);
+            tStrand = normalize(uA * e1A + vA * e2A);
+            m.anisotropy = anisoEff;
+        }
+    }
 
     float rawRough = 1.0f - saturate(gbuf1.r);
 
@@ -387,7 +441,9 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
         // Packed in bits `[0..4]` (`bit 5 == 0`) so `bit 5 == 1` sub-modes carry `RETROREFLECTION` & `IRIDESCENCE`.
         float roughHaze = clamp(rawRough, 0.0f, 0.2f);
         float hazeWeight = saturate((1.0f - saturate(extra3.g)) * saturate(gbuf2.a));
-        effRough = 0.045f;
+        // BUG-38: Preserve crisp mirror base lobe (`0.004f`) on metallic/high-F0 `matId 10` dusty
+        // mirrors while keeping the secondary dusty haze lobe intact!
+        effRough = (metal > 0.70f || f0Max > 0.60f) ? 0.004f : 0.045f;
         if (hazeWeight > 0.004f && roughHaze > 0.001f)
         {
             uint r5 = min((uint)round(saturate(roughHaze * 5.0f) * 31.0f), 31u);
@@ -502,17 +558,44 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
         }
         else if (isClothSheen)
         {
+            // BUG-34: Exact retail `eb85ee57dc64978f` (`matId 18`) & `677ea27c05f1a634` (`matId 19`):
+            // 1. Decode RGB555 `sheenColor` in `Extra4.ba`, scaled by `dryness`.
+            // 2. Boost base GGX `F0` by `25.0 * f0Raw * sheenColor` (`000ef8..000f54`).
+            // 3. Bit 15 (`u16 & 0x8000`) desaturates `f0Sheen` (NOT `sheenColor`) on BOTH matId 18 & 19
+            //    by live `*scene+0x2C0[+0x140]` (`clothSheenDesat`).
+            // 4. Blend `effF0` and conserve diffuse albedo by `(1 - max3(effF0)) / (1 - max3(f0Raw))`.
+            // 5. Load `matId 18` `baseRoughDry` live from `*scene+0x2C0[+0x13C]` (`clothBaseRough`).
             uint eb = (uint)round(saturate(extra4.b) * 255.0f);
             uint ea = (uint)round(saturate(extra4.a) * 255.0f);
             uint u16 = (ea << 8u) | eb;
             float3 sheenSrgb = float3((float)(u16 & 31u), (float)((u16 >> 5u) & 31u), (float)((u16 >> 10u) & 31u)) * (1.0f / 31.0f);
             sheenColor = RageIecSrgbToLinear(sheenSrgb) * dryness;
-            if (!isClothSss && ((u16 & 0x8000u) != 0u))
+            float3 f0Raw = isClothSss ? f0.rrr : f0;
+            float3 f0Sheen = saturate(25.0f * f0Raw * sheenColor);
+            if ((u16 & 0x8000u) != 0u)
             {
-                float luma = dot(sheenColor, float3(0.2125f, 0.7154f, 0.0721f));
-                sheenColor = lerp(sheenColor, luma.xxx, 0.5f);
+                float luma = dot(f0Sheen, float3(0.2125f, 0.7154f, 0.0721f));
+                f0Sheen = lerp(f0Sheen, luma.xxx, clothSheenDesat);
             }
-            baseRoughDry = isClothSss ? saturate(gbuf2.g) : 0.88f;
+            if (isClothSss)
+            {
+                float maxSh = max(sheenColor.r, max(sheenColor.g, sheenColor.b));
+                float tW = saturate(33.333336f * maxSh);
+                float smoothW = tW * tW * (3.0f - 2.0f * tW);
+                effF0 = lerp(f0Raw, f0Sheen, smoothW * dryness);
+                float maxEffF0 = max(effF0.r, max(effF0.g, effF0.b));
+                float3 albUncons = baseAlb / max(1.0f - f0Raw.x, 1e-4f);
+                baseAlb = saturate(lerp(baseAlb, albUncons, smoothW) * saturate(1.0f - maxEffF0));
+                baseRoughDry = saturate(gbuf2.g);
+            }
+            else
+            {
+                effF0 = lerp(f0Raw, f0Sheen, dryness);
+                float maxEffF0 = max(effF0.r, max(effF0.g, effF0.b));
+                float maxRawF0 = max(f0Raw.r, max(f0Raw.g, f0Raw.b));
+                baseAlb = saturate(baseAlb * saturate(1.0f - maxEffF0) / max(1.0f - maxRawF0, 1e-4f));
+                baseRoughDry = clothBaseRough;
+            }
         }
         else
         {
@@ -702,12 +785,13 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
         trans = saturate(trans) * 0.45f;
     }
 
-    // BUG-17(a) + BUG-17(b) + BUG-21: Upstream `BxDF.hlsli` has `kMinRoughness = 0.04f`.
-    // Preserve true sharp mirror reflections (`0.004f`) on polished mirrors & chrome (`rawRough < 0.04f
-    // && metal > 0.70f`, e.g. `ch1-sarc0010` bathroom oval mirror & `car-palms` chrome rocker panel
-    // reflecting 1 cm pebbled asphalt!) while keeping rougher surfaces at `>= 0.045f` and handling
-    // curved-bevel DLSS-RR denoising in `V2Stage3OpaqueOut.hlsl`!
-    bool isSharpMirrorMetal = (rawRough < 0.04f && metal > 0.70f);
+    // BUG-17(a) + BUG-17(b) + BUG-21 + BUG-35: Upstream `BxDF.hlsli` has `kMinRoughness = 0.04f`.
+    // Preserve true sharp mirror reflections (`0.004f`) ONLY on pure `STANDARD` isotropic metals
+    // (`rawRough < 0.04f && metal > 0.70f`) so `CLEARCOAT`/`WETCOAT`/`HAZE`/`ANISO` metals never
+    // enter FalcorBSDF's delta-specular branch where `eval()` returns `(0,0,0)`!
+    bool isSharpMirrorMetal = (m.darnerMatClass == DARNER_BSDF_CLASS_STANDARD)
+        && (abs(m.anisotropy) <= 0.01f)
+        && (rawRough < 0.04f && metal > 0.70f);
     float minRough = isSharpMirrorMetal ? 0.004f : 0.045f;
     m.normalW = n;
     m.diffuse = baseAlb;
@@ -1241,7 +1325,11 @@ inline void RageDecodeSecondarySurface(
 
     RageMaterialSidecar sidecar;
     bool isStrandHair = (diffSlot == 0u) && ((routeFlags & 0x08u) != 0u);
-    bool hasSidecar = ((diffSlot >= 16u && diffSlot < heapLim) || isStrandHair)
+    // BUG-35: Multi-layer `standard_uber_{2,4,8}lyr*` parking-lot asphalt & roads (`schema_kind == 2`)
+    // bind `diffSlot == 0` in `R[+0x34]` and store all layer textures in `t_RageMatHeap[R[+0x40]]`!
+    // Allow direct `routeIdx` sidecar lookup for `diffSlot == 0` too (`RageLookupMaterialSidecar`
+    // already gates the shared hash-table probe on `diffuseSrv >= 16u`!).
+    bool hasSidecar = (diffSlot < heapLim)
         && RageLookupMaterialSidecar(routeIdx, diffSlot, sidecar);
     bool isPedEntity = hasSidecar && ((sidecar.pbrPacked0 & 64u) != 0u);
     uint schemaKind = hasSidecar ? ((sidecar.shaderTypeFlags >> 16u) & 3u) : 0u;
@@ -1278,7 +1366,7 @@ inline void RageDecodeSecondarySurface(
     uint layeredKind = hasSidecar ? ((sidecar.shaderTypeFlags >> 21u) & 7u) : 0u;
 
     bool wantSmoothN = wantDetail && hasTriVerts;
-    bool wantTex = (heapLim > 1024u && (diffSlot >= 16u && diffSlot < heapLim || schemaKind == 2u || layeredKind != 0u)) || hasStudioPed || isVehShader;
+    bool wantTex = (heapLim > 1024u && ((diffSlot >= 16u && diffSlot < heapLim) || schemaKind == 2u || layeredKind != 0u)) || hasStudioPed || isVehShader;
 
     if (wantSmoothN || wantTex)
     {
@@ -1777,12 +1865,19 @@ inline void RageDecodeSecondarySurface(
         uint matTexOff = t_RageRouting.Load(routeBase + 64u);
         uint matCbv1Off = t_RageRouting.Load(routeBase + 56u);
         uint reqTex = (layeredKind == 5u) ? 0x2Cu : 0x44u;
-        if (matTexOff + reqTex <= matHeapBytes && matCbv1Off + 0x80u <= matHeapBytes)
+        if (matTexOff > 0u && matTexOff + reqTex <= matHeapBytes)
         {
-            float4 uv0SB = asfloat(t_RageMatHeap.Load4(matCbv1Off + 0x00u));
-            float4 uv1SB = asfloat(t_RageMatHeap.Load4(matCbv1Off + 0x10u));
-            float4 lyrSel = asfloat(t_RageMatHeap.Load4(matCbv1Off + 0x20u));
-            float splatSel = asfloat(t_RageMatHeap.Load(matCbv1Off + 0x70u));
+            float4 uv0SB = float4(1.0f, 1.0f, 0.0f, 0.0f);
+            float4 uv1SB = float4(1.0f, 1.0f, 0.0f, 0.0f);
+            float4 lyrSel = float4(1.0f, 1.0f, 1.0f, 1.0f);
+            float splatSel = 1.0f;
+            if (matCbv1Off > 0u && matCbv1Off + 0x80u <= matHeapBytes)
+            {
+                uv0SB = asfloat(t_RageMatHeap.Load4(matCbv1Off + 0x00u));
+                uv1SB = asfloat(t_RageMatHeap.Load4(matCbv1Off + 0x10u));
+                lyrSel = asfloat(t_RageMatHeap.Load4(matCbv1Off + 0x20u));
+                splatSel = asfloat(t_RageMatHeap.Load(matCbv1Off + 0x70u));
+            }
             if (!all(isfinite(uv0SB)) || (abs(uv0SB.x) < 1e-4f && abs(uv0SB.y) < 1e-4f) || abs(uv0SB.x) > 512.0f || abs(uv0SB.y) > 512.0f)
                 uv0SB = float4(1.0f, 1.0f, 0.0f, 0.0f);
             if (!all(isfinite(uv1SB)) || (abs(uv1SB.x) < 1e-4f && abs(uv1SB.y) < 1e-4f) || abs(uv1SB.x) > 512.0f || abs(uv1SB.y) > 512.0f)

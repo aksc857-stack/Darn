@@ -265,6 +265,76 @@ inline void DarnerBuildCoatBasis(float3 n, out float3 t, out float3 b)
     b = float3(bb, s + n.y * n.y * a, -n.y);
 }
 
+// BUG-34: Exact retail GTA VI Heitz (2014/2018) Anisotropic GGX (`eb85ee57`, `677ea27c`,
+// `e9dc7a3a`, `509c6f56` — `matId 2, 13, 18, 19`):
+// `alphaT = max(0.001, alpha * (1 + anisoEff))`, `alphaB = max(0.001, alpha * (1 - anisoEff))`.
+inline float DarnerAnisoGgxD(float3 h, float aT, float aB)
+{
+    float hx = h.x / aT;
+    float hy = h.y / aB;
+    float d = hx * hx + hy * hy + h.z * h.z;
+    return rcp(max(K_PI * aT * aB * d * d, 1e-8f));
+}
+
+inline float3 DarnerEvalAnisoGGX(float3 wi, float3 wo, float3 f0, float aT, float aB)
+{
+    if (wi.z <= kMinCosTheta || wo.z <= kMinCosTheta)
+        return float3(0.0f, 0.0f, 0.0f);
+    float3 h = wi + wo;
+    float hLen2 = dot(h, h);
+    if (hLen2 <= 1e-8f)
+        return float3(0.0f, 0.0f, 0.0f);
+    h *= rsqrt(hLen2);
+    float D = DarnerAnisoGgxD(h, aT, aB);
+    float lV = sqrt((aT * wi.x) * (aT * wi.x) + (aB * wi.y) * (aB * wi.y) + wi.z * wi.z);
+    float lL = sqrt((aT * wo.x) * (aT * wo.x) + (aB * wo.y) * (aB * wo.y) + wo.z * wo.z);
+    float V = 0.5f / max(wo.z * lV + wi.z * lL, 1e-6f);
+    float om = 1.0f - saturate(dot(wi, h));
+    float om2 = om * om;
+    float3 F = f0 + (1.0f - f0) * (om2 * om2 * om);
+    return F * (D * V * wo.z);
+}
+
+inline float DarnerPdfAnisoGGX(float3 wi, float3 wo, float aT, float aB)
+{
+    if (wi.z <= kMinCosTheta || wo.z <= kMinCosTheta)
+        return 0.0f;
+    float3 h = wi + wo;
+    float hLen2 = dot(h, h);
+    if (hLen2 <= 1e-8f)
+        return 0.0f;
+    h *= rsqrt(hLen2);
+    float D = DarnerAnisoGgxD(h, aT, aB);
+    float lV = sqrt((aT * wi.x) * (aT * wi.x) + (aB * wi.y) * (aB * wi.y) + wi.z * wi.z);
+    float g1V = (2.0f * wi.z) / max(wi.z + lV, 1e-6f);
+    return (D * g1V) / max(4.0f * wi.z, 1e-6f);
+}
+
+inline bool DarnerSampleAnisoGGX(float3 wi, float2 u, float aT, float aB, out float3 wo, out float pdf)
+{
+    wo = float3(0.0f, 0.0f, 0.0f);
+    pdf = 0.0f;
+    if (wi.z <= kMinCosTheta)
+        return false;
+    float3 Vh = normalize(float3(aT * wi.x, aB * wi.y, wi.z));
+    float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+    float3 T1 = (lensq > 1e-7f) ? (float3(-Vh.y, Vh.x, 0.0f) * rsqrt(lensq)) : float3(1.0f, 0.0f, 0.0f);
+    float3 T2 = cross(Vh, T1);
+    float r = sqrt(saturate(u.x));
+    float phi = 6.283185307f * u.y;
+    float t1 = r * cos(phi);
+    float t2 = r * sin(phi);
+    float s = 0.5f * (1.0f + Vh.z);
+    t2 = (1.0f - s) * sqrt(max(0.0f, 1.0f - t1 * t1)) + s * t2;
+    float3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0f, 1.0f - t1 * t1 - t2 * t2)) * Vh;
+    float3 h = normalize(float3(aT * Nh.x, aB * Nh.y, max(0.0f, Nh.z)));
+    wo = reflect(-wi, h);
+    if (wo.z <= kMinCosTheta)
+        return false;
+    pdf = DarnerPdfAnisoGGX(wi, wo, aT, aB);
+    return pdf > 1e-6f;
+}
+
 struct DarnerFalcorBSDF
 {
     FalcorBSDF base;
@@ -276,6 +346,7 @@ struct DarnerFalcorBSDF
     float3     sheenColor;   // Sheen (`78a7a69c`): direct linear sheen albedo carried via `data.Transmission()`
     float3     nHeadLocal;   // Hair macro head normal `N_head` in local strand frame (default (0,0,1))
     float      skinBackTrans;// Skin backlit ear/nostril thinness transmission (NEE-only, never steals front diffuse or GI!)
+    float      anisoEff;     // BUG-34: Signed Heitz (2014) anisotropy [-0.95, +0.95] decoded from eta (> 2.0)
 
     // Second GGX specular lobe shared by Skin (`01999631` Lobe 2) and WetCoat/Eye (`05a8a301` / `TL_PS_PBR_MATERIAL_EYE`).
     SpecularReflectionMicrofacet coatSpec;
@@ -291,7 +362,9 @@ struct DarnerFalcorBSDF
         float3 inNHeadLocal = float3(0.0f, 0.0f, 1.0f),
         float inCoatNdotV = -1.0f)
     {
-        base.__init(shadingFlags, N, V, data, eta);
+        anisoEff = (eta > 2.0f && eta < 4.5f) ? clamp(eta - 3.0f, -0.95f, 0.95f) : 0.0f;
+        float baseEta = (eta > 2.0f && eta < 4.5f) ? (1.0f / 1.5f) : eta;
+        base.__init(shadingFlags, N, V, data, baseEta);
         darnerClass = DarnerGetShadingClass(shadingFlags);
         darnerParam6Raw = DarnerGetShadingParam6Raw(shadingFlags);
         darnerAux = DarnerGetShadingAux(shadingFlags);
@@ -610,6 +683,100 @@ struct DarnerFalcorBSDF
         return evalHairIndirect(wi, wo);
     }
 
+    float3 evalBaseSpec(const float3 wi, const float3 wo)
+    {
+        if (base.pSpecularReflection <= 0.0f)
+            return float3(0.0f, 0.0f, 0.0f);
+        [branch] if (abs(anisoEff) > 0.01f)
+        {
+            float baseAlpha = max(0.001f, base.specularReflection.alpha);
+            float aT = max(0.001f, baseAlpha * (1.0f + anisoEff));
+            float aB = max(0.001f, baseAlpha * (1.0f - anisoEff));
+            return (1.0f - base.specTrans) * DarnerEvalAnisoGGX(wi, wo, base.specularReflection.albedo, aT, aB);
+        }
+        return (1.0f - base.specTrans) * base.specularReflection.eval(wi, wo);
+    }
+
+    float4 evalBase(const float3 wi, const float3 wo)
+    {
+        [branch] if (abs(anisoEff) <= 0.01f)
+            return base.eval(wi, wo);
+        if (wi.z <= kMinCosTheta || wo.z <= kMinCosTheta)
+            return float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float3 diff = (base.pDiffuseReflection > 0.0f)
+            ? ((1.0f - base.specTrans) * (1.0f - base.diffTrans) * base.diffuseReflection.eval(wi, wo))
+            : float3(0.0f, 0.0f, 0.0f);
+        float3 spec = evalBaseSpec(wi, wo);
+        return float4(diff + spec, Average(spec));
+    }
+
+    float evalBasePdf(const float3 wi, const float3 wo)
+    {
+        [branch] if (abs(anisoEff) <= 0.01f)
+            return base.evalPdf(wi, wo);
+        if (wi.z <= kMinCosTheta || wo.z <= kMinCosTheta)
+            return 0.0f;
+        float baseAlpha = max(0.001f, base.specularReflection.alpha);
+        float aT = max(0.001f, baseAlpha * (1.0f + anisoEff));
+        float aB = max(0.001f, baseAlpha * (1.0f - anisoEff));
+        float pdfD = (base.pDiffuseReflection > 0.0f) ? (base.pDiffuseReflection * (wo.z * K_1_PI)) : 0.0f;
+        float pdfS = (base.pSpecularReflection > 0.0f) ? (base.pSpecularReflection * DarnerPdfAnisoGGX(wi, wo, aT, aB)) : 0.0f;
+        return pdfD + pdfS;
+    }
+
+    bool sampleBase(const float3 wi, out float3 wo, out float pdf, out float3 weight, out uint lobe, out float lobeP,
+#if !RecycleSelectSamples
+        float4 preGeneratedSample
+#else
+        float3 preGeneratedSample
+#endif
+    )
+    {
+        [branch] if (abs(anisoEff) <= 0.01f)
+            return base.sample(wi, wo, pdf, weight, lobe, lobeP, preGeneratedSample);
+        wo = float3(0.0f, 0.0f, 0.0f);
+        pdf = 0.0f;
+        weight = float3(0.0f, 0.0f, 0.0f);
+        lobe = (uint)LobeType::DiffuseReflection;
+        lobeP = 0.0f;
+        if (wi.z <= kMinCosTheta)
+            return false;
+        float baseAlpha = max(0.001f, base.specularReflection.alpha);
+        float aT = max(0.001f, baseAlpha * (1.0f + anisoEff));
+        float aB = max(0.001f, baseAlpha * (1.0f - anisoEff));
+        float pDiff = max(base.pDiffuseReflection, 0.0f);
+        float pSpec = max(base.pSpecularReflection, 0.0f);
+        float pSum = pDiff + pSpec;
+        if (pSum <= 1e-6f)
+            return false;
+        pDiff /= pSum;
+        pSpec /= pSum;
+        float uSel = preGeneratedSample.z;
+        if (uSel < pSpec && pSpec > 0.0f)
+        {
+            float sPdf = 0.0f;
+            if (!DarnerSampleAnisoGGX(wi, preGeneratedSample.xy, aT, aB, wo, sPdf))
+                return false;
+            lobe = (uint)LobeType::SpecularReflection;
+            lobeP = pSpec;
+            pdf = pSpec * sPdf + pDiff * (wo.z * K_1_PI);
+        }
+        else
+        {
+            float dPdf = 0.0f;
+            wo = sample_cosine_hemisphere_concentric(preGeneratedSample.xy, dPdf);
+            if (wo.z <= kMinCosTheta)
+                return false;
+            lobe = (uint)LobeType::DiffuseReflection;
+            lobeP = pDiff;
+            pdf = pDiff * dPdf + ((pSpec > 0.0f) ? (pSpec * DarnerPdfAnisoGGX(wi, wo, aT, aB)) : 0.0f);
+        }
+        if (!(pdf > 1e-6f))
+            return false;
+        weight = min(evalBase(wi, wo).rgb / pdf, float3(16.0f, 16.0f, 16.0f));
+        return all(isfinite(weight));
+    }
+
     float4 eval(const float3 wi, const float3 wo)
     {
         if (darnerClass == DARNER_BSDF_CLASS_HAIR)
@@ -734,7 +901,7 @@ struct DarnerFalcorBSDF
                 if (base.pDiffuseReflection > 0.0f)
                     diffuse += (1.0f - base.specTrans) * (1.0f - base.diffTrans) * base.diffuseReflection.eval(wi, wo) * (tCoatDiff * iridScaleD);
                 if (base.pSpecularReflection > 0.0f)
-                    specular += (1.0f - base.specTrans) * base.specularReflection.eval(wi, wo) * (tCoatSpec * iridScaleS);
+                    specular += evalBaseSpec(wi, wo) * (tCoatSpec * iridScaleS);
             }
             return float4(diffuse + specular, Average(specular));
         }
@@ -749,7 +916,7 @@ struct DarnerFalcorBSDF
                 return float4(0.0f, 0.0f, 0.0f, 0.0f);
             if (wo.z > kMinCosTheta)
             {
-                float4 baseVal = base.eval(wi, wo);
+                float4 baseVal = evalBase(wi, wo);
                 if (darnerClass == DARNER_BSDF_CLASS_BLURTRANS)
                     return baseVal;
 
@@ -763,9 +930,7 @@ struct DarnerFalcorBSDF
                 {
                     // Exact `95088e9d` (`matId 20` `SHEEN_IRIDESCENCE`): apply Airy thin-film Fresnel to
                     // under-sheen base GGX + `(1-F)` diffuse!
-                    float3 specVal = (base.pSpecularReflection > 0.0f)
-                        ? ((1.0f - base.specTrans) * base.specularReflection.eval(wi, wo))
-                        : float3(0.0f, 0.0f, 0.0f);
+                    float3 specVal = evalBaseSpec(wi, wo);
                     float3 diffVal = max(baseVal.rgb - specVal, 0.0f.xxx);
                     float3 specI = specVal * iridScaleS;
                     float3 diffI = diffVal * iridScaleD;
@@ -790,9 +955,7 @@ struct DarnerFalcorBSDF
                         float bTI = 0.25f * uI * (uI * uI + 3.0f);
                         frontDiffScale = 1.0f - min(bTI * 0.55f, 0.42f);
                     }
-                    float3 specVal = (base.pSpecularReflection > 0.0f)
-                        ? ((1.0f - base.specTrans) * base.specularReflection.eval(wi, wo))
-                        : float3(0.0f, 0.0f, 0.0f);
+                    float3 specVal = evalBaseSpec(wi, wo);
                     float3 diffVal = max(baseVal.rgb - specVal, 0.0f.xxx);
                     baseVal = float4(diffVal * frontDiffScale + specVal, baseVal.a);
                 }
@@ -863,8 +1026,8 @@ struct DarnerFalcorBSDF
             }
             return float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
-        float4 v = base.eval(wi, wo);
-        if (g_DarnerNeeIsDirectLight && g_DarnerNeeTrueRadius > g_DarnerNeeProxyRadius + 0.02f && base.pSpecularReflection > 0.0f && wo.z > kMinCosTheta)
+        float4 v = evalBase(wi, wo);
+        if (abs(anisoEff) <= 0.01f && g_DarnerNeeIsDirectLight && g_DarnerNeeTrueRadius > g_DarnerNeeProxyRadius + 0.02f && base.pSpecularReflection > 0.0f && wo.z > kMinCosTheta)
         {
             // BUG-30: Energy-conserving Karis area-light specular (`d45b2b89:@003578..@0035d4`):
             // Widen the GGX NDF alpha by the unsampled excess bulb radius `(r_true - r_proxy) / (2*d)`
@@ -931,7 +1094,7 @@ struct DarnerFalcorBSDF
             if (wo.z < -kMinCosTheta)
                 return pTrans * abs(wo.z) * K_1_PI;
             if (wo.z > kMinCosTheta)
-                return pUni * inv2Pi + pBase * base.evalPdf(wi, wo);
+                return pUni * inv2Pi + pBase * evalBasePdf(wi, wo);
             return 0.0f;
         }
         if ((darnerClass == DARNER_BSDF_CLASS_SKIN || DarnerIsCoatClass(darnerClass) || darnerClass == DARNER_BSDF_CLASS_HAZE) && pCoatSpec > 0.0f)
@@ -944,12 +1107,12 @@ struct DarnerFalcorBSDF
                 float3 woC = float3(dot(wo, tC), dot(wo, bC), dot(wo, nHeadLocal));
                 if (min(wiC.z, woC.z) < kMinCosTheta)
                     return 0.0f;
-                float bPdf = (min(wi.z, wo.z) >= kMinCosTheta) ? base.evalPdf(wi, wo) : 0.0f;
+                float bPdf = (min(wi.z, wo.z) >= kMinCosTheta) ? evalBasePdf(wi, wo) : 0.0f;
                 return pBaseScale * bPdf + pCoatSpec * coatSpec.evalPdf(wiC, woC);
             }
-            return pBaseScale * base.evalPdf(wi, wo) + pCoatSpec * coatSpec.evalPdf(wi, wo);
+            return pBaseScale * evalBasePdf(wi, wo) + pCoatSpec * coatSpec.evalPdf(wi, wo);
         }
-        return base.evalPdf(wi, wo);
+        return evalBasePdf(wi, wo);
     }
 
     bool sample(const float3 wi, out float3 wo, out float pdf, out float3 weight, out uint lobe, out float lobeP,
@@ -962,7 +1125,7 @@ struct DarnerFalcorBSDF
     {
         if (darnerClass == DARNER_BSDF_CLASS_STANDARD)
         {
-            return base.sample(wi, wo, pdf, weight, lobe, lobeP, preGeneratedSample);
+            return sampleBase(wi, wo, pdf, weight, lobe, lobeP, preGeneratedSample);
         }
 
         const float inv2Pi = 0.5f * K_1_PI;
@@ -1053,7 +1216,7 @@ struct DarnerFalcorBSDF
             float phi = 6.283185307f * preGeneratedSample.y;
             wo = float3(r * cos(phi), r * sin(phi), z);
             float pBase = max(1.0f - sheenTransP - sheenUniP, 1e-5f);
-            pdf = sheenUniP * inv2Pi + pBase * base.evalPdf(wi, wo);
+            pdf = sheenUniP * inv2Pi + pBase * evalBasePdf(wi, wo);
             lobe = (uint)LobeType::SpecularReflection;
             lobeP = sheenUniP;
         }
@@ -1073,14 +1236,14 @@ struct DarnerFalcorBSDF
                 if (wiC.z < kMinCosTheta || !coatSpec.sample(wiC, woC, sPdf, sWeight, lobe, sLobeP, sSample) || woC.z < kMinCosTheta)
                     return false;
                 wo = tC * woC.x + bC * woC.y + nHeadLocal * woC.z;
-                float bPdf = (min(wi.z, wo.z) >= kMinCosTheta) ? base.evalPdf(wi, wo) : 0.0f;
+                float bPdf = (min(wi.z, wo.z) >= kMinCosTheta) ? evalBasePdf(wi, wo) : 0.0f;
                 pdf = pCoatSpec * sPdf + pBaseScale * bPdf;
             }
             else
             {
                 if (!coatSpec.sample(wi, wo, sPdf, sWeight, lobe, sLobeP, sSample))
                     return false;
-                pdf = pCoatSpec * sPdf + pBaseScale * base.evalPdf(wi, wo);
+                pdf = pCoatSpec * sPdf + pBaseScale * evalBasePdf(wi, wo);
             }
             lobeP = pCoatSpec * sLobeP;
         }
@@ -1100,8 +1263,16 @@ struct DarnerFalcorBSDF
             float bPdf = 0.0f;
             float3 bWeight = 0.0f;
             float bLobeP = 0.0f;
-            if (!base.sample(wi, wo, bPdf, bWeight, lobe, bLobeP, bSample))
+            if (!sampleBase(wi, wo, bPdf, bWeight, lobe, bLobeP, bSample))
                 return false;
+            if ((lobe & (uint)LobeType::Delta) != 0u)
+            {
+                // BUG-35: Never divide a delta reflection sample through continuous `eval(wi, wo)`!
+                pdf = 0.0f;
+                lobeP = keepP * bLobeP;
+                weight = min(bWeight / keepP, float3(16.0f, 16.0f, 16.0f));
+                return all(isfinite(weight));
+            }
             if (pCoatSpec > 0.0f && darnerClass == DARNER_BSDF_CLASS_WETCOAT)
             {
                 float3 tC, bC;

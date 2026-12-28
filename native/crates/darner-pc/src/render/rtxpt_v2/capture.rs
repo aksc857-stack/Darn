@@ -913,14 +913,17 @@ unsafe fn handle_stage3_opaque(rec: &mut Recorder) -> InterceptAction {
     let r = rec.shared();
     // SAFETY: caller's contract.
     let (g0, g1, g2, e3, e4, w5, st, im, bent_cones, scene_depth, shadow_tbl, sss_prof, s3_light_recs, s3_light_cols, hair_luts) = unsafe {
-        // Capture mat tuning (+0x2C0 = entry 22, +0x124..+0x148), BentCones specOccStrength (+0x228),
-        // and POM depth scale (+0x300 = entry 24, +0x134).
+        // Capture mat tuning (+0x2C0 = entry 22, +0x124..+0x148 including cloth +0x13C/+0x140),
+        // BentCones specOccStrength (+0x228), and POM depth scale (+0x300 = entry 24, +0x134).
         let mut mt_buf = [0u8; 0x150];
         if read_cbv_bytes(rec, Pipe::Graphics, 0, 22, &mut mt_buf) {
             let rr = f32::from_le_bytes(mt_buf[0x124..0x128].try_into().unwrap());
             let ri = f32::from_le_bytes(mt_buf[0x12C..0x130].try_into().unwrap());
+            let cloth_rough = f32::from_le_bytes(mt_buf[0x13C..0x140].try_into().unwrap());
+            let cloth_desat = f32::from_le_bytes(mt_buf[0x140..0x144].try_into().unwrap());
             let ir = f32::from_le_bytes(mt_buf[0x144..0x148].try_into().unwrap());
             frame_inputs::note_mat_tuning_cbv(rr, ri, ir);
+            frame_inputs::note_cloth_tuning_cbv(cloth_rough, cloth_desat);
         }
         let mut bc_buf = [0u8; 0x22C];
         if read_cbv_bytes(rec, Pipe::Graphics, 0, 22, &mut bc_buf) {
@@ -1286,21 +1289,47 @@ pub(crate) unsafe fn on_dispatch(rec: &mut Recorder, list: &ID3D12GraphicsComman
                 && spm.size.is_multiple_of(3840)
             {
                 frame_inputs::note_studio_ped_mat(&v2list, spm);
+                rec.note_worked();
             }
         }
     }
 
-    // 3b. RTGI V-buffer gather passes: 1D tint tables (*scene entry 36 & entry 29)
+    // 3b. RTGI V-buffer gather passes + unskipped `CS_AlphaIrradianceVolume` (`36f04a4e`):
+    //     1D tint tables (`*scene` entry 36 = 48B `t_EntityTintTable`, entry 29 = 8B `t_TintRowTable`).
+    //     Snapshot into 16B-aligned GPU ring buffers + `rec.note_worked()` so skipped compute lists
+    //     always submit and commit Frame-N bindings (`BUG-39`/`BUG-40`)!
     if matches!(
         hash,
-        0x3592_426e_3e91_42d8 | 0xb58e_b3ca_6ee4_6427 | 0xaeb9_3e08_8825_0bd3 | 0xa74a_0746_279f_960d
+        0x3592_426e_3e91_42d8
+            | 0xb58e_b3ca_6ee4_6427
+            | 0xaeb9_3e08_8825_0bd3
+            | 0xa74a_0746_279f_960d
+            | 0x36f0_4a4e_d0ad_1d9b
     ) {
         // SAFETY: caller's contract.
         unsafe {
-            let et = read_buf_slice(rec, pipe, 0, 36);
-            let tr = read_buf_slice(rec, pipe, 0, 29);
-            if et.is_some() || tr.is_some() {
-                frame_inputs::note_tint_tables(&v2list, et, tr);
+            let et = read_buf_slice(rec, pipe, 0, 36).filter(|b| b.size >= 48);
+            let tr = read_buf_slice(rec, pipe, 0, 29).filter(|b| b.size >= 8);
+            let mut snapped = false;
+            if let Some(ref e) = et {
+                snapped |= frame_inputs::snapshot_entity_tint(&v2list, e);
+            }
+            if let Some(ref r) = tr {
+                snapped |= frame_inputs::snapshot_tint_rows(&v2list, r);
+            }
+            if snapped {
+                static ONCE_TINT_SNAP: std::sync::Once = std::sync::Once::new();
+                ONCE_TINT_SNAP.call_once(|| {
+                    tracing::info!(
+                        hash = format_args!("{hash:016x}"),
+                        ent_bytes = et.as_ref().map_or(0, |b| b.size),
+                        ent_off16 = et.as_ref().map_or(0, |b| b.offset & 15),
+                        row_bytes = tr.as_ref().map_or(0, |b| b.size),
+                        row_off16 = tr.as_ref().map_or(0, |b| b.offset & 15),
+                        "RTXPT v2 snapped live 16B-aligned 1D tint tables (t39/t40)"
+                    );
+                });
+                rec.note_worked();
             }
         }
     }
@@ -1309,8 +1338,17 @@ pub(crate) unsafe fn on_dispatch(rec: &mut Recorder, list: &ID3D12GraphicsComman
     if (super::decomm_bits_for(hash) & super::DECOMM_COMPUTE_STAGE2_MAT) != 0 {
         // SAFETY: caller's contract.
         unsafe {
+            let et = read_buf_slice(rec, pipe, 0, 36).filter(|b| b.size >= 48);
+            let tr = read_buf_slice(rec, pipe, 0, 29).filter(|b| b.size >= 8);
+            let mut worked = false;
+            if let Some(ref e) = et {
+                worked |= frame_inputs::snapshot_entity_tint(&v2list, e);
+            }
+            if let Some(ref r) = tr {
+                worked |= frame_inputs::snapshot_tint_rows(&v2list, r);
+            }
             if let Some(mat_heap) = read_buf_slice(rec, pipe, 0, 81)
-                && read_buf_slice(rec, pipe, 0, 36).is_some()
+                && et.is_some()
             {
                 let vpm = read_buf_slice(rec, pipe, 0, 43);
                 let vin = read_buf_slice(rec, pipe, 0, 72);
@@ -1326,7 +1364,11 @@ pub(crate) unsafe fn on_dispatch(rec: &mut Recorder, list: &ID3D12GraphicsComman
                         strides: [76, 100, 1580, 64, 24, 48],
                     };
                     frame_inputs::note_stage2_mat_tables(&v2list, tables);
+                    worked = true;
                 }
+            }
+            if worked {
+                rec.note_worked();
             }
         }
     }

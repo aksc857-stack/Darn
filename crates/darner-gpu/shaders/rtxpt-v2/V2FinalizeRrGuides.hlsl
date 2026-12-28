@@ -186,35 +186,52 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         float hitTSum = 0.0f;
         uint hitCnt = 0u;
         uint farCnt = 0u;
-        [unroll]
-        for (int dy = -2; dy <= 2; ++dy)
+        // BUG-38: On sharp flat mirrors & smooth chrome (`rough < 0.06f`, traced at full 1:1
+        // resolution in `V2Stage3OpaqueOut`), use exact center `u_SpecularHitT[px]` directly
+        // instead of 5x5 box-averaging across reflected lattice/hook/wall silhouettes!
+        float centerHitT = u_SpecularHitT[px];
+        if (rough < 0.06f && isfinite(centerHitT) && centerHitT > 0.05f)
+        {
+            if (centerHitT >= 65000.0f)
+                farCnt = 1u;
+            else
+            {
+                hitTSum = centerHitT;
+                hitCnt = 1u;
+            }
+        }
+        else
         {
             [unroll]
-            for (int dx = -2; dx <= 2; ++dx)
+            for (int dy = -2; dy <= 2; ++dy)
             {
-                int2 q = clamp(int2(px) + int2(dx, dy), int2(0, 0), maxPx);
-                float dq = abs(t_RageDepth[q]);
-                if (!(dq > 0.0f) || abs(dq - hwDepth) > depthTol)
-                    continue;
-                float4 nrq = u_RRNormalsAndRoughness[q];
-                float3 Nq = nrq.xyz;
-                float nqLen2 = dot(Nq, Nq);
-                if (nqLen2 <= 1e-6f)
-                    continue;
-                Nq *= rsqrt(nqLen2);
-                if (dot(N, Nq) < 0.90f)
-                    continue;
-                float hq = u_SpecularHitT[q];
-                if (!isfinite(hq) || !(hq > 0.05f))
-                    continue;
-                if (hq >= 65000.0f)
+                [unroll]
+                for (int dx = -2; dx <= 2; ++dx)
                 {
-                    ++farCnt;
-                }
-                else
-                {
-                    hitTSum += hq;
-                    ++hitCnt;
+                    int2 q = clamp(int2(px) + int2(dx, dy), int2(0, 0), maxPx);
+                    float dq = abs(t_RageDepth[q]);
+                    if (!(dq > 0.0f) || abs(dq - hwDepth) > depthTol)
+                        continue;
+                    float4 nrq = u_RRNormalsAndRoughness[q];
+                    float3 Nq = nrq.xyz;
+                    float nqLen2 = dot(Nq, Nq);
+                    if (nqLen2 <= 1e-6f)
+                        continue;
+                    Nq *= rsqrt(nqLen2);
+                    if (dot(N, Nq) < 0.90f)
+                        continue;
+                    float hq = u_SpecularHitT[q];
+                    if (!isfinite(hq) || !(hq > 0.05f))
+                        continue;
+                    if (hq >= 65000.0f)
+                    {
+                        ++farCnt;
+                    }
+                    else
+                    {
+                        hitTSum += hq;
+                        ++hitCnt;
+                    }
                 }
             }
         }

@@ -1,4 +1,4 @@
-# Compiles 100% unmodified upstream NVIDIA RTXPT v1.9.0 (`RTXPT-v2/`) shaders against our
+﻿# Compiles 100% unmodified upstream NVIDIA RTXPT v1.9.0 (`RTXPT-v2/`) shaders against our
 # minimal RTXPT v2 HLSL bridge (`crates/darner-gpu/shaders/rtxpt-v2/`).
 # Zero edits to `RTXPT-v2/`. Output DXIL containers land in `target/rtxpt-v2-shaders/`.
 [CmdletBinding()]
@@ -208,12 +208,14 @@ $rtxdiIncludes = @(
     "-I", (Join-Path $rtxptV1Dir "External\donut\include")
 )
 
-# 1. Reference Path Tracer (unbiased oracle)
+# 1. Reference Path Tracer (unbiased oracle — BUG-38: disable Russian Roulette to prevent 4x-25x
+#    indoor variance inflation; NEE-AT temporal feedback is gated to `k == 0` ONLY in `execute.rs`
+#    via `OFF_UAV_LIGHT_FB_NULL` so Reference trains NEE-AT weights cleanly without FP16 overflow!)
 Invoke-DxcBuild -Name "rtxpt_reference_rgs" -Source $raygenSrc -Profile $libProfile -Entry "" -ExtraDefines (
-    $libExtra + @("-DPATH_TRACER_MODE=0", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=0")
+    $libExtra + @("-DPATH_TRACER_MODE=0", "-DPT_ENABLE_RUSSIAN_ROULETTE=0", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=0")
 )
 Invoke-DxcBuild -Name "rtxpt_reference_chs" -Source $hitSrc -Profile $libProfile -Entry "" -ExtraDefines (
-    $libExtra + @("-DPATH_TRACER_MODE=0", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=0")
+    $libExtra + @("-DPATH_TRACER_MODE=0", "-DPT_ENABLE_RUSSIAN_ROULETTE=0", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=0")
 )
 
 # 2. Denoising Layers Build (primary/PSR V-buffer + 3-layer decomposition)

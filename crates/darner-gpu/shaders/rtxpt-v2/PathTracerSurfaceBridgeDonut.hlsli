@@ -538,10 +538,12 @@ PathTracer::Surface Bridge::loadSurface(
                 bool isStrandHair = (mat.matId == 6u);
                 float3 smoothRefN = isStrandHair ? mat.hairHeadNormalW : mat.normalW;
                 float mismatch = hasTriVerts ? (1.0f - saturate(dot(smoothRefN, faceN))) : 0.0f;
-                // BUG-28: Keep hard-surface close furniture/prop lifts compact (`2.5-12 mm` within 6 m)
-                // so slatted wooden chairs & small architectural crevices aren't pushed `2.5 cm` out of
-                // `1.5 cm` gaps, while preserving full curved-skin (`matId == 29`) terminator lift!
-                bool closeHardProp = !isCurvedSkin && !isStrandHair && (gbufDist < 6.0f);
+                // BUG-28 + BUG-33: Keep hard-surface close furniture/prop lifts compact (`2.5-12 mm`
+                // within 6 m) so slatted wooden chairs & small architectural crevices aren't pushed out
+                // of 1.5 cm gaps, while excluding Ped stencil (`(st & 3) == 1`, e.g. silver necklaces/
+                // watches/buckles) and curved skin (`matId == 29`) so thin ped accessories don't self-hit chest!
+                bool isPedStencil = ((t_RageStencil[pixelPos].g & 3u) == 1u);
+                bool closeHardProp = !isCurvedSkin && !isStrandHair && !isPedStencil && (gbufDist < 6.0f);
                 float minViewMargin = (min(dot(smoothRefN, V), hasTriVerts ? dot(faceN, V) : 1.0f) < 0.25f)
                     ? (closeHardProp ? clamp(gbufDist * 0.0008f, 0.0025f, 0.012f) : clamp(gbufDist * 0.0015f, 0.008f, 0.022f))
                     : 0.0f;
@@ -878,10 +880,21 @@ PathTracer::Surface Bridge::loadSurface(
         {
             int2 maxPx = int2(int(g_Const.ptConsts.imageWidth) - 1, int(g_Const.ptConsts.imageHeight) - 1);
             int2 oPx = clamp(int2(pixelPos), int2(0, 0), maxPx);
-            float disp0 = RageEvalPomDepthOffset(oPx, maxPx, pomP.x);
-            if (disp0 > 0.005f)
+            // BUG-37 + UltraPerf: Fast 5-raw-tap early-out skips 90%+ of flat non-POM pixels before
+            // running bidirectional HeightOffsetDepth (`relDepth > 1.5 mm` Full/Balanced, `> 4 mm` UltraPerf).
+            if (RagePomHasLocalRelief5(oPx, maxPx))
             {
-                float pomW = saturate((disp0 - 0.005f) / 0.009f);
+            float disp0 = RageEvalPomDepthOffset(oPx, maxPx, pomP.x);
+            float dispMin4 = min(
+                min(RageEvalPomDepthOffsetRaw(clamp(oPx + int2(-1, 0), int2(0, 0), maxPx), pomP.x),
+                    RageEvalPomDepthOffsetRaw(clamp(oPx + int2( 1, 0), int2(0, 0), maxPx), pomP.x)),
+                min(RageEvalPomDepthOffsetRaw(clamp(oPx + int2( 0,-1), int2(0, 0), maxPx), pomP.x),
+                    RageEvalPomDepthOffsetRaw(clamp(oPx + int2( 0, 1), int2(0, 0), maxPx), pomP.x)));
+            float relDepth = max(disp0, max(0.0f, disp0 - dispMin4));
+            float minRelThresh = (g_Const.ptConsts.sharc.TerminateThreshold <= 3.0f) ? 0.004f : 0.0015f;
+            if (relDepth > minRelThresh)
+            {
+                float pomW = saturate((relDepth - 0.0015f) / 0.0085f);
                 float bcAo = 1.0f;
                 uint bcW = 0u, bcH = 0u;
                 t_RageBentCones.GetDimensions(bcW, bcH);
@@ -930,9 +943,9 @@ PathTracer::Surface Bridge::loadSurface(
                             float nDist;
                             if (nD > 0.0f && RageReconstructDepthPosW(uint2(nPx), nD, nPosW, nDist))
                             {
-                                float dispN = RageEvalPomDepthOffset(nPx, maxPx, pomP.x);
+                                float dispN = RageEvalPomDepthOffsetRaw(nPx, pomP.x);
                                 float dz = disp0 - dispN;
-                                if (dz > 0.002f)
+                                if (dz > 0.0008f)
                                 {
                                     float3 nPom = nPosW + ((nPosW - camPos) / max(nDist, 1e-3f)) * dispN;
                                     float3 dv = nPom - pPom;
@@ -953,6 +966,7 @@ PathTracer::Surface Bridge::loadSurface(
                 }
                 mat.diffuse *= pomSubOcc;
                 mat.specularF0 *= lerp(1.0f, pomSubOcc, 0.75f);
+            }
             }
         }
     }
@@ -984,7 +998,8 @@ PathTracer::Surface Bridge::loadSurface(
         : faceN;
     sd.SetGeometryNormalAndShadowTerminatorK(geoN, termK);
     float3 surfTangent = perp_stark(sd.N);
-    if (mat.darnerMatClass == DARNER_BSDF_CLASS_HAIR)
+    bool hasCustomTangent = (mat.darnerMatClass == DARNER_BSDF_CLASS_HAIR) || (abs(mat.anisotropy) > 0.01f);
+    if (hasCustomTangent)
     {
         float3 tProj = mat.hairTangentW - sd.N * dot(mat.hairTangentW, sd.N);
         float tLen2 = dot(tProj, tProj);
@@ -992,9 +1007,9 @@ PathTracer::Surface Bridge::loadSurface(
             surfTangent = tProj * rsqrt(tLen2);
     }
     sd.SetTangentW(float4(surfTangent, 1.0f));
-    // CRITICAL (`HAIR_MENTAL_MODEL.md` §4): preserve `mat.hairTangentW` (`T_strand`) on hair instead
-    // of letting `AdjustShadingNormalAndComputeTangentSpace(..., ignoreExistingTangent=true)` overwrite it!
-    sd.AdjustShadingNormalAndComputeTangentSpace(true, mat.darnerMatClass != DARNER_BSDF_CLASS_HAIR);
+    // CRITICAL (`HAIR_MENTAL_MODEL.md` §4 & BUG-34): preserve `mat.hairTangentW` on hair (`matId 6`)
+    // AND anisotropic fabrics/metals (`matId 2/13/18/19`) instead of overwriting with `perp_stark(N)`!
+    sd.AdjustShadingNormalAndComputeTangentSpace(true, !hasCustomTangent);
 
     float posErrorScale = max(max(abs(posW.x), max(abs(posW.y), abs(posW.z))), 4.0f);
     sd.SetMaterialIDAndPosErrorScale(routeIdx & 0xFFFFu, posErrorScale);
@@ -1008,17 +1023,46 @@ PathTracer::Surface Bridge::loadSurface(
     {
         sd.shadingFlags.packedData = DarnerPackShadingClass(sd.shadingFlags.packedData, mat.darnerMatClass, mat.darnerAux, mat.darnerParam6);
     }
-    sd.SetIoR(1.0f, hitAnalyticWater ? (lpfloat)1.333f : (lpfloat)1.5f);
+    if (!hitAnalyticWater && abs(mat.anisotropy) > 0.01f)
+    {
+        // BUG-34: Encode signed Heitz (2014) anisotropy losslessly into `GetEta() = 3.0 + aniso`
+        // (`[2.05, 3.95]`, survives BOTH `ShadingData` AND `RunCompress`/`RunDecompress` in RTXDI!).
+        float encEta = 3.0f + clamp(mat.anisotropy, -0.95f, 0.95f);
+        if (!isThinTrans && !sd.frontFacing)
+            sd.SetIoR(1.0f, (lpfloat)encEta);
+        else
+            sd.SetIoR((lpfloat)encEta, 1.0f);
+    }
+    else
+    {
+        sd.SetIoR(1.0f, hitAnalyticWater ? (lpfloat)1.333f : (lpfloat)1.5f);
+    }
 
     if (any(mat.emissive > 0.0f))
         sd.SetEmission(ToLpRadiance(mat.emissive));
 
 #if !RTXPT_SHARC_TRAIN && !defined(DARNER_RTXDI_PASS)
     if (usedGBuffer && pathVertexIndex == 1 && !hitAnalyticWater
+        && !g_DarnerPathInMloRoom && gbufDist < 48.0f && mat.normalW.z > 0.25f
         && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
     {
-        float transEff = saturate(t_RageSpecular[pixelPos].a * (1.0f - saturate(t_RageExtra3[pixelPos].g)));
-        g_DarnerV1BentConeDiffVis = RageEvalBentConeDiffuseMicroVis(pixelPos, mat.normalW, mat.matId, transEff, gbufDist);
+        // Pure Path-Traced GI Everywhere Except Non-BVH Fur-Ground / Grass Terrain (`BUG-36` + User):
+        // Guarded on `!g_DarnerPathInMloRoom && gbufDist < 48 m && N.z > 0.25` BEFORE reading
+        // `t_RageRouting` / `t_RageMaterialSidecar` (zero indoor lookups!).
+        bool isNonBvhFurGrass = (mat.matId == 27u);
+        if (!isNonBvhFurGrass)
+        {
+            uint v1DiffSlot = t_RageRouting.Load(routeBase + 52u) & 0x07FFFFFFu;
+            RageMaterialSidecar v1Sidecar;
+            bool hasV1Sidecar = (v1DiffSlot < RageViewHeapLimit())
+                && RageLookupMaterialSidecar(routeIdx, v1DiffSlot, v1Sidecar);
+            isNonBvhFurGrass = hasV1Sidecar && ((v1Sidecar.shaderTypeFlags & (1u << 24u)) != 0u);
+        }
+        if (isNonBvhFurGrass)
+        {
+            float transEff = saturate(t_RageSpecular[pixelPos].a * (1.0f - saturate(t_RageExtra3[pixelPos].g)));
+            g_DarnerV1BentConeDiffVis = RageEvalBentConeDiffuseMicroVis(pixelPos, mat.normalW, mat.matId, transEff, gbufDist);
+        }
     }
 #endif
 

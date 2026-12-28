@@ -259,6 +259,11 @@ pub struct FrameSnapshot {
     pub mat_tuning_retro_intensity: f32,
     pub mat_tuning_irid_fade: f32,
     pub has_mat_tuning: bool,
+    /// Live GTA VI `*scene + 0x2C0` cloth sheen/aniso tuning (`eb85ee57`/`677ea27c`):
+    /// `[+0x13C]` `cloth_base_rough` (matId 18 dry base roughness), `[+0x140]` `cloth_sheen_desat` (bit-15 desat).
+    pub cloth_base_rough: f32,
+    pub cloth_sheen_desat: f32,
+    pub has_cloth_tuning: bool,
     /// Live GTA VI `*scene + 0x300` `[+0x134]` `s0` POM height-offset depth scale (`7ee4f3096e91f950`).
     pub pom_depth_scale: f32,
     pub has_pom_depth_scale: bool,
@@ -1020,6 +1025,66 @@ pub(crate) fn snapshot_shadow_cards(list: &super::bridge::V2List<'_>, src: &Buff
     }
 }
 
+/// Snapshots GTA VI's 1D entity tint table (`*scene` slot 36, 48B stride) into a 16B-aligned
+/// GPU ring buffer so non-16B title offsets & dynamic ring overwrites never corrupt `t39` (`BUG-39`/`40`).
+pub(crate) fn snapshot_entity_tint(list: &super::bridge::V2List<'_>, src: &BufferSlice) -> bool {
+    static ENTITY_TINT_RING: Mutex<RoutingSnapshotRing> = Mutex::new(RoutingSnapshotRing {
+        slots: Vec::new(),
+        was_used: Vec::new(),
+        cursor: 0,
+        last_list_id: u64::MAX,
+        last_src_ptr: 0,
+        last_src_offset: 0,
+        last_slice: None,
+    });
+    const ENTITY_TINT_SLOT_BYTES: u64 = 2 * 1024 * 1024;
+    if let Some(slice) = snapshot_buf_ring(list, src, &ENTITY_TINT_RING, ENTITY_TINT_SLOT_BYTES, 48, "entity_tint") {
+        let ln = list.list_name();
+        if ln != 0 {
+            stage_binding(ln, |b| b.entity_tint_table = Some(slice.clone()));
+            with_state_mut(|s| {
+                if s.entity_tint_table.is_none() {
+                    s.entity_tint_table = Some(slice);
+                }
+            });
+        } else {
+            with_state_mut(|s| s.entity_tint_table = Some(slice));
+        }
+        return true;
+    }
+    false
+}
+
+/// Snapshots GTA VI's 1D tint-row float table (`*scene` slot 29, 8B stride — non-16B-aligned 50% of
+/// the time!) into a 16B-aligned GPU ring buffer so `t40` always reads exact row floats (`BUG-39`).
+pub(crate) fn snapshot_tint_rows(list: &super::bridge::V2List<'_>, src: &BufferSlice) -> bool {
+    static TINT_ROW_RING: Mutex<RoutingSnapshotRing> = Mutex::new(RoutingSnapshotRing {
+        slots: Vec::new(),
+        was_used: Vec::new(),
+        cursor: 0,
+        last_list_id: u64::MAX,
+        last_src_ptr: 0,
+        last_src_offset: 0,
+        last_slice: None,
+    });
+    const TINT_ROW_SLOT_BYTES: u64 = 512 * 1024;
+    if let Some(slice) = snapshot_buf_ring(list, src, &TINT_ROW_RING, TINT_ROW_SLOT_BYTES, 8, "tint_rows") {
+        let ln = list.list_name();
+        if ln != 0 {
+            stage_binding(ln, |b| b.tint_row_table = Some(slice.clone()));
+            with_state_mut(|s| {
+                if s.tint_row_table.is_none() {
+                    s.tint_row_table = Some(slice);
+                }
+            });
+        } else {
+            with_state_mut(|s| s.tint_row_table = Some(slice));
+        }
+        return true;
+    }
+    false
+}
+
 /// Notes GTA VI's live StudioPed 8-layer material buffer (`lb 362`, `roots[0] + 22*32`, 3840 B/entry).
 pub(crate) fn note_studio_ped_mat(list: &super::bridge::V2List<'_>, slice: BufferSlice) {
     if super::freeze::is_frozen() {
@@ -1056,14 +1121,38 @@ pub(crate) fn note_tint_tables(
     if let Some(ref r) = tint_rows {
         list.keep(&r.resource);
     }
-    with_state_mut(|s| {
-        if let Some(e) = entity_tint {
-            s.entity_tint_table = Some(e);
-        }
-        if let Some(r) = tint_rows {
-            s.tint_row_table = Some(r);
-        }
-    });
+    let ln = list.list_name();
+    if ln != 0 {
+        stage_binding(ln, |b| {
+            if let Some(ref e) = entity_tint {
+                b.entity_tint_table = Some(e.clone());
+            }
+            if let Some(ref r) = tint_rows {
+                b.tint_row_table = Some(r.clone());
+            }
+        });
+        with_state_mut(|s| {
+            if s.entity_tint_table.is_none()
+                && let Some(e) = entity_tint
+            {
+                s.entity_tint_table = Some(e);
+            }
+            if s.tint_row_table.is_none()
+                && let Some(r) = tint_rows
+            {
+                s.tint_row_table = Some(r);
+            }
+        });
+    } else {
+        with_state_mut(|s| {
+            if let Some(e) = entity_tint {
+                s.entity_tint_table = Some(e);
+            }
+            if let Some(r) = tint_rows {
+                s.tint_row_table = Some(r);
+            }
+        });
+    }
 }
 
 const SSS_PROFILES_DUMP_STRIDE: u64 = 768; // 16 x 48B one-shot profile dump
@@ -1128,6 +1217,31 @@ pub(crate) fn note_mat_tuning_cbv(retro_rough: f32, retro_intensity: f32, irid_f
         s.mat_tuning_retro_intensity = retro_intensity;
         s.mat_tuning_irid_fade = irid_fade;
         s.has_mat_tuning = true;
+    });
+}
+
+/// Captures live `*scene + 0x2C0[+0x13C/+0x140]` cloth `baseRoughDry` & bit-15 `sheenDesat` (`eb85ee57`/`677ea27c`).
+pub(crate) fn note_cloth_tuning_cbv(base_rough: f32, sheen_desat: f32) {
+    if super::freeze::is_frozen()
+        || !base_rough.is_finite()
+        || !sheen_desat.is_finite()
+        || !(0.01..=1.0).contains(&base_rough)
+        || !(0.0..=1.0).contains(&sheen_desat)
+    {
+        return;
+    }
+    static ONCE_CLOTH: std::sync::Once = std::sync::Once::new();
+    ONCE_CLOTH.call_once(|| {
+        tracing::info!(
+            cloth_base_rough = base_rough,
+            cloth_sheen_desat = sheen_desat,
+            "RTXPT v2 captured live *scene+0x2C0[+0x13C/+0x140] cloth sheen/aniso tuning CBV"
+        );
+    });
+    with_state_mut(|s| {
+        s.cloth_base_rough = base_rough;
+        s.cloth_sheen_desat = sheen_desat;
+        s.has_cloth_tuning = true;
     });
 }
 
@@ -1301,6 +1415,8 @@ struct PendingListBindings {
     attributes: Option<BufferSlice>,
     shadow_cards: Option<BufferSlice>,
     studio_ped_mat: Option<BufferSlice>,
+    entity_tint_table: Option<BufferSlice>,
+    tint_row_table: Option<BufferSlice>,
     sky_cube: Option<ID3D12Resource>,
     cloud_shadow: Option<ID3D12Resource>,
     inv_pre_exposure: Option<BufferSlice>,
@@ -1410,6 +1526,12 @@ pub(crate) fn on_list_submit(list_name: u64) {
             if let Some(v) = b.studio_ped_mat {
                 s.studio_ped_mat = Some(v);
             }
+            if let Some(v) = b.entity_tint_table {
+                s.entity_tint_table = Some(v);
+            }
+            if let Some(v) = b.tint_row_table {
+                s.tint_row_table = Some(v);
+            }
             if let Some(v) = b.sky_cube {
                 s.sky_cube = Some(v);
             }
@@ -1488,6 +1610,12 @@ pub(crate) fn on_list_submit(list_name: u64) {
         }
         if let Some(ref spm) = snap.studio_ped_mat {
             super::execute::write_raw_srv(dev, &spm.resource, spm.offset, spm.size, slot_cpu(srv_off + 9));
+        }
+        if let Some(ref ett) = snap.entity_tint_table {
+            super::execute::write_raw_srv(dev, &ett.resource, ett.offset, ett.size, slot_cpu(srv_off + 39));
+        }
+        if let Some(ref trt) = snap.tint_row_table {
+            super::execute::write_raw_srv(dev, &trt.resource, trt.offset, trt.size, slot_cpu(srv_off + 40));
         }
         let cube = snap.sky_cube.as_ref().unwrap_or(&target.fallback_cube);
         super::execute::write_cube_srv(dev, cube, slot_cpu(srv_off + 10));

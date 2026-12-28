@@ -23,12 +23,17 @@ void main(uint3 tid : SV_DispatchThreadID)
     uint2 px = tid.xy;
     float4 cur4 = u_OutputColor[px];
     bool isOpaquePrimaryMiss = (cur4.a < 0.5f);
+    bool isMovingPixel = (cur4.a > 1.5f);
+    bool isFirstPassOfFrame = (g_AccumCount & 0x80000000u) != 0u;
+    uint accumCount = g_AccumCount & 0x7FFFFFFFu;
     float3 cur = cur4.rgb;
     if (!all(isfinite(cur)))
         cur = float3(0.0f, 0.0f, 0.0f);
     cur = max(cur, 0.0f.xxx);
 
-    float4 prev4 = (g_AccumCount == 0u) ? float4(0.0f, 0.0f, 0.0f, 0.0f) : u_RefAccum[px];
+    float4 prev4 = (accumCount == 0u || (isMovingPixel && isFirstPassOfFrame))
+        ? float4(0.0f, 0.0f, 0.0f, 0.0f)
+        : u_RefAccum[px];
     if (!all(isfinite(prev4)))
         prev4 = float4(0.0f, 0.0f, 0.0f, 0.0f);
     float expRatio = (g_ExpRatioBits != 0u) ? asfloat(g_ExpRatioBits) : 1.0f;

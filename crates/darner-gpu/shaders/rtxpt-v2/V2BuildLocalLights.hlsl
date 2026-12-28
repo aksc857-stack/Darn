@@ -727,6 +727,44 @@ void V2BuildLocalLightsCS(uint s : SV_DispatchThreadID)
             }
         }
     }
+    else if (kind == 1u && areaTexSrvIdx != 0u && (hsLo >= 0.20f || specEmitRadius >= 0.25f))
+    {
+        // BUG-42: Wide textured area Spot lights (`+0x4C` `areaTexSrvIdx != 0` with physical
+        // half-extent >= 20 cm, e.g. live Bink widescreen TV `li=3`) are physical flat emissive
+        // panels, NOT tiny point bulbs! Promote ONLY wide panels to a 2-triangle `kTriangle` rect
+        // emitter (`axisC` horizontal width, `tangentA` vertical height) with exact flux conservation
+        // (leaving small `< 20 cm` terrarium/accent spotlights as exact spheres so they never poke
+        // outside their fixture hoods!).
+        numSubs = 2u;
+        float tvHalfWidthC = clamp(max(hsLo, specEmitRadius), 0.25f, 1.50f);
+        float tvHalfHeightA = (hsHi > 0.05f) ? clamp(hsHi, 0.15f, 1.25f) : clamp(tvHalfWidthC * 0.5625f, 0.18f, 0.90f);
+        float scale = ((w58 * rRaw * rRaw) / max(4.0f * tvHalfHeightA * tvHalfWidthC, 1e-4f)) * preExp;
+        float3 rad = clamp(colorInt * scale, 0.0f.xxx, 50000.0f.xxx);
+        [unroll]
+        for (uint sub = 0u; sub < 2u; ++sub)
+        {
+            uint curIdx = lightBase + sub;
+            WriteRectTriSubLight(curIdx, sub, posRel, tangentA, axisC, dir, tvHalfHeightA, tvHalfWidthC, rad, clipIdxPlusOne);
+            uint2 h = ComputeLocalLightHash(hasStableOwner, isInteriorLight, ownerKey52, ownerKey53, kind, sub, worldPos);
+            InsertCurrHash(h, curIdx, s, worldPos);
+            uint pastIdx;
+            float3 prevWp;
+            if (LookupPrevHash(h, worldPos, hasStableOwner, isInteriorLight, pastIdx, prevWp) && pastIdx < g_HistoricTotalLights && ClaimRemapPair(curIdx, pastIdx))
+            {
+                if (sub == 0u && hasStableOwner && !isInteriorLight)
+                {
+                    float3 dw = worldPos - prevWp;
+                    float dw2 = dot(dw, dw);
+                    float minMove = camIsMoving ? 0.15f : 0.04f;
+                    if (dw2 > minMove * minMove && dw2 < 4.0f)
+                    {
+                        deltaWorld = dw;
+                        isMoving = true;
+                    }
+                }
+            }
+        }
+    }
     else if (kind == 1u)
     {
         float scale = ((w58 * rRaw * rRaw) / (kPi * rProxy * rProxy)) * preExp;
@@ -869,7 +907,12 @@ void V2BuildLocalLightsCS(uint s : SV_DispatchThreadID)
         cd.barnDoors = float4(0.0f, 0.0f, 0.0f, 0.0f);
 
     uint effShadowStr = (shadowIdx == 0x1FFu) ? 0u : shadowStrength;
-    bool hasOwnerSkip = hasRtShadow && ((ownerKey53 & 0x80000000u) != 0u) && hasStableOwner;
+    // BUG-40 + BUG-41: Enable owner-fixture self-shadow skip whenever GTA VI tags `ownerKey53` bit 31,
+    // including textured area lights (TV bezel/stand) and `!hasRtShadow` fixture lights (terrarium hood /
+    // bamboo floor lamp), while excluding ultra-tight `< 2 cm` non-area bedside lamp collars (`li=13`,
+    // `rasterZNear = 4 mm`, BUG-04)!
+    bool isTightCollarLamp = (!hasRtShadow && areaTexSrvIdx == 0u && rasterZNear > 1e-4f && rasterZNear < 0.02f);
+    bool hasOwnerSkip = ((ownerKey53 & 0x80000000u) != 0u) && hasStableOwner && (hasRtShadow || !isTightCollarLamp);
     float effRasterNear = (!hasRtShadow && rasterZNear > 0.0f && rasterZNear < 0.5f) ? rasterZNear : 0.0f;
     float effNearBias = min(max(shadowNearBias, effRasterNear), 0.5f);
     uint ownerFlagsPacked = (hasOwnerSkip ? 1u : 0u)

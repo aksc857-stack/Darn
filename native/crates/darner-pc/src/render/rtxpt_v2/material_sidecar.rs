@@ -105,6 +105,18 @@ fn mark_chunk_dirty(st: &SidecarStore, slot_idx: usize) {
 #[inline]
 fn write_slot(st: &SidecarStore, slot_idx: usize, entry: RageMaterialSidecar) {
     let slot = &st.slots[slot_idx];
+    // Fast-skip identical writes to avoid redundant atomic traffic & dirty-chunk GPU uploads.
+    if slot[6].load(Ordering::Acquire) == entry.pbr_packed0
+        && slot[7].load(Ordering::Relaxed) == entry.diffuse_srv_check
+        && slot[5].load(Ordering::Relaxed) == entry.shader_type_flags
+        && slot[0].load(Ordering::Relaxed) == entry.bump_srv
+        && slot[1].load(Ordering::Relaxed) == entry.spec_srv
+        && slot[2].load(Ordering::Relaxed) == entry.emissive_srv
+        && slot[3].load(Ordering::Relaxed) == entry.spec2_srv
+        && slot[4].load(Ordering::Relaxed) == entry.tint_srv
+    {
+        return;
+    }
     slot[6].store(0, Ordering::Relaxed);
     slot[0].store(entry.bump_srv, Ordering::Relaxed);
     slot[1].store(entry.spec_srv, Ordering::Relaxed);
@@ -115,6 +127,17 @@ fn write_slot(st: &SidecarStore, slot_idx: usize, entry: RageMaterialSidecar) {
     slot[7].store(entry.diffuse_srv_check, Ordering::Relaxed);
     slot[6].store(entry.pbr_packed0, Ordering::Release);
     mark_chunk_dirty(st, slot_idx);
+}
+
+/// O(1) fast check used during `00-stock` (when armed but not enabled) so already-captured static
+/// routes cost ~1 atomic load instead of re-running DXGI format & shader-table extraction.
+#[inline]
+pub fn has_exact_route_diff(route_idx: usize, diffuse_srv: u32) -> bool {
+    let Some(st) = SIDECAR.get() else {
+        return false;
+    };
+    let slot = &st.slots[route_idx & (SIDECAR_DIRECT_SLOTS - 1)];
+    (slot[6].load(Ordering::Acquire) & 1) != 0 && slot[7].load(Ordering::Relaxed) == diffuse_srv
 }
 
 /// Publishes one resolved PBR sidecar entry for `route_idx` (`0..16384`) AND inserts it into the
@@ -171,7 +194,10 @@ pub fn publish(route_idx: usize, mut entry: RageMaterialSidecar) {
             || entry.tint_srv != 0
             || entry_has_studio_ped
             || (entry.pbr_packed0 & 0xC0) != 0
-            || (diff >= 36 && (entry.shader_type_flags & (0x3F << 18)) != 0)
+            || (diff >= 36
+                && (((entry.shader_type_flags >> 16) & 3) == 0
+                    || ((entry.shader_type_flags >> 16) & 3) == 2
+                    || (entry.shader_type_flags & (0x7F << 18)) != 0))
         {
             // Strip per-vehicle instance paint `cbv_tint` before storing into the shared `diffuse_srv`
             // hash table so PBR bump/spec/schema flags remain available without poisoning other cars' colors.

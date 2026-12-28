@@ -42,7 +42,8 @@ pub(crate) const TOTAL_FRAME_DESCRIPTORS: u32 = SRV_TABLE_COUNT
     + SHARC_BINDLESS_COUNT
     + RTXDI_EXTRA_DESCRIPTORS
     + REF_ACCUM_DESCRIPTORS
-    + MAT_TABLES_COUNT;
+    + MAT_TABLES_COUNT
+    + UAV_LIGHT_FB_COUNT;
 
 /// Descriptor offsets within the per-frame dynamic slice.
 pub(crate) const OFF_SRV: u32 = 0;
@@ -58,6 +59,7 @@ pub(crate) const OFF_RTXDI_SRVS: u32 = OFF_SHARC_BINDLESS + SHARC_BINDLESS_COUNT
 pub(crate) const OFF_RTXDI_UAVS: u32 = OFF_RTXDI_SRVS + 6;
 pub(crate) const OFF_REF_ACCUM_UAVS: u32 = OFF_RTXDI_UAVS + 6;
 pub(crate) const OFF_MAT_TABLES: u32 = OFF_REF_ACCUM_UAVS + REF_ACCUM_DESCRIPTORS;
+pub(crate) const OFF_UAV_LIGHT_FB_NULL: u32 = OFF_MAT_TABLES + MAT_TABLES_COUNT;
 
 fn range(ty: D3D12_DESCRIPTOR_RANGE_TYPE, base: u32, count: u32) -> D3D12_DESCRIPTOR_RANGE1 {
     let data_flag = if ty == D3D12_DESCRIPTOR_RANGE_TYPE_UAV {

@@ -1014,14 +1014,36 @@ pub(crate) unsafe fn shader_view_dxgi_format(desc_ptr: u64) -> Option<u32> {
     if w[0] != crate::render::records::TAG {
         return None;
     }
+    let kind = w[1] & 7;
     let described = (w[1] & (1 << 3)) != 0;
-    if described {
-        let fmt = w[4] & 0xFF;
-        return (fmt != 0).then_some(fmt);
-    }
-    let obj = (u64::from(w[2]) | (u64::from(w[3] & 0xFFFF) << 32)) as usize;
-    match crate::render::resources::what(obj) {
-        Some(crate::render::resources::What::Texture { desc, .. }) => (desc[8] != 0).then_some(desc[8]),
+    match kind {
+        2 => {
+            // `records::SHADER`
+            if described {
+                let fmt = crate::render::decode::pc_format(w[4] & 0xFF);
+                if fmt != 0 {
+                    return Some(fmt);
+                }
+            }
+            let obj = (u64::from(w[2]) | (u64::from(w[3] & 0xFFFF) << 32)) as usize;
+            match crate::render::resources::what(obj) {
+                Some(crate::render::resources::What::Texture { desc, .. }) if desc[8] != 0 => {
+                    Some(crate::render::decode::pc_format(desc[8]))
+                }
+                _ => None,
+            }
+        }
+        4 => {
+            // `records::PLACED_SHADER`: `w[2..3]` is a folded memory VA/mip-handle (NOT a Resource*),
+            // and `w[3] >> 16` indexes `Views::shapes` where `shape[8]` holds the texture DXGI format!
+            if described {
+                let fmt = crate::render::decode::pc_format(w[4] & 0xFF);
+                if fmt != 0 {
+                    return Some(fmt);
+                }
+            }
+            crate::render::views::Views::latest_shape_format((w[3] >> 16) as usize)
+        }
         _ => None,
     }
 }

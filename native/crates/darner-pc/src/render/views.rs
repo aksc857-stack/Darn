@@ -437,6 +437,8 @@ pub(crate) struct Views {
 
 const SHARDS: usize = 64;
 
+static LATEST_VIEWS: std::sync::OnceLock<Mutex<Weak<Views>>> = std::sync::OnceLock::new();
+
 impl Views {
     /// `tables`: the buffer the draws' tables are written to (t252), longer than [`WORDS`].
     pub(crate) fn new(
@@ -492,7 +494,8 @@ impl Views {
             nulls: Mutex::new(HashMap::new()),
         });
         let me: Weak<Self> = Arc::downgrade(&v);
-        v.files.shown_by(me);
+        v.files.shown_by(me.clone());
+        LATEST_VIEWS.get_or_init(|| Mutex::new(Weak::new())).lock().unwrap_or_else(|e| e.into_inner()).clone_from(&me);
         for slot in 0..SLOTS {
             v.null(slot, 4);
         }
@@ -1295,13 +1298,26 @@ impl Views {
             Says::Placed { unordered, resource, desc } if resource[0] == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 => {
                 let memory = self.space.title_address(u64::from(desc[10]) | u64::from(desc[11]) << 32);
                 let v = decode::buffer(&desc[..10].try_into().expect("ten"), unordered, memory).ok()?;
-                return Some((v.address, v.own_bytes()));
+                let shift = if v.form == Form::Raw { u64::from(v.shift) } else { 0 };
+                return Some((v.address + shift, v.own_bytes().saturating_sub(shift)));
             }
             _ => return None,
         };
         let What::Buffer { address, bytes } = memory.what()? else { return None };
         let v = decode::buffer(&words.unwrap_or_else(|| whole_buffer(bytes, unordered)), unordered, self.space.title_address(address)).ok()?;
-        Some((v.address, v.own_bytes()))
+        let shift = if v.form == Form::Raw { u64::from(v.shift) } else { 0 };
+        Some((v.address + shift, v.own_bytes().saturating_sub(shift)))
+    }
+
+    /// Looks up the DXGI format of a `PLACED_SHADER` shape table entry (`shape[8]`, `BUG-39`).
+    pub(crate) fn latest_shape_format(idx: usize) -> Option<u32> {
+        let weak = LATEST_VIEWS.get()?.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let views = weak.upgrade()?;
+        let shape = views.shapes.at(idx)?;
+        if shape[0] == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 || shape[8] == 0 {
+            return None;
+        }
+        Some(decode::pc_format(shape[8]))
     }
 
     /// The texture a slot's view really shows, for people. (A slot of the ring does not say.)

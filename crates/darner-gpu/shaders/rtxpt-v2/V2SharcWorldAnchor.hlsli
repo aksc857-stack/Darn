@@ -38,15 +38,16 @@ inline bool DarnerSharcGetCachedRadiance(
     in SharcHitData sharcHitData,
     out float3 radiance,
     bool skipResponsiveLighting,
-    bool onStableBranch)
+    bool blockQuery)
 {
-    // Upstream `RTXPT-v2/Rtxpt/Shaders/PathTracer/PathTracerSHaRC.hlsli:284-287` notes that in
-    // `PT_DENOISING_LAYERS_FILL`, `AccumulatePathRadiance` drops radiance on `denoisingLayerOnBranch`
-    // vertices (primary + delta reflection/transmission layers such as sliding glass doors), so a
-    // SHaRC hit there discards cached radiance and terminates the path to black before NEE or
-    // water/beach reflection bounces ever execute! Reject SHaRC queries on stable branches cleanly
-    // with zero edits to `RTXPT-v2/`.
-    if (onStableBranch)
+    // 1. Upstream `RTXPT-v2/Rtxpt/Shaders/PathTracer/PathTracerSHaRC.hlsli:284-287`: reject SHaRC
+    //    queries on stable branches (`denoisingLayerOnBranch`) so primary/delta layers never
+    //    discard cached radiance and terminate to black.
+    // 2. BUG-44: Reject SHaRC queries on Vertex-2 glossy specular reflections (`vertexIndex == 2`
+    //    and `!denoisingLayerBaseScatterDiff`), preventing 4.2 cm diffuse SHaRC voxels from
+    //    smearing sharp high-contrast edges (e.g. white pillar + dark green baseboard reflected in
+    //    varnished wood floors) into dull grey in NEE-AT!
+    if (blockQuery)
     {
         radiance = float3(0.0f, 0.0f, 0.0f);
         return false;
@@ -109,7 +110,11 @@ inline void DarnerSharcUpdateMiss(
 
 #define HashGridGetLevel        DarnerHashGridGetLevel
 #define SharcGetCachedRadiance(params, hitData, rad, skip) \
-    DarnerSharcGetCachedRadiance((params), (hitData), (rad), (skip), path.hasFlag(PathFlags::denoisingLayerOnBranch))
+    DarnerSharcGetCachedRadiance((params), (hitData), (rad), (skip), \
+        path.hasFlag(PathFlags::denoisingLayerOnBranch) \
+        || (((path.flagsAndVertexIndex & kVertexIndexBitMask) == 2u) \
+            && !path.hasFlag(PathFlags::denoisingLayerBaseScatterDiff) \
+            && (g_Const.ptConsts.sharc.TerminateThreshold > 3.0f)))
 #define SharcUpdateHit          DarnerSharcUpdateHit
 #define SharcUpdateMiss         DarnerSharcUpdateMiss
 

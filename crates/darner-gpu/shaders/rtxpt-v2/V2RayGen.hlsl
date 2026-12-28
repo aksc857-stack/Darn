@@ -216,8 +216,23 @@ void RayGen_DarnerV2()
 
     // Flag opaque primary BVH misses (e.g. wind-swayed foreground palm blades) with alpha=0
     // so `V2RefAccum.hlsl` skips raw `HandleMiss` sky instead of blending cyan sky into the leaf.
+    // BUG-34/37: Flag animated moving pixels (`|t_RageMotion| > 0.25 px` on skinned peds/swaying
+    // cloth) with `alpha = 2.0f` so `V2RefAccum.hlsl` resets history on moving objects (keeping
+    // 64 spp sharp without smearing Jason's face/shorts across 12 live frames while stationary
+    // world surfaces still accumulate the full 768 spp!).
     if (u_Depth[pixelPos] <= 0.0f && abs(t_RageDepth[pixelPos]) > 0.0f)
+    {
         u_OutputColor[pixelPos] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    else
+    {
+        float2 mvPx = t_RageMotion[pixelPos];
+        if (all(isfinite(mvPx)) && dot(mvPx, mvPx) > 0.16f)
+        {
+            float4 c = u_OutputColor[pixelPos];
+            u_OutputColor[pixelPos] = float4(c.rgb, 2.0f);
+        }
+    }
 }
 #endif
 

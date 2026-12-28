@@ -809,14 +809,34 @@ inline RAB_Surface PtBuildHitSurface(RAB_RayPayload rp, float3 rayOrigin, float3
     sd.N = mat.normalW;
     float termK = (mat.translucency > 0.0f || mat.matId == 6u) ? 0.0f : ((mat.matId == 29u) ? 0.10f : 0.03f);
     sd.SetGeometryNormalAndShadowTerminatorK((mat.darnerMatClass == DARNER_BSDF_CLASS_WETCOAT) ? mat.hairHeadNormalW : faceN, termK);
-    sd.SetTangentW(float4(perp_stark(sd.N), 1.0f));
-    sd.AdjustShadingNormalAndComputeTangentSpace(true, true);
+    float3 surfTangent = perp_stark(sd.N);
+    bool hasCustomTangent = (mat.darnerMatClass == DARNER_BSDF_CLASS_HAIR) || (abs(mat.anisotropy) > 0.01f);
+    if (hasCustomTangent)
+    {
+        float3 tProj = mat.hairTangentW - sd.N * dot(mat.hairTangentW, sd.N);
+        float tLen2 = dot(tProj, tProj);
+        if (tLen2 > 1e-6f)
+            surfTangent = tProj * rsqrt(tLen2);
+    }
+    sd.SetTangentW(float4(surfTangent, 1.0f));
+    sd.AdjustShadingNormalAndComputeTangentSpace(true, !hasCustomTangent);
     sd.SetMaterialIDAndPosErrorScale(routeIdx & 0xFFFFu, max(max(abs(posW.x), max(abs(posW.y), abs(posW.z))), 4.0f));
     sd.shadingFlags = ShadingFlags::make();
     sd.shadingFlags.setThinSurface(mat.translucency > 0.0f);
     sd.shadingFlags.setNestedPriority(1u);
     sd.shadingFlags.setActiveLobes((uint)LobeType::All);
-    sd.SetIoR(1.0f, (lpfloat)1.5f);
+    if (abs(mat.anisotropy) > 0.01f)
+    {
+        float encEta = 3.0f + clamp(mat.anisotropy, -0.95f, 0.95f);
+        if (!(mat.translucency > 0.0f) && !sd.frontFacing)
+            sd.SetIoR(1.0f, (lpfloat)encEta);
+        else
+            sd.SetIoR((lpfloat)encEta, 1.0f);
+    }
+    else
+    {
+        sd.SetIoR(1.0f, (lpfloat)1.5f);
+    }
 
     StandardBSDFData bsdfData = RageMakeStandardBSDF(mat);
 
