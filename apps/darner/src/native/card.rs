@@ -159,6 +159,12 @@ pub(super) fn windows_own_libraries_for_the_start() {
     take_windows_own(|name| name != "d3d12.dll");
 }
 
+/// What of [`OFTEN_REPLACED`] lies in `folder`, with its size: a mod's, or another program's. For the log, which said nothing of them where a start failed.
+pub(super) fn of_others(folder: &std::path::Path) -> Option<String> {
+    let there: Vec<String> = OFTEN_REPLACED.iter().filter_map(|name| Some(format!("{name} ({} bytes)", std::fs::metadata(folder.join(name)).ok().filter(|m| m.is_file())?.len()))).collect();
+    (!there.is_empty()).then(|| there.join(", "))
+}
+
 fn take_windows_own(which: impl Fn(&str) -> bool) {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
     for name in OFTEN_REPLACED.into_iter().filter(|name| which(name)) {
@@ -351,6 +357,18 @@ mod tests {
         });
         // (NVIDIA's is not on every PC.)
         assert!(there.count() + 1 >= OFTEN_REPLACED.len());
+    }
+
+    #[test]
+    fn what_mods_put_beside_the_program_is_named() {
+        let folder = std::env::temp_dir().join(format!("darner-others-test-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("msvcp140.dll"), b"the game's").unwrap();
+        let none = of_others(&folder);
+        std::fs::write(folder.join("WINMM.dll"), b"12345").unwrap();
+        let one = of_others(&folder);
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!((none, one.as_deref()), (None, Some("winmm.dll (5 bytes)")));
     }
 
     /// A process of its own in a folder with another's library under a name of Windows'.

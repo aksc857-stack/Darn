@@ -67,6 +67,9 @@ pub(crate) fn start(game: &Path, console: Option<crate::Console>, log: Option<&P
     // (Mods' loaders beside this program are for the game, whose program loads them itself.)
     card::windows_own_libraries_for_the_start();
     let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned())).context("this program's folder")?;
+    if let Some(others) = card::of_others(&beside) {
+        println!("native         files of mods or other programs beside darner.exe: {others}");
+    }
     let folder = beside.join("native");
     if parts::PARTS.is_empty() && !folder.is_dir() {
         bail!("this build of darner.exe was made without the game's Windows program");
