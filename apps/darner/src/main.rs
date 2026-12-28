@@ -278,6 +278,8 @@ fn main() -> Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(300));
         std::process::exit(1);
     }
+    #[cfg(windows)]
+    play_log::finish();
     result
 }
 

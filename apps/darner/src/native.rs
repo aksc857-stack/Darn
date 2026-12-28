@@ -136,6 +136,8 @@ fn native(game: &Path, console: Option<crate::Console>, beside: &Path, folder: &
         );
     }
     drop(bytes);
+    // (Where a start ends without a word, the log says how far it came.)
+    println!("native         the game's file is the right one; the card is asked");
     let card = card::ask(cvv)?;
     if let Some(why) = card::without_resizable_bar(&card, cvv) {
         println!("native         no Resizable BAR ({why}): what the processor writes goes to the card by copies, which is slower");
@@ -162,6 +164,7 @@ fn native(game: &Path, console: Option<crate::Console>, beside: &Path, folder: &
         {
             return Ok(());
         }
+        println!("native         the card is all right; Darner's own files are looked at");
         let written = parts::write(folder, parts::PARTS)?;
         if !written.is_empty() {
             println!("native         wrote {} to {}", written.join(", "), folder.display());
