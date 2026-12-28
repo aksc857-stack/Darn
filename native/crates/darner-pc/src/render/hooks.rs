@@ -715,7 +715,7 @@ fn cards_heap(s: &State, last: bool) {
         _ => Err(format!("the engine has it at {places:x?} with {bytes} bytes")),
     };
     match done {
-        Ok(true) => tracing::info!("PC renderer: the frames' heap only the card writes ({} KiB) is memory of the card's own, as far as it is used", bytes >> 10),
+        Ok(true) => tracing::info!("PC renderer: the frames' heap only the card writes ({} KiB) is memory of the card's own", bytes >> 10),
         Ok(false) => {}
         Err(_) if !last => return,
         Err(why) => tracing::info!("PC renderer: the frames' heap only the card writes stays where the others are: {why}"),

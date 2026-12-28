@@ -1810,7 +1810,7 @@ impl Space {
 
     /// Of the frames' data the `len` bytes the processor finds at `cpu` are written by the card and by nobody else. Without Resizable BAR they lay in
     /// ordinary memory with all the engine only writes, and each count and list the card makes there crossed the bus, one after the other. They get memory
-    /// of the card's own, as far as something is written there ([`Later`]). All their addresses stay as they are. `false`: they have that already.
+    /// of the card's own, all of it at once. All their addresses stay as they are. `false`: they have that already.
     pub(crate) fn cards_alone(&self, cpu: u64, len: u64) -> Result<bool, String> {
         let a = self.arena.get().ok_or("the frames' data has no memory of ours")?;
         self.cards_heap_is(cpu, len);
@@ -1848,8 +1848,12 @@ impl Space {
             b.places.insert(from + i, (heap, i as u32));
         });
         // (Who writes there from here on asks for the memory.)
-        let _ = a.alone.set(Alone::new(first * GRANULE, a.cpu + first * GRANULE, count * GRANULE, later));
+        let _ = a.alone.set(Alone::new(first * GRANULE, a.cpu + first * GRANULE, count * GRANULE, later.clone()));
         self.map(&mut b, runs)?;
+        drop(b);
+        // (All of it now, at the start. It is used to its end within a minute, and a piece that is made once the card is full may lie beside the card for
+        // good: Windows gives a heap its place when it is made.)
+        later.comes(0, count * GRANULE);
         Ok(true)
     }
 
@@ -2882,7 +2886,9 @@ mod tests {
         assert_eq!([from, from + GRANULE, inside, behind - GRANULE, behind].map(of), [false, true, true, true, false]);
         assert_eq!([from, inside, behind].map(|off| space.over_the_bus(frames + off)), [true, false, true]);
         let mib = || space.arena.get().and_then(|a| a.alone.get()).expect("it").line();
-        assert!(mib().contains("0 of them the card's own so far"), "{}", mib());
+        // All of it is there at once: later the card may be full, and what gets its place then may get it beside the card.
+        let all = format!("; the heap only the card writes: {} MiB from {:#x} on, {} of them the card's own so far", (bytes - GRANULE) >> 20, from.next_multiple_of(GRANULE), space.arena.get().and_then(|a| a.alone.get()).expect("it").whole());
+        assert!(mib().starts_with(&all), "{} not {all}", mib());
         // The card writes and finds it by all addresses, in front of the window's end and behind it. The processor's memory has nothing of it.
         for (off, word) in [(inside, 7), (BORDER - frames - 4, 8), (BORDER - frames, 9)] {
             card(off, word);
@@ -2890,7 +2896,7 @@ mod tests {
         }
         assert_eq!(read_at(space.place(short).expect("a window")), 7);
         assert_eq!(space.short(BORDER, 4).map(|s| read_at(space.place(s).expect("a window"))), Some(9));
-        assert!(mib().contains("4 of them the card's own so far"), "{}", mib());
+        assert!(mib().starts_with(&all), "{} not {all}", mib());
         // The bytes beside it are the processor's as before.
         put(from, 21);
         put(behind, 22);

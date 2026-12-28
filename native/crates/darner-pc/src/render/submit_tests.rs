@@ -70,6 +70,17 @@ impl Bench {
     }
 }
 
+/// What a queue is held up by. It opens when the test ends in whatever way: a queue that waits for ever cannot be taken down, and the whole process stands
+/// still with it, without a word of what went wrong.
+struct Gate(ID3D12Fence);
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        // SAFETY: our own fence.
+        let _ = unsafe { self.0.Signal(1) };
+    }
+}
+
 #[test]
 fn lists_the_card_is_through_with_are_begun_anew_ahead() {
     let Some(b) = Bench::new() else { return };
@@ -115,9 +126,9 @@ fn a_batch_is_over_when_its_rows_are_there() {
     b.gpu.write_buffer(&room.buffer, 0, &[9u32, 8].map(u32::to_le_bytes).concat());
     // The queue for rows is held up.
     // SAFETY: a plain creation, and a wait for it.
-    let gate: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let gate = Gate(unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap());
     // SAFETY: as above.
-    unsafe { b.s.back.hold(&gate) };
+    unsafe { b.s.back.hold(&gate.0) };
     let Order::Run(mut open) = b.copy(false, 0, 1) else { unreachable!() };
     open.back.push(crate::render::back::Row { room: Some(room), from: 4, to: b.places.clone(), at: 8, bytes: 4 });
     b.s.go(0, vec![Order::Run(open), Order::Write { address: said.as_ptr() as u64, value: 5 }]);
@@ -130,7 +141,7 @@ fn a_batch_is_over_when_its_rows_are_there() {
     assert_eq!((first.now(), second.now(), said.load(Relaxed)), (0, 0, 0));
     assert!(rooms.take(&b.gpu.device, 100, false).is_some_and(|r| r.buffer != rooms.first()), "its room is in use");
     // SAFETY: our own fence.
-    unsafe { gate.Signal(1) }.unwrap();
+    unsafe { gate.0.Signal(1) }.unwrap();
     b.until("the rows", || first.now() == 1 && second.now() == 1);
     assert_eq!((said.load(Relaxed), b.has(4)), (5, vec![7, 7, 8, 7]));
     assert!(rooms.take(&b.gpu.device, 100, false).is_some_and(|r| r.buffer == rooms.first()), "and free again");
@@ -468,9 +479,9 @@ fn newer_rows_are_not_overtaken_by_older_ones() {
     let room = Rooms::default().take(&b.gpu.device, 100, false).expect("a room");
     b.gpu.write_buffer(&room.buffer, 0, &[9u32, 8].map(u32::to_le_bytes).concat());
     // SAFETY: a plain creation, and a wait for it.
-    let gate: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let gate = Gate(unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap());
     // SAFETY: as above.
-    unsafe { b.s.back.hold(&gate) };
+    unsafe { b.s.back.hold(&gate.0) };
     let with = |order, row| {
         let Order::Run(mut open) = order else { unreachable!() };
         open.back.push(row);
@@ -491,7 +502,7 @@ fn newer_rows_are_not_overtaken_by_older_ones() {
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(through(), 2, "the last list waits");
     // SAFETY: as above.
-    unsafe { gate.Signal(1) }.unwrap();
+    unsafe { gate.0.Signal(1) }.unwrap();
     b.until("everything", || done.now() == 3);
     assert_eq!(b.has(4), [7; 4]);
     b.quiet();

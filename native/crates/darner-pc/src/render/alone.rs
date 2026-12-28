@@ -79,6 +79,12 @@ impl Alone {
         found
     }
 
+    /// The MiB of all its pieces.
+    #[cfg(test)]
+    pub(super) fn whole(&self) -> u64 {
+        self.later.pieces() as u64 * u64::from(super::later::PIECE) * (64 << 10) >> 20
+    }
+
     /// For the log. (It looks at a piece, too: 2 MiB with each line.)
     pub(super) fn line(&self) -> String {
         if let Some((at, word)) = self.look() {
