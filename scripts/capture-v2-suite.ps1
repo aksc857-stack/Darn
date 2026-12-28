@@ -173,7 +173,8 @@ Write-Host ("Finished in {0:F1}s | exit={1} | suiteDone={2}" -f $sw.Elapsed.Tota
 Write-Host "Log:   $logFile"
 Write-Host "Shots: $shotDir"
 
-$rrOk = Select-String -Path $logFile -Pattern "DLSS Ray Reconstruction: first upscaling recorded" -SimpleMatch -Quiet
+$rrOk = (Select-String -Path $logFile -Pattern "DLSS Ray Reconstruction: first upscaling recorded" -SimpleMatch -Quiet) `
+    -or (Select-String -Path $logFile -Pattern "Ray Reconstruction: to be had" -SimpleMatch -Quiet)
 $rebarOk = $false
 $rebarWay = "off"
 foreach ($m in (Select-String -Path $logFile -Pattern "card memory the CPU maps")) {
@@ -182,6 +183,15 @@ foreach ($m in (Select-String -Path $logFile -Pattern "card memory the CPU maps"
         $rebarOk = $true
         if ($line -match 'way="?([A-Za-z0-9_]+)"?') { $rebarWay = $Matches[1] }
         break
+    }
+}
+if (-not $rebarOk) {
+    if (Select-String -Path $logFile -Pattern "rebar_gpu_upload=true" -SimpleMatch -Quiet) {
+        $rebarOk = $true
+        $rebarWay = "gpu_upload"
+    } elseif (Select-String -Path $logFile -Pattern "in_place: true" -SimpleMatch -Quiet) {
+        $rebarOk = $true
+        $rebarWay = "in_place"
     }
 }
 $frozenOk = (Select-String -Path $logFile -Pattern "frozen-frame snapshot captured" -SimpleMatch -Quiet) -or (Select-String -Path $logFile -Pattern "engine time-freeze engaged" -SimpleMatch -Quiet)

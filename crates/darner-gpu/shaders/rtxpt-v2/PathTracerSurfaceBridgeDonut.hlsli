@@ -67,9 +67,15 @@ PathTracer::Surface Bridge::loadSurface(
     const bool enableMatAudit = (flags & 32u) != 0u;
     const bool hasGlassLayer = (flags & 128u) != 0u;
     const bool hasGlassTrans = (flags & 256u) != 0u;
-    // Always reset Vertex-1 BentCones diffuse micro-visibility so Bounce 2+ / glass never inherit stale values.
+    // Always reset Vertex-1 BentCones diffuse micro-visibility & Sun WRS cache on every hit.
     g_DarnerV1BentConeDiffVis = 1.0f;
+    g_DarnerCachedSunBlock = 0u;
 
+    // Under Arch 2A (`PT_DENOISING_LAYERS_FILL`), forward glass & water run natively in Stages 5-6
+    // (`hasGlassLayer` bit 7 is never set on Stage-3 opaque). Keep primary G-buffer decode 100% intact
+    // (because `FirstHitFromVBuffer` invokes `rtxpt_fill_chs` for Vertex 1!), while stripping dead
+    // Arch-1 primary glass slab + `isGlassTransmitted` + Arch-1 analytic sea plane from `fill_chs`.
+#if PATH_TRACER_MODE != PT_DENOISING_LAYERS_FILL
     // Native Transparent Glass Tracing in unmodified RTXPT:
     // GTA VI renders forward RT-reflective glass (car windshields, side windows, sliding glass doors,
     // red/amber taillight lenses, side reflectors) after the opaque G-buffer into `t_RageGlassLayer`
@@ -267,6 +273,7 @@ PathTracer::Surface Bridge::loadSurface(
             }
         }
     }
+#endif // PATH_TRACER_MODE != PT_DENOISING_LAYERS_FILL
 
     // Deferred triangle vertex/normal fetch: skipped completely on `hasGlassLayer` early returns
     // AND on depth-snapped primary G-buffer hits (which overwrite `posW` & `faceN` directly).
@@ -292,6 +299,13 @@ PathTracer::Surface Bridge::loadSurface(
     float gbufDist = 0.0f;
     bool isGlassTransmitted = false;
     float glassFrontDist = 0.0f;
+    bool hitAnalyticWater = false;
+    const bool hasWaterTex = (flags & 4u) != 0u;
+    const bool hasAnalyticOcean = (flags & 2052u) != 0u; // bit 2 (live water tex) or bit 11 (above sea level)
+    const float waterZRel = asfloat(g_MiniConst.params3.x);
+    const float3 rayOrigW = WorldRayOrigin();
+
+#if PATH_TRACER_MODE != PT_DENOISING_LAYERS_FILL
     if (pathVertexIndex == 2 && useGBufferPrimary && hasGlassLayer
         && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
     {
@@ -315,11 +329,6 @@ PathTracer::Surface Bridge::loadSurface(
             }
         }
     }
-    bool hitAnalyticWater = false;
-    const bool hasWaterTex = (flags & 4u) != 0u;
-    const bool hasAnalyticOcean = (flags & 2052u) != 0u; // bit 2 (live water tex) or bit 11 (above sea level)
-    const float waterZRel = asfloat(g_MiniConst.params3.x);
-    const float3 rayOrigW = WorldRayOrigin();
 
     // Fallback analytic sea plane ONLY when GTA VI culled `t_RageWater` indoors (no live water
     // surface behind glass) and a primary/transmitted ray dives below sea level onto dry seabed.
@@ -370,6 +379,7 @@ PathTracer::Surface Bridge::loadSurface(
             }
         }
     }
+#endif // PATH_TRACER_MODE != PT_DENOISING_LAYERS_FILL
 
     if (!hitAnalyticWater && (pathVertexIndex == 1 || isGlassTransmitted) && useGBufferPrimary
         && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
@@ -743,6 +753,7 @@ PathTracer::Surface Bridge::loadSurface(
     // NOTE: DXIL `static` globals reset on every `[shader("closesthit")]` entry across
     // `SER_INVOKE_HIT`, so Bounce 2+ (`!usedGBuffer`) MUST resolve `secInMlo` directly from
     // `SceneBVH` instead of relying on stale `static` carry-over from `RayGen`!
+#if PATH_TRACER_MODE != PT_DENOISING_LAYERS_BUILD
     if (usedGBuffer && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
     {
         g_DarnerPathInteriorWeight = RageReadPrimaryInteriorWeight(pixelPos);
@@ -757,16 +768,18 @@ PathTracer::Surface Bridge::loadSurface(
         bool secInMlo = (RageReadSecondaryRoomIdFromInstId(hitInstID) != 0u);
         if (!secInMlo && RageIsCameraInSealedMloRoom())
         {
-            // Camera is inside a sealed MLO room: check 1-ray line-of-sight from `camera.PosW`
-            // FIRST (resolves 90%+ of same-room Bounce 2+ hits in 1 single ray instead of 9!).
-            // Only fall back to `RagePointInSealedMloCanopy` when behind an interior partition/archway
-            // (`blockedWall`) or after crossing a `0x1000` portal (`crossedP`, where outdoor hits exit
-            // in 1 upward `+Z` miss!).
+            // Camera is inside a sealed MLO room:
+            // - `!crossedP && !blockedWall`: directly visible same-room prop -> `true` (1 ray).
+            // - `!crossedP && blockedWall`: behind an interior partition/furniture -> 1 hardware
+            //   opaque `+Z` ceiling ray (`RageRayHitsMloShell`, 0 non-opaque loops!) instead of 15-ray canopy!
+            // - `crossedP`: crossed a `0x1000` portal -> full canopy check distinguishes interior archway vs window.
             float3 probeP = posW - rayDir * min(hitT * 0.5f, 0.05f);
             bool blockedWall = false;
             bool crossedP = RageRayCrossesMloPortal(g_Const.ptConsts.camera.PosW, probeP, blockedWall);
             if (!crossedP && !blockedWall)
                 secInMlo = true;
+            else if (!crossedP)
+                secInMlo = RageRayHitsMloShell(probeP, float3(0.0f, 0.0f, 1.0f), 14.0f);
             else if (RagePointInSealedMloCanopy(probeP))
                 secInMlo = true;
         }
@@ -778,6 +791,7 @@ PathTracer::Surface Bridge::loadSurface(
         g_DarnerPathInteriorWeight = 0.0f;
         g_DarnerPathInMloRoom = false;
     }
+#endif // PATH_TRACER_MODE != PT_DENOISING_LAYERS_BUILD
     g_DarnerPathOriginW = posW;
     g_DarnerScatterBlockedInteriorSky = false;
 

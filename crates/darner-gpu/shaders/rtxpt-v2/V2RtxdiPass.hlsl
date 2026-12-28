@@ -110,18 +110,20 @@ struct DarnerPolymorphicLight
         {
             if (lt == PolymorphicLightType::kSphere && info.Extended.IesProfileIndex != 0u)
             {
-                RageLightClipData capCd = t_RageLightClips[info.Extended.IesProfileIndex - 1u];
-                if ((capCd.meta.z & 3u) == 2u
-                    && (capCd.meta.w & 4u) != 0u
-                    && (capCd.ownerKeysBias.w & (1u << 20u)) == 0u)
+                const uint ci = info.Extended.IesProfileIndex - 1u;
+                const uint4 capMeta = t_RageLightClips[ci].meta;
+                if ((capMeta.z & 3u) == 2u
+                    && (capMeta.w & 4u) != 0u
+                    && (t_RageLightClips[ci].ownerKeysBias.w & (1u << 20u)) == 0u)
                 {
-                    float3 capCenter = capCd.lightPosInvRmaxSq.xyz;
-                    float capHalfLen = capCd.barnDoors.x;
-                    float tSeg = clamp(dot(surfacePos - capCenter, capCd.dirFade.xyz), -capHalfLen, capHalfLen);
-                    float3 pClosest = capCenter + capCd.dirFade.xyz * tSeg;
+                    float3 capCenter = t_RageLightClips[ci].lightPosInvRmaxSq.xyz;
+                    float capHalfLen = t_RageLightClips[ci].barnDoors.x;
+                    float3 capDir = t_RageLightClips[ci].dirFade.xyz;
+                    float tSeg = clamp(dot(surfacePos - capCenter, capDir), -capHalfLen, capHalfLen);
+                    float3 pClosest = capCenter + capDir * tSeg;
                     float3 toClosest = pClosest - surfacePos;
                     float d2Closest = max(dot(toClosest, toClosest), 1e-4f);
-                    float rBulbSq = asfloat(capCd.meta.y);
+                    float rBulbSq = asfloat(capMeta.y);
                     float rBulb2 = (isfinite(rBulbSq) && rBulbSq > 0.0f) ? rBulbSq : 2.5e-5f;
                     float rProxy = max(f16tof32(info.Base.Scalars), 1e-4f);
                     pls.Position = pClosest;

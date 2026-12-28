@@ -53,7 +53,7 @@ struct DarnerPolymorphicLight
             RageSetHairNeeParams(true, 1.0f, 0u, 600.0f);
             pls.Radiance *= RageEvalCloudShadowCached(surfacePos);
             if (g_DarnerPathInMloRoom && any(pls.Radiance > 0.0f) && dist2 > 1e-6f
-                && RageIsInteriorDistantLightBlocked(surfacePos, toLight * rsqrt(dist2), false))
+                && RageIsInteriorSunBlockedCached(surfacePos, toLight * rsqrt(dist2)))
             {
                 pls.Radiance = float3(0.0f, 0.0f, 0.0f);
             }
@@ -66,17 +66,20 @@ struct DarnerPolymorphicLight
             float expScaleRatio = (bakedScale > 1e-6f)
                 ? clamp(g_Const.envMapSceneParams.ColorMultiplier.x / bakedScale, 0.05f, 20.0f)
                 : 1.0f;
-            float3 skyMod = expScaleRatio * RageEvalSkyModifiers(surfacePos, g_DarnerPathInteriorWeight);
-            pls.Radiance *= skyMod;
+            float3 skyMod = RageEvalSkyModifiers(surfacePos, g_DarnerPathInteriorWeight);
+            pls.Radiance *= expScaleRatio * skyMod;
             if (any(pls.Radiance > 0.0f) && dist2 > 1e-6f)
             {
                 float3 skyDir = toLight * rsqrt(dist2);
-                float3 zenRad = t_EnvironmentMap.SampleLevel(s_EnvironmentMapSampler, float3(0.0f, 0.0f, 1.0f), 4.0f).rgb
-                    * (g_Const.envMapSceneParams.ColorMultiplier.rgb * RageEvalSkyModifiers(surfacePos, g_DarnerPathInteriorWeight));
-                pls.Radiance = RageSanitizeSkyRadiance(pls.Radiance, skyDir, zenRad);
                 if (g_DarnerPathInMloRoom && RageIsInteriorDistantLightBlocked(surfacePos, skyDir, true))
                 {
                     pls.Radiance = float3(0.0f, 0.0f, 0.0f);
+                }
+                else
+                {
+                    float3 zenRad = t_EnvironmentMap.SampleLevel(s_EnvironmentMapSampler, float3(0.0f, 0.0f, 1.0f), 4.0f).rgb
+                        * (g_Const.envMapSceneParams.ColorMultiplier.rgb * skyMod);
+                    pls.Radiance = RageSanitizeSkyRadiance(pls.Radiance, skyDir, zenRad);
                 }
             }
         }
@@ -84,21 +87,21 @@ struct DarnerPolymorphicLight
         {
             if (lt == PolymorphicLightType::kSphere && info.Extended.IesProfileIndex != 0u)
             {
-                // Exact retail `d45b2b89:@003778..@003B84` non-RT-shadowed Capsule (`kind == 2`,
-                // e.g. unshadowed under-cabinet fluorescent tube `li=5`): evaluate at closest
-                // point `pClosest` along segment `[-halfLen, +halfLen]` with exact `1/(r_bulb^2 + d2Closest)`.
-                RageLightClipData capCd = t_RageLightClips[info.Extended.IesProfileIndex - 1u];
-                if ((capCd.meta.z & 3u) == 2u
-                    && (capCd.meta.w & 4u) != 0u
-                    && (capCd.ownerKeysBias.w & (1u << 20u)) == 0u)
+                // Exact retail `d45b2b89:@003778..@003B84` non-RT-shadowed Capsule (`kind == 2`): lazy field loads only!
+                const uint ci = info.Extended.IesProfileIndex - 1u;
+                const uint4 capMeta = t_RageLightClips[ci].meta;
+                if ((capMeta.z & 3u) == 2u
+                    && (capMeta.w & 4u) != 0u
+                    && (t_RageLightClips[ci].ownerKeysBias.w & (1u << 20u)) == 0u)
                 {
-                    float3 capCenter = capCd.lightPosInvRmaxSq.xyz;
-                    float capHalfLen = capCd.barnDoors.x;
-                    float tSeg = clamp(dot(surfacePos - capCenter, capCd.dirFade.xyz), -capHalfLen, capHalfLen);
-                    float3 pClosest = capCenter + capCd.dirFade.xyz * tSeg;
+                    float3 capCenter = t_RageLightClips[ci].lightPosInvRmaxSq.xyz;
+                    float capHalfLen = t_RageLightClips[ci].barnDoors.x;
+                    float3 capDir = t_RageLightClips[ci].dirFade.xyz;
+                    float tSeg = clamp(dot(surfacePos - capCenter, capDir), -capHalfLen, capHalfLen);
+                    float3 pClosest = capCenter + capDir * tSeg;
                     float3 toClosest = pClosest - surfacePos;
                     float d2Closest = max(dot(toClosest, toClosest), 1e-4f);
-                    float rBulbSq = asfloat(capCd.meta.y);
+                    float rBulbSq = asfloat(capMeta.y);
                     float rBulb2 = (isfinite(rBulbSq) && rBulbSq > 0.0f) ? rBulbSq : 2.5e-5f;
                     float rProxy = max(f16tof32(info.Base.Scalars), 1e-4f);
                     pls.Position = pClosest;
@@ -304,18 +307,11 @@ void RayGen_DarnerV2()
     }
 
     // Single unified path-tracing loop (eliminates 3x code duplication & cuts Fill RGS DXIL by ~60%).
+    // Note: `g_DarnerV1BentConeDiffVis` is computed inside `rtxpt_fill_chs` (`Bridge::loadSurface`)
+    // because `FirstHitFromVBuffer` invokes ClosestHit for Vertex 1 (static globals don't cross SER).
     const uint startLi = splitDeltaGlass ? 1u : 0u;
     const uint endLi   = splitDeltaGlass ? 2u : 0u;
     g_DarnerV1BentConeDiffVis = 1.0f;
-    if (!splitDeltaGlass && hasOriginW && (g_MiniConst.params2.z & 1u) != 0u
-        && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
-    {
-        uint bcMatId = (uint)round(saturate(t_RageAlbedo[pixelPos].a) * 255.0f) & 31u;
-        float3 bcN = RageDecodeGbufOct24Local(t_RageNormals[pixelPos].gba);
-        float bcTransEff = saturate(t_RageSpecular[pixelPos].a * (1.0f - saturate(t_RageExtra3[pixelPos].g)));
-        float bcDist = length(g_DarnerPathOriginW - camRay.origin);
-        g_DarnerV1BentConeDiffVis = RageEvalBentConeDiffuseMicroVis(pixelPos, bcN, bcMatId, bcTransEff, bcDist);
-    }
     [loop]
     for (uint li = startLi; li <= endLi; ++li)
     {

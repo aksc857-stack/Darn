@@ -110,10 +110,15 @@ inline float SssLuma(float3 rgb)
 
 // Pass 1: Extract diffuse-only pre-scatter skin/sclera radiance into `u_StableRadiance` (`u44`, unused after
 // `PrepareDLSSRRGuides`): `rgb = origDiff / postAlbedo`, `a = linearDepth_m` (or `-1.0` for non-SSS).
+#ifndef DARNER_ENABLE_FORENSIC_PROBE
+#define DARNER_ENABLE_FORENSIC_PROBE 0
+#endif
+
 [numthreads(8, 8, 1)]
 void V2SkinSssPrefilterCS(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
     uint2 px = dispatchThreadID.xy;
+#if DARNER_ENABLE_FORENSIC_PROBE
     if (px.x == 0u && px.y == 0u)
     {
         // Reset 64B SSS & Eye telemetry block (`u_ProbeBuffer[28944..29007]`).
@@ -121,11 +126,13 @@ void V2SkinSssPrefilterCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         for (uint off = 28944u; off < 29008u; off += 16u)
             u_ProbeBuffer.Store4(off, uint4(0u, 0u, 0u, 0u));
     }
+#endif
     if (px.x >= g_Const.ptConsts.imageWidth || px.y >= g_Const.ptConsts.imageHeight)
         return;
 
     float4 g0 = t_RageAlbedo[px];
     float4 extra4 = t_RageExtra4[px];
+#if DARNER_ENABLE_FORENSIC_PROBE
     uint matIdRaw = (uint)round(saturate(g0.a) * 255.0f) & 31u;
     if (matIdRaw == 29u)
     {
@@ -146,6 +153,7 @@ void V2SkinSssPrefilterCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         uint dummy = 0u;
         u_ProbeBuffer.InterlockedAdd(28944u + 36u, 1u, dummy);
     }
+#endif
     uint profileId = 0u;
     float sssStrength = 0.0f;
     if (!SssClassifyPixel(g0, extra4, profileId, sssStrength))
@@ -360,6 +368,7 @@ void V2SkinSssResolveCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         lumaDelta = 0.0f;
     u_RRSssGuide[px] = clamp(lumaDelta, -65000.0f, 65000.0f);
 
+#if DARNER_ENABLE_FORENSIC_PROBE
     uint dummyTel = 0u;
     u_ProbeBuffer.InterlockedAdd(28944u + 4u, 1u, dummyTel);
     if (usedLiveProf)
@@ -367,4 +376,5 @@ void V2SkinSssResolveCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     u_ProbeBuffer.InterlockedAdd(28944u + 24u, (uint)min(radiusPx * 16.0f, 65535.0f), dummyTel);
     u_ProbeBuffer.InterlockedAdd(28944u + 28u, (uint)min(abs(lumaDelta) * 1000.0f, 65535.0f), dummyTel);
     u_ProbeBuffer.InterlockedAdd(28944u + 32u, (uint)min(origLuma * 1000.0f, 65535.0f), dummyTel);
+#endif
 }

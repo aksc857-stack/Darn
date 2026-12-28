@@ -1690,7 +1690,31 @@ pub(crate) fn emit_enhanced_from_legacy(list: &V2List<'_>, barriers: &[D3D12_RES
     for b in barriers {
         match b.Type {
             D3D12_RESOURCE_BARRIER_TYPE_UAV => {
-                need_uav = true;
+                // Convert buffer-specific UAV barriers into targeted `D3D12_BUFFER_BARRIER`s
+                // (buffers have no Enhanced-Barrier layout, so this is 100% layout-safe and avoids
+                // 30+ GPU-wide pipeline drains per frame in LightsBaker/EmissiveExtract/SHaRC!).
+                // SAFETY: `b.Type == UAV` selects the `UAV` union variant.
+                let uav_res = unsafe { b.Anonymous.UAV.pResource.as_ref() };
+                if let Some(res) = uav_res {
+                    // SAFETY: live COM resource.
+                    let dim = unsafe { res.GetDesc().Dimension };
+                    if dim == D3D12_RESOURCE_DIMENSION_BUFFER {
+                        buf_barriers.push(D3D12_BUFFER_BARRIER {
+                            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_RAYTRACING,
+                            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_RAYTRACING,
+                            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                            // SAFETY: `res` lives through the `Barrier` call below.
+                            pResource: unsafe { std::mem::transmute_copy(res) },
+                            Offset: 0,
+                            Size: u64::MAX,
+                        });
+                    } else {
+                        need_uav = true;
+                    }
+                } else {
+                    need_uav = true;
+                }
             }
             D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
                 // SAFETY: `b.Type == TRANSITION` selects the `Transition` union variant.

@@ -61,7 +61,7 @@ struct DarnerPolymorphicLight
                 rtSunScale = 1.0f;
             pls.Radiance *= RageEvalCloudShadowCached(surfacePos) * rtSunScale;
             if (g_DarnerPathInMloRoom && any(pls.Radiance > 0.0f) && dist2 > 1e-6f
-                && RageIsInteriorDistantLightBlocked(surfacePos, toLight * rsqrt(dist2), false))
+                && RageIsInteriorSunBlockedCached(surfacePos, toLight * rsqrt(dist2)))
             {
                 pls.Radiance = float3(0.0f, 0.0f, 0.0f);
             }
@@ -74,17 +74,20 @@ struct DarnerPolymorphicLight
             float expScaleRatio = (bakedScale > 1e-6f)
                 ? clamp(g_Const.envMapSceneParams.ColorMultiplier.x / bakedScale, 0.05f, 20.0f)
                 : 1.0f;
-            float3 skyMod = expScaleRatio * RageEvalSkyModifiers(surfacePos, g_DarnerPathInteriorWeight);
-            pls.Radiance *= skyMod;
+            float3 skyMod = RageEvalSkyModifiers(surfacePos, g_DarnerPathInteriorWeight);
+            pls.Radiance *= expScaleRatio * skyMod;
             if (any(pls.Radiance > 0.0f) && dist2 > 1e-6f)
             {
                 float3 skyDir = toLight * rsqrt(dist2);
-                float3 zenRad = t_EnvironmentMap.SampleLevel(s_EnvironmentMapSampler, float3(0.0f, 0.0f, 1.0f), 4.0f).rgb
-                    * (g_Const.envMapSceneParams.ColorMultiplier.rgb * RageEvalSkyModifiers(surfacePos, g_DarnerPathInteriorWeight));
-                pls.Radiance = RageSanitizeSkyRadiance(pls.Radiance, skyDir, zenRad);
                 if (g_DarnerPathInMloRoom && RageIsInteriorDistantLightBlocked(surfacePos, skyDir, true))
                 {
                     pls.Radiance = float3(0.0f, 0.0f, 0.0f);
+                }
+                else
+                {
+                    float3 zenRad = t_EnvironmentMap.SampleLevel(s_EnvironmentMapSampler, float3(0.0f, 0.0f, 1.0f), 4.0f).rgb
+                        * (g_Const.envMapSceneParams.ColorMultiplier.rgb * skyMod);
+                    pls.Radiance = RageSanitizeSkyRadiance(pls.Radiance, skyDir, zenRad);
                 }
             }
         }
@@ -93,27 +96,26 @@ struct DarnerPolymorphicLight
             if (lt == PolymorphicLightType::kSphere && info.Extended.IesProfileIndex != 0u)
             {
                 // Exact retail `d45b2b89:@003778..@003B84` non-RT-shadowed Capsule (`kind == 2`,
-                // e.g. unshadowed under-cabinet fluorescent tube `li=5`): evaluate at closest
-                // point `pClosest` along segment `[-halfLen, +halfLen]` with exact `1/(r_bulb^2 + d2Closest)`.
-                RageLightClipData capCd = t_RageLightClips[info.Extended.IesProfileIndex - 1u];
-                if ((capCd.meta.z & 3u) == 2u
-                    && (capCd.meta.w & 4u) != 0u
-                    && (capCd.ownerKeysBias.w & (1u << 20u)) == 0u)
+                // e.g. unshadowed under-cabinet fluorescent tube `li=5`): lazy field loads only!
+                const uint ci = info.Extended.IesProfileIndex - 1u;
+                const uint4 capMeta = t_RageLightClips[ci].meta;
+                if ((capMeta.z & 3u) == 2u
+                    && (capMeta.w & 4u) != 0u
+                    && (t_RageLightClips[ci].ownerKeysBias.w & (1u << 20u)) == 0u)
                 {
-                    float3 capCenter = capCd.lightPosInvRmaxSq.xyz;
-                    float capHalfLen = capCd.barnDoors.x;
-                    float tSeg = clamp(dot(surfacePos - capCenter, capCd.dirFade.xyz), -capHalfLen, capHalfLen);
-                    float3 pClosest = capCenter + capCd.dirFade.xyz * tSeg;
+                    float3 capCenter = t_RageLightClips[ci].lightPosInvRmaxSq.xyz;
+                    float capHalfLen = t_RageLightClips[ci].barnDoors.x;
+                    float3 capDir = t_RageLightClips[ci].dirFade.xyz;
+                    float tSeg = clamp(dot(surfacePos - capCenter, capDir), -capHalfLen, capHalfLen);
+                    float3 pClosest = capCenter + capDir * tSeg;
                     float3 toClosest = pClosest - surfacePos;
                     float d2Closest = max(dot(toClosest, toClosest), 1e-4f);
-                    float rBulbSq = asfloat(capCd.meta.y);
+                    float rBulbSq = asfloat(capMeta.y);
                     float rBulb2 = (isfinite(rBulbSq) && rBulbSq > 0.0f) ? rBulbSq : 2.5e-5f;
                     float rProxy = max(f16tof32(info.Base.Scalars), 1e-4f);
                     pls.Position = pClosest;
                     pls.Normal = toClosest * (-rsqrt(d2Closest));
-                    // Exact retail `2561af95:@004b18..@004b3c` Capsule inverse-square `1 / (r_bulb^2 + d2Closest)`
-                    // (ZERO artificial 15 cm softening floor — with exact `L_blend` Cube Gobo restored,
-                    // primary backsplash illumination at `d_wall = 4 cm` matches Stock 1:1!).
+                    // Exact retail `2561af95:@004b18..@004b3c` Capsule inverse-square `1 / (r_bulb^2 + d2Closest)`.
                     pls.Radiance *= (3.14159265f * rProxy * rProxy * pls.SolidAnglePdf) / max(rBulb2 + d2Closest, 1e-4f);
                     toLight = toClosest;
                     dist2 = d2Closest;

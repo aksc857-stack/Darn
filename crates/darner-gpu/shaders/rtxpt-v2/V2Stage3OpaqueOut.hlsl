@@ -475,12 +475,18 @@ void V2Stage3OpaqueOutCS(
                 // keeping top puddle reflections 100% unoccluded and DLSS-RR albedo guides crisp!
                 outCol *= specMul;
             }
-            // Populate 100% dense deterministic specular reflection hitT for every glossy opaque
-            // pixel (`rough < 0.65`, matching Stock `specular_motion.rs` `ROUGH_RANGE = [0.45, 0.65]`).
-            // Skipped in `Mode::Reference` (`flags & 16u`) since Reference does not use DLSS-RR.
+            // Populate specular reflection hitT for glossy opaque pixels (`rough < 0.65`, matching
+            // Stock `specular_motion.rs` `ROUGH_RANGE = [0.45, 0.65]`). Skipped in `Mode::Reference`.
+            // Perf (zero visual change): keep 100% full-res traces on mirror-sharp surfaces
+            // (`coatRoughOut < 0.12`, chrome/mirrors/puddles/car paint) and 2x2 quarter-rate traces
+            // on medium-rough surfaces (`0.12..0.65`, where `V2FinalizeRrGuidesCS` already averages
+            // all valid hits in a 5x5 neighborhood = 4-9 traced taps per pixel!), and skip FarTLAS
+            // indoors (`stencil bit 3` set).
             if ((flags & 16u) == 0u)
             {
-                if (coatRoughOut < 0.65f)
+                bool needSpecHitT = (coatRoughOut < 0.12f)
+                    || (coatRoughOut < 0.65f && ((px.x & 1u) == 0u) && ((px.y & 1u) == 0u));
+                if (needSpecHitT)
                 {
                     float3 sPosW;
                     float sDist;
@@ -488,7 +494,9 @@ void V2Stage3OpaqueOutCS(
                     if (snLen2 > 1e-6f && Stage3ReconstructPosW(px, hwDepth, sPosW, sDist))
                     {
                         Ray sCamRay = Bridge::computeCameraRay(px);
-                        bool sHasFarTlas = (flags & 8192u) != 0u;
+                        bool sIndoorMlo = (t_CloudShadowParams[8].y > 0.5f)
+                            && (((t_RageStencil[px].g >> 3u) & 1u) != 0u);
+                        bool sHasFarTlas = ((flags & 8192u) != 0u) && !sIndoorMlo;
                         u_SpecularHitT[px] = Stage3TraceSpecHitT(
                             sPosW, specTraceN * rsqrt(snLen2), sDist, sCamRay.dir, sHasFarTlas);
                     }

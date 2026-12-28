@@ -167,20 +167,50 @@ fn map_persistent(res: &ID3D12Resource) -> Result<*mut u8, String> {
 }
 
 /// Allocates a persistently CPU-mapped upload buffer in ReBAR VRAM (`D3D12_HEAP_TYPE_GPU_UPLOAD`)
-/// when supported by `Host`, falling back cleanly to `D3D12_HEAP_TYPE_UPLOAD`.
+/// when supported by Windows/driver, falling back cleanly to `D3D12_HEAP_TYPE_UPLOAD`.
 pub(crate) fn upload_buffer(
     device: &ID3D12Device,
     bytes: u64,
     name: &str,
 ) -> Result<(ID3D12Resource, *mut u8), String> {
     let aligned = bytes.max(256);
-    let res = committed_buffer(
-        device,
-        D3D12_HEAP_TYPE_UPLOAD,
-        aligned,
-        D3D12_RESOURCE_FLAG_NONE,
-        D3D12_RESOURCE_STATE_GENERIC_READ,
-    )?;
+    let mut use_rebar = false;
+    let res = if crate::render::cvv::by_windows(device) {
+        match committed_buffer(
+            device,
+            D3D12_HEAP_TYPE_GPU_UPLOAD,
+            aligned,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COMMON,
+        ) {
+            Ok(r) => {
+                use_rebar = true;
+                r
+            }
+            Err(_) => committed_buffer(
+                device,
+                D3D12_HEAP_TYPE_UPLOAD,
+                aligned,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            )?,
+        }
+    } else {
+        committed_buffer(
+            device,
+            D3D12_HEAP_TYPE_UPLOAD,
+            aligned,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        )?
+    };
+    static LOG_ONCE: std::sync::Once = std::sync::Once::new();
+    LOG_ONCE.call_once(|| {
+        tracing::info!(
+            rebar_gpu_upload = use_rebar,
+            "RTXPT v2 upload_buffer heap mode"
+        );
+    });
     super::bridge::set_res_name(&res, || name.to_owned());
     let ptr = map_persistent(&res)?;
     Ok((res, ptr))

@@ -89,7 +89,7 @@ pub(super) fn ask_windows() {
 }
 
 /// What Windows says of such heaps on this card.
-pub(super) fn by_windows(device: &ID3D12Device) -> bool {
+pub(crate) fn by_windows(device: &ID3D12Device) -> bool {
     static TAKEN: OnceLock<bool> = OnceLock::new();
     if *TAKEN.get_or_init(|| std::env::var("DARNER_PC_RENDER_GPU_UPLOAD").is_ok_and(|v| matches!(v.trim(), "0" | "off"))) {
         return false;

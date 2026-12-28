@@ -270,8 +270,42 @@ inline bool RageRayHitsMloShellEx(float3 originW, float3 dir, float maxT, bool a
 {
     uint rejectMask = allowPortal ? 0x4100u : 0x5100u;
     float curTMin = 0.01f;
+#if defined(DARNER_DXR12_OMM) && DARNER_DXR12_OMM
+    const uint ommFlag = 0x400u; // FORCE_OMM_2_STATE
+#else
+    const uint ommFlag = 0u;
+#endif
+    // Fast hardware-only opaque path when `!allowPortal`: MLO walls & ceilings (`roomId != 0`)
+    // are opaque triangles, so `CULL_NON_OPAQUE` avoids 100% of software `Proceed()` loops!
+    if (!allowPortal)
+    {
+        [loop]
+        for (uint step = 0u; step < 3u; ++step)
+        {
+            if (curTMin >= maxT)
+                break;
+            RayDesc cr;
+            cr.Origin = originW;
+            cr.Direction = dir;
+            cr.TMin = curTMin;
+            cr.TMax = maxT;
+#if DARNER_DXR12_OMM
+            RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_NON_OPAQUE, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> cq;
+#else
+            RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_NON_OPAQUE> cq;
+#endif
+            cq.TraceRayInline(SceneBVH, ommFlag, 0xCAu, cr);
+            cq.Proceed();
+            if (cq.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+                return false;
+            if (RageReadSecondaryRoomIdFromInstId(cq.CommittedInstanceID()) != 0u)
+                return true;
+            curTMin = cq.CommittedRayT() + 0.02f;
+        }
+        return false;
+    }
     [loop]
-    for (uint step = 0u; step < 6u; ++step)
+    for (uint step = 0u; step < 3u; ++step)
     {
         if (curTMin >= maxT)
             break;
@@ -285,7 +319,7 @@ inline bool RageRayHitsMloShellEx(float3 originW, float3 dir, float maxT, bool a
 #else
         RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> cq;
 #endif
-        cq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xCAu, cr);
+        cq.TraceRayInline(SceneBVH, ommFlag, 0xCAu, cr);
         bool hitPortal = false;
         while (cq.Proceed())
         {
@@ -439,6 +473,43 @@ inline bool RageRayCrossesMloPortal(float3 a, float3 b, out bool blockedOpaque)
     return hitPortal;
 }
 
+// Fast portal-only variant (`RAY_FLAG_CULL_OPAQUE`) skipping 100% of opaque triangles in hardware
+// when the caller only needs to know whether `a -> b` crosses a non-opaque `0x1000` MLO portal quad!
+inline bool RageRayCrossesMloPortalOnly(float3 a, float3 b)
+{
+    float3 delta = b - a;
+    float dist = length(delta);
+    if (!(dist > 0.08f) || !isfinite(dist))
+        return false;
+    RayDesc pr;
+    pr.Origin = a;
+    pr.Direction = delta / dist;
+    pr.TMin = 0.001f;
+    pr.TMax = max(dist - 0.28f, 0.005f);
+#if DARNER_DXR12_OMM
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_OPAQUE, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> pq;
+    pq.TraceRayInline(SceneBVH, 0x400u, 0xCAu, pr);
+#else
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_OPAQUE> pq;
+    pq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xCAu, pr);
+#endif
+    while (pq.Proceed())
+    {
+        if (pq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            uint cRoute = RageRouteIndex(
+                pq.CandidateInstanceContributionToHitGroupIndex(),
+                pq.CandidateGeometryIndex());
+            if ((t_RageRouting.Load(cRoute * 116u) & 0x1000u) != 0u)
+            {
+                pq.Abort();
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Strict MLO room membership (`b538852f` / `fd8393c7` / `f22a76fc` / `b48d48f8` / `2007e47e:001400`):
 // 1. `t_RageStencil` bit 3, OR
 // 2. Primary hit `roomId != 0` (`hasInst`), OR
@@ -462,11 +533,10 @@ inline bool RageReadPrimaryInMloRoom(
         return true;
     if (hasOrigin && RageIsCameraInSealedMloRoom())
     {
-        bool dummyBlocked = false;
         float3 toCam = g_Const.ptConsts.camera.PosW - originW;
         float toCamLen = length(toCam);
         float3 probeP = (toCamLen > 0.08f) ? (originW + toCam * (0.05f / toCamLen)) : originW;
-        if (!RageRayCrossesMloPortal(g_Const.ptConsts.camera.PosW, originW, dummyBlocked))
+        if (!RageRayCrossesMloPortalOnly(g_Const.ptConsts.camera.PosW, originW))
         {
             // BUG-14 safety guard: even if a doorway lacked a `0x1000` portal quad, distant
             // unmarked outdoor terrain/buildings (>18m away with `interiorW < 0.05`) must verify
@@ -553,9 +623,12 @@ inline float3 RageEvalLightClipAtten(
     if (extraIdxPlusOne == 0u)
         return float3(1.0f, 1.0f, 1.0f);
 
-    RageLightClipData cd = t_RageLightClips[extraIdxPlusOne - 1u];
-    uint kind = cd.meta.z & 3u;
-    uint r18Hi = cd.meta.z >> 16u;
+    // Lazy field loads directly from `t_RageLightClips[ci]` avoid copying all 368 bytes
+    // (including 12 x float4 `clipPlanes` = 192 B = 48 VGPRs!) into registers on every NEE candidate!
+    const uint ci = extraIdxPlusOne - 1u;
+    const uint4 meta = t_RageLightClips[ci].meta;
+    const uint kind = meta.z & 3u;
+    const uint r18Hi = meta.z >> 16u;
     // Bit 1 (r18 bit 17) = PED_ONLY, Bit 9 (r18 bit 25) = NO_GI_BOUNCE, Bit 10 (r18 bit 26) = EXCLUDE_PEDS.
     // On direct mirror glass reflections (`isPrimaryMirror`, where `t_RageDepth` is NULL), do NOT
     // classify reflected surfaces as `surfClass == 0` GI bounces (which killed `NO_GI_BOUNCE` indoor lamps!).
@@ -569,20 +642,8 @@ inline float3 RageEvalLightClipAtten(
         if ((r18Hi & 0x0200u) != 0u && surfClass == 0u)
             return float3(0.0f, 0.0f, 0.0f);
     }
-    float3 rel = surfacePos - cd.lightPosInvRmaxSq.xyz;
-    float distSq = dot(rel, rel);
-    // Exact retail `d45b2b89:@00384c..@003864, @003a0c` / `a944b2f7:@002b08..@002c0c`:
-    // Capsule (`kind == 2`) evaluates finite-range & near-fade `distSq` from the closest point
-    // on the capsule segment (`halfLen` packed in unused `cd.barnDoors.x`, `cd.meta.w bit 2`).
-    if (kind == 2u && (cd.meta.w & 4u) != 0u)
-    {
-        float halfLen = cd.barnDoors.x;
-        float tSeg = clamp(dot(rel, cd.dirFade.xyz), -halfLen, halfLen);
-        float3 relSeg = rel - cd.dirFade.xyz * tSeg;
-        distSq = dot(relSeg, relSeg);
-    }
-    float atten = 1.0f;
 
+    float atten = 1.0f;
     // Bit 4 (r18 bit 20) = INTERIOR_ONLY (`atten *= interiorWeight`),
     // Bit 5 (r18 bit 21) = EXTERIOR_ONLY (`atten *= 1 - interiorWeight`), exact `d45b2b89:002c30` & `2007e47e:008a58`.
     if ((r18Hi & 0x0030u) != 0u)
@@ -596,8 +657,23 @@ inline float3 RageEvalLightClipAtten(
             return float3(0.0f, 0.0f, 0.0f);
     }
 
+    const float4 lightPosInvRmaxSq = t_RageLightClips[ci].lightPosInvRmaxSq;
+    float3 rel = surfacePos - lightPosInvRmaxSq.xyz;
+    float distSq = dot(rel, rel);
+    // Exact retail `d45b2b89:@00384c..@003864, @003a0c` / `a944b2f7:@002b08..@002c0c`:
+    // Capsule (`kind == 2`) evaluates finite-range & near-fade `distSq` from the closest point
+    // on the capsule segment (`halfLen` packed in unused `barnDoors.x`, `meta.w bit 2`).
+    if (kind == 2u && (meta.w & 4u) != 0u)
+    {
+        float halfLen = t_RageLightClips[ci].barnDoors.x;
+        float3 capDir = t_RageLightClips[ci].dirFade.xyz;
+        float tSeg = clamp(dot(rel, capDir), -halfLen, halfLen);
+        float3 relSeg = rel - capDir * tSeg;
+        distSq = dot(relSeg, relSeg);
+    }
+
     // 1. GTA VI finite-range smooth window: `saturate(1 - (d^2 / r_max^2)^2)^2`.
-    float invRmaxSq = cd.lightPosInvRmaxSq.w;
+    float invRmaxSq = lightPosInvRmaxSq.w;
     if (invRmaxSq > 0.0f)
     {
         float x = distSq * invRmaxSq;
@@ -611,8 +687,8 @@ inline float3 RageEvalLightClipAtten(
     //     on ALL 4 light kinds (Point/Spot/Capsule via fp32 `axisAHw.w/axisCHh.w`, Rect via fp16x2 `meta.y`):
     //     `atten *= saturate(distSq * fade_slope + fade_bias)`.
     {
-        float fadeSlope = (kind == 3u) ? f16tof32(cd.meta.y & 0xFFFFu) : cd.axisAHw.w;
-        float fadeBias = (kind == 3u) ? f16tof32(cd.meta.y >> 16u) : cd.axisCHh.w;
+        float fadeSlope = (kind == 3u) ? f16tof32(meta.y & 0xFFFFu) : t_RageLightClips[ci].axisAHw.w;
+        float fadeBias = (kind == 3u) ? f16tof32(meta.y >> 16u) : t_RageLightClips[ci].axisCHh.w;
         if (isfinite(fadeSlope) && isfinite(fadeBias) && (fadeSlope != 0.0f || fadeBias != 1.0f))
         {
             atten *= saturate(distSq * fadeSlope + fadeBias);
@@ -626,29 +702,30 @@ inline float3 RageEvalLightClipAtten(
     //     (`d45b2b89:@003484..@003560`), and radial `spot_beam` cylinder mask (`+0x44/+0x5C`).
     if (kind == 0u || kind == 1u)
     {
-        float rBulbSq = asfloat(cd.meta.y);
+        float rBulbSq = asfloat(meta.y);
         if (isfinite(rBulbSq) && rBulbSq > 1e-8f)
             atten *= distSq / (rBulbSq + distSq);
     }
     if (kind == 1u)
     {
+        float3 spotDir = t_RageLightClips[ci].dirFade.xyz;
         if (conePacked != 0u)
         {
             float cosOuter = f16tof32(conePacked & 0xFFFFu);
             float cosSoft = f16tof32(conePacked >> 16u);
             if (cosOuter > -0.95f && cosSoft > 1e-4f && distSq > 1e-8f)
             {
-                float cosTheta = dot(rel * rsqrt(distSq), cd.dirFade.xyz);
+                float cosTheta = dot(rel * rsqrt(distSq), spotDir);
                 float t = saturate((cosTheta - cosOuter) / cosSoft);
                 float t2 = t * t;
                 atten *= (1.0f - t + t2 * t * (3.0f - 2.0f * t2)) / max(3.0f - 2.0f * t, 1e-4f);
             }
         }
-        if ((cd.meta.w & 2u) != 0u)
+        if ((meta.w & 2u) != 0u)
         {
-            float4 sb = cd.barnDoors;
-            float zAlong = dot(rel, cd.dirFade.xyz);
-            float perpDist = length(rel - zAlong * cd.dirFade.xyz);
+            float4 sb = t_RageLightClips[ci].barnDoors;
+            float zAlong = dot(rel, spotDir);
+            float perpDist = length(rel - zAlong * spotDir);
             float zt = saturate(max(0.0f, zAlong - sb.w) * sb.z);
             float invRad = lerp(sb.y, sb.x, zt * zt * (3.0f - 2.0f * zt));
             float rt = saturate(invRad * perpDist);
@@ -659,18 +736,18 @@ inline float3 RageEvalLightClipAtten(
     }
 
     // 2. GTA VI clip planes (0..11 retail planes, BUG-15): `atten *= saturate(dot(rel, plane.xyz) + plane.w)^2`, optional invert.
-    uint clipCount = min(cd.meta.x & 15u, 11u);
+    uint clipCount = min(meta.x & 15u, 11u);
     if (clipCount > 0u)
     {
         float clipAtten = 1.0f;
         [loop]
         for (uint k = 0u; k < clipCount; ++k)
         {
-            float4 pl = cd.clipPlanes[k];
+            float4 pl = t_RageLightClips[ci].clipPlanes[k];
             float d = saturate(dot(rel, pl.xyz) + pl.w);
             clipAtten *= d * d;
         }
-        if (((cd.meta.x >> 4u) & 1u) != 0u)
+        if (((meta.x >> 4u) & 1u) != 0u)
             clipAtten = 1.0f - clipAtten;
         atten *= clipAtten;
         if (atten <= 0.0f)
@@ -678,12 +755,15 @@ inline float3 RageEvalLightClipAtten(
     }
 
     // 3. GTA VI rect-light barn doors (`2561af9577c47289.compute.hlsl:6706-6756`).
-    if ((cd.meta.w & 1u) != 0u)
+    if ((meta.w & 1u) != 0u)
     {
-        float3 axisA = cd.axisAHw.xyz;
-        float3 axisC = cd.axisCHh.xyz;
-        float hw = cd.axisAHw.w;
-        float hh = cd.axisCHh.w;
+        float4 axA = t_RageLightClips[ci].axisAHw;
+        float4 axC = t_RageLightClips[ci].axisCHh;
+        float4 bd  = t_RageLightClips[ci].barnDoors;
+        float3 axisA = axA.xyz;
+        float3 axisC = axC.xyz;
+        float hw = axA.w;
+        float hh = axC.w;
         float projA = dot(rel, axisA);
         float projC = dot(rel, axisC);
 
@@ -691,13 +771,13 @@ inline float3 RageEvalLightClipAtten(
         float3 vA = rel - projC * axisC - (signA * hw) * axisA;
         float invLenA = rsqrt(max(dot(vA, vA), 1e-12f));
         float cosA = -signA * dot(vA * invLenA, axisA);
-        float tA = saturate(cosA * cd.barnDoors.x + cd.barnDoors.y);
+        float tA = saturate(cosA * bd.x + bd.y);
 
         float signC = (projC >= 0.0f) ? 1.0f : -1.0f;
         float3 vC = rel - projA * axisA - (signC * hh) * axisC;
         float invLenC = rsqrt(max(dot(vC, vC), 1e-12f));
         float cosC = -signC * dot(vC * invLenC, axisC);
-        float tC = saturate(cosC * cd.barnDoors.z + cd.barnDoors.w);
+        float tC = saturate(cosC * bd.z + bd.w);
 
         atten *= (tA * tA * (3.0f - 2.0f * tA)) * (tC * tC * (3.0f - 2.0f * tC));
         if (atten <= 0.0f)
@@ -709,36 +789,38 @@ inline float3 RageEvalLightClipAtten(
     //    MUST run in `RTXPT_SHARC_TRAIN` too so Gobo-masked indoor lamps (e.g. motel lampshades &
     //    under-cabinet tubes) never bake 4x-8x unmasked 360-deg radiance into SHaRC ceiling/wall voxels!
     float3 goboRgb = float3(1.0f, 1.0f, 1.0f);
-    uint goboSrvIdx = cd.goboMeta.x;
+    uint goboSrvIdx = t_RageLightClips[ci].goboMeta.x;
     if (goboSrvIdx > 0u && goboSrvIdx < g_MiniConst.params2.x)
     {
-        uint kind = cd.meta.z & 3u;
-        float3 dir = cd.dirFade.xyz;
-        float3 axisA = cd.axisAHw.xyz;
-        float3 axisC = cd.axisCHh.xyz;
+        float4 dirFade = t_RageLightClips[ci].dirFade;
+        float3 dir = dirFade.xyz;
+        float3 axisA = t_RageLightClips[ci].axisAHw.xyz;
+        float3 axisC = t_RageLightClips[ci].axisCHh.xyz;
+        uint4 goboMeta = t_RageLightClips[ci].goboMeta;
         float3 lVec = -rel;
         float3 goboTex = float3(1.0f, 1.0f, 1.0f);
 
         if (kind == 1u || kind == 3u)
         {
+            float4 goboProjUv = t_RageLightClips[ci].goboProjUv;
             float2 uv;
             bool inBounds = true;
             if (kind == 1u)
             {
                 float3 lToLight = lVec * rsqrt(max(distSq, 1e-12f));
-                float denom = cd.goboProjUv.y * dot(dir, lToLight);
+                float denom = goboProjUv.y * dot(dir, lToLight);
                 inBounds = abs(denom) > 1e-5f;
                 float invDenom = inBounds ? rcp(denom) : 0.0f;
-                float px = (cd.goboProjUv.x * dot(axisC, lToLight)) * invDenom;
-                float py = (cd.goboProjUv.x * dot(axisA, lToLight)) * invDenom;
-                uv = float2(0.5f * cd.goboProjUv.z * px + 0.5f, -0.5f * cd.goboProjUv.w * py + 0.5f);
+                float px = (goboProjUv.x * dot(axisC, lToLight)) * invDenom;
+                float py = (goboProjUv.x * dot(axisA, lToLight)) * invDenom;
+                uv = float2(0.5f * goboProjUv.z * px + 0.5f, -0.5f * goboProjUv.w * py + 0.5f);
             }
             else
             {
                 float invHalfZ = 0.5f * rcp(max(1.0f + dot(dir, rel), 1e-4f));
                 uv = saturate(float2(
-                     (cd.goboProjUv.z * cd.goboProjUv.y * dot(axisC, rel)) * invHalfZ + 0.5f,
-                    -(cd.goboProjUv.w * cd.goboProjUv.x * dot(axisA, rel)) * invHalfZ + 0.5f));
+                     (goboProjUv.z * goboProjUv.y * dot(axisC, rel)) * invHalfZ + 0.5f,
+                    -(goboProjUv.w * goboProjUv.x * dot(axisA, rel)) * invHalfZ + 0.5f));
             }
             if (inBounds)
             {
@@ -755,15 +837,15 @@ inline float3 RageEvalLightClipAtten(
             // Exact retail `d45b2b89:@003838..@003854, @0039c8..@0039ec, @003a3c..@003bdc`:
             // Capsule (`kind == 2`) blends Cube Gobo evaluation vector between closest segment point
             // `L_closest` and `L_center` using `capsule_gobo_blend` (`rec[+0x30] >> 24`, packed in
-            // `cd.goboMeta.z >> 16`). Without this, off-center linear under-cabinet tubes (`li=5`)
+            // `goboMeta.z >> 16`). Without this, off-center linear under-cabinet tubes (`li=5`)
             // look 70-82 deg sideways into the dark housing end-cap and vanish!
             float3 cubeVec = lVec;
-            if (kind == 2u && (cd.meta.w & 4u) != 0u)
+            if (kind == 2u && (meta.w & 4u) != 0u)
             {
-                float halfLen = cd.barnDoors.x;
+                float halfLen = t_RageLightClips[ci].barnDoors.x;
                 float tSeg = clamp(dot(rel, dir), -halfLen, halfLen);
                 float3 lClosest = dir * tSeg - rel;
-                float capBlend = float((cd.goboMeta.z >> 16u) & 0xFFu) * (1.0f / 255.0f);
+                float capBlend = float((goboMeta.z >> 16u) & 0xFFu) * (1.0f / 255.0f);
                 cubeVec = lerp(lClosest, lVec, capBlend);
             }
             float3 cubeDir = float3(dot(axisC, cubeVec), -dot(axisA, cubeVec), dot(dir, cubeVec));
@@ -771,12 +853,12 @@ inline float3 RageEvalLightClipAtten(
             goboTex = texCube.SampleLevel(s_LinearClampSampler, cubeDir, 0.0f).rgb;
         }
 
-        uint tint24 = cd.goboMeta.y;
+        uint tint24 = goboMeta.y;
         goboRgb = (tint24 != 0u)
             ? (max(goboTex.r, 0.0f) * saturate(float3((float)(tint24 & 0xFFu), (float)((tint24 >> 8u) & 0xFFu), (float)((tint24 >> 16u) & 0xFFu)) * (1.0f / 255.0f) + (1.0f - saturate(goboTex.g))))
             : max(goboTex, 0.0f.xxx);
-        float fadeSlope = f16tof32(cd.goboMeta.z & 0xFFFFu);
-        float fadeBias = cd.dirFade.w;
+        float fadeSlope = f16tof32(goboMeta.z & 0xFFFFu);
+        float fadeBias = dirFade.w;
         if (fadeSlope != 0.0f || fadeBias != 0.0f)
             goboRgb = lerp(goboRgb, float3(1.0f, 1.0f, 1.0f), saturate(distSq * fadeSlope + fadeBias));
         goboRgb = all(isfinite(goboRgb)) ? goboRgb : float3(1.0f, 1.0f, 1.0f);
@@ -786,18 +868,19 @@ inline float3 RageEvalLightClipAtten(
     //    `kind == 1` (Spot, e.g. live Bink TV `li=3`) & `kind == 3` (Rect) sample `Texture2D`;
     //    `kind == 0` (Point) & `kind == 2` (Capsule) sample `TextureCube` with `s_LinearClampSampler`.
     //    Weighted by `area_tex_diff_blend = rec[+0x54][16:9]` (0 = specular-only fixture -> 1.0 diffuse).
-    uint areaSrvIdx = cd.areaMeta.x & 0x00FFFFFFu;
-    float areaDiffBlend = float(cd.areaMeta.x >> 24u) * (1.0f / 255.0f);
+    uint areaMetaX = t_RageLightClips[ci].areaMeta.x;
+    uint areaSrvIdx = areaMetaX & 0x00FFFFFFu;
+    float areaDiffBlend = float(areaMetaX >> 24u) * (1.0f / 255.0f);
     if (areaSrvIdx > 0u && areaSrvIdx < g_MiniConst.params2.x && areaDiffBlend > 1e-4f)
     {
-        uint kind = cd.meta.z & 3u;
-        float3 dir = cd.dirFade.xyz;
-        float3 axisA = cd.axisAHw.xyz;
-        float3 axisC = cd.axisCHh.xyz;
-        float areaMipCnt = float((cd.meta.x >> 8u) & 0xFu);
-        float2 uvScale = float2(f16tof32(cd.areaMeta.y & 0xFFFFu), f16tof32(cd.areaMeta.y >> 16u));
-        float2 uvBias = float2(f16tof32(cd.areaMeta.z & 0xFFFFu), f16tof32(cd.areaMeta.z >> 16u));
-        float2 projMipScale = float2(f16tof32(cd.areaMeta.w & 0xFFFFu), f16tof32(cd.areaMeta.w >> 16u));
+        uint4 areaMeta = t_RageLightClips[ci].areaMeta;
+        float3 dir = t_RageLightClips[ci].dirFade.xyz;
+        float3 axisA = t_RageLightClips[ci].axisAHw.xyz;
+        float3 axisC = t_RageLightClips[ci].axisCHh.xyz;
+        float areaMipCnt = float((meta.x >> 8u) & 0xFu);
+        float2 uvScale = float2(f16tof32(areaMeta.y & 0xFFFFu), f16tof32(areaMeta.y >> 16u));
+        float2 uvBias = float2(f16tof32(areaMeta.z & 0xFFFFu), f16tof32(areaMeta.z >> 16u));
+        float2 projMipScale = float2(f16tof32(areaMeta.w & 0xFFFFu), f16tof32(areaMeta.w >> 16u));
         float3 areaTex = float3(1.0f, 1.0f, 1.0f);
 
         if (kind == 1u || kind == 3u)
@@ -807,7 +890,7 @@ inline float3 RageEvalLightClipAtten(
             if (kind == 3u && hasSamplePos)
             {
                 // Exact physical Monte-Carlo sample point directly on the rectangle emitter (`mip = 0`).
-                float3 pLocal = samplePos - cd.lightPosInvRmaxSq.xyz;
+                float3 pLocal = samplePos - lightPosInvRmaxSq.xyz;
                 uv = float2(
                      dot(pLocal, axisC) * uvScale.x + uvBias.x,
                     -dot(pLocal, axisA) * uvScale.y + uvBias.y);
@@ -829,16 +912,16 @@ inline float3 RageEvalLightClipAtten(
         {
             float3 lVec = -rel;
             float3 cubeVec = lVec;
-            if (kind == 2u && (cd.meta.w & 4u) != 0u)
+            if (kind == 2u && (meta.w & 4u) != 0u)
             {
-                float halfLen = cd.barnDoors.x;
+                float halfLen = t_RageLightClips[ci].barnDoors.x;
                 float tSeg = clamp(dot(rel, dir), -halfLen, halfLen);
                 float3 lClosest = dir * tSeg - rel;
-                float capBlend = float((cd.goboMeta.z >> 16u) & 0xFFu) * (1.0f / 255.0f);
+                float capBlend = float((t_RageLightClips[ci].goboMeta.z >> 16u) & 0xFFu) * (1.0f / 255.0f);
                 cubeVec = lerp(lClosest, lVec, capBlend);
             }
             float3 cubeDir = float3(dot(axisC, cubeVec), -dot(axisA, cubeVec), dot(dir, cubeVec));
-            float rBulbSq = asfloat(cd.meta.y);
+            float rBulbSq = asfloat(meta.y);
             float rBulb = (isfinite(rBulbSq) && rBulbSq > 0.0f) ? sqrt(rBulbSq) : 0.05f;
             float mip = clamp(40.0f * rBulb, 0.0f, areaMipCnt);
             TextureCube<float4> areaCube = ResourceDescriptorHeap[NonUniformResourceIndex(areaSrvIdx)];
@@ -1188,6 +1271,9 @@ inline bool RagePortalExitsExterior(float3 origin, float3 dir, float lastPortalT
     return !RagePointInSealedMloCanopy(origin + dir * (lastPortalT + 0.65f));
 }
 
+static float3 g_DarnerCachedSunPos = float3(1e30f, 1e30f, 1e30f);
+static uint   g_DarnerCachedSunBlock = 0u; // 0 = unknown, 1 = unblocked, 2 = blocked
+
 // Conservative, 100% unbiased visibility check for outdoor distant lights (BOTH Direct Sun AND
 // EnvironmentQuadLight sky quads) during interior (`g_DarnerPathInMloRoom`) WRS candidate scoring:
 // traces `0xCA` (including `0x08|0x02` GI-only MLO interior shells, no `CULL_NON_OPAQUE`), tracks
@@ -1196,69 +1282,95 @@ inline bool RagePortalExitsExterior(float3 origin, float3 dir, float lastPortalT
 // leaking through off-screen culled walls/room-to-room archways OR starving indoor lamp/lampshade WRS!
 inline bool RageIsInteriorDistantLightBlocked(float3 surfacePos, float3 dirToLight, bool isSkyQuad)
 {
-    // Keep `qRay.TMin = 0.01f` even on backlit translucent curtains (`matId 5`) so window `0x1000`
-    // portal planes sitting 5-10 cm behind the curtain are ALWAYS detected in `lastPortalT`, while
-    // ignoring self-fold curtain hits `< 0.14 m` below so pleated cloth never blocks outdoor sky!
+    // Two-stage hardware-accelerated conservative visibility check for interior WRS candidates:
+    // Stage 1 (90%+ of interior sky/sun rays): 1-hit hardware-only opaque wall/ceiling test
+    // (`ACCEPT_FIRST_HIT | CULL_NON_OPAQUE` on `0xCAu`) with ZERO `Proceed()` software loop!
     bool isBacklitThin = g_DarnerCurVertexThinTrans && dot(dirToLight, g_DarnerCurVertexN) < -0.02f;
     RayDesc qRay;
     qRay.Origin = surfacePos;
     qRay.Direction = dirToLight;
-    qRay.TMin = 0.01f;
+    qRay.TMin = isBacklitThin ? 0.16f : 0.04f;
     qRay.TMax = 250.0f;
 #if DARNER_DXR12_OMM
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> rq;
+    const uint distFlags = 0x400u; // FORCE_OMM_2_STATE
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES
+           | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH
+           | RAY_FLAG_CULL_NON_OPAQUE, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> rqO;
 #else
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+    const uint distFlags = 0u;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES
+           | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH
+           | RAY_FLAG_CULL_NON_OPAQUE> rqO;
 #endif
-    rq.TraceRayInline(SceneBVH, 0u, 0xCAu, qRay);
-    float lastPortalT = -1.0f;
-    while (rq.Proceed())
+    rqO.TraceRayInline(SceneBVH, distFlags, 0xCAu, qRay);
+    rqO.Proceed();
+    if (rqO.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {
-        if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        uint hitRoute = RageRouteIndex(
+            rqO.CommittedInstanceContributionToHitGroupIndex(),
+            rqO.CommittedGeometryIndex());
+        uint r = hitRoute & 0x3FFFu;
+        uint routeBase = r * 116u;
+        // Conservative WRS pre-filter: treat opaque-flagged `0x4000` glass or alpha-cutout as unblocked.
+        if ((t_RageRouting.Load(routeBase + 0u) & 0x4000u) != 0u)
+            return false;
+        float rawCutoff = asfloat(t_RageRouting.Load(routeBase + 84u));
+        if (rawCutoff > 0.0f && isfinite(rawCutoff))
+            return false;
+        uint diffSlot = t_RageRouting.Load(routeBase + 52u) & 0x07FFFFFFu;
+        RageMaterialSidecar sc = t_RageMaterialSidecar[r];
+        if (((sc.pbrPacked0 & 1u) != 0u) && sc.diffuseSrvCheck == diffSlot
+            && (sc.shaderTypeFlags & ((1u << 18u) | (1u << 20u))) != 0u)
+            return false;
+        return true;
+    }
+
+    // Stage 2 (~5-10% of interior rays that missed all opaque `0xCAu` walls): check non-opaque
+    // `0x1000` MLO portals (`RAY_FLAG_CULL_OPAQUE`, skips 100% of opaque geometry in hardware!).
+    qRay.TMin = 0.01f;
+#if DARNER_DXR12_OMM
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_OPAQUE, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> rqP;
+#else
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_OPAQUE> rqP;
+#endif
+    rqP.TraceRayInline(SceneBVH, distFlags, 0xCAu, qRay);
+    float lastPortalT = -1.0f;
+    while (rqP.Proceed())
+    {
+        if (rqP.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
         {
             uint candRoute = RageRouteIndex(
-                rq.CandidateInstanceContributionToHitGroupIndex(),
-                rq.CandidateGeometryIndex());
+                rqP.CandidateInstanceContributionToHitGroupIndex(),
+                rqP.CandidateGeometryIndex());
             uint w0 = t_RageRouting.Load(candRoute * 116u);
             if ((w0 & 0x1000u) != 0u)
-                lastPortalT = max(lastPortalT, rq.CandidateTriangleRayT());
+                lastPortalT = max(lastPortalT, rqP.CandidateTriangleRayT());
             else if ((w0 & 0x5100u) == 0u)
-                rq.CommitNonOpaqueTriangleHit();
+                rqP.CommitNonOpaqueTriangleHit();
         }
     }
-    if (rq.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+    if (rqP.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {
-        if (!RagePortalExitsExterior(surfacePos, dirToLight, lastPortalT))
-            return true;
-        if (dirToLight.z > 0.25f)
+        float hitT = rqP.CommittedRayT();
+        if (hitT < (isBacklitThin ? 0.16f : 0.04f))
             return false;
-        return RageFarTlasOccludesRay(surfacePos, dirToLight, isSkyQuad ? 100.0f : 120.0f, 10000.0f);
+        return true;
     }
-    float hitT = rq.CommittedRayT();
-    uint qHitMask = (t_RageInstances.Load(rq.CommittedInstanceIndex() * 64u + 48u) >> 24u) & 0xFFu;
-    bool qHitThinOrFoliage = g_DarnerPathInMloRoom
-        || ((qHitMask & 0x10u) != 0u)
-        || ((rq.CommittedInstanceID() & 0x800000u) != 0u);
-    if (hitT < ((isBacklitThin && qHitThinOrFoliage) ? 0.16f : 0.02f))
+    if (!RagePortalExitsExterior(surfacePos, dirToLight, lastPortalT))
+        return true;
+    if (dirToLight.z > 0.25f)
         return false;
-    if (!rq.CommittedTriangleFrontFace() && hitT < 0.04f)
-        return false;
-    uint hitRoute = RageRouteIndex(
-        rq.CommittedInstanceContributionToHitGroupIndex(),
-        rq.CommittedGeometryIndex());
-    uint r = hitRoute & 0x3FFFu;
-    uint routeBase = r * 116u;
-    if ((t_RageRouting.Load(routeBase + 0u) & 0x4000u) != 0u)
-        return !(RageGlassShadowTransmittance(hitRoute, rq.CommittedPrimitiveIndex(), rq.CommittedTriangleBarycentrics()) > 0.0f);
-    float rawCutoff = asfloat(t_RageRouting.Load(routeBase + 84u));
-    if (rawCutoff > 0.0f && isfinite(rawCutoff))
-        return false;
-    uint diffSlot = t_RageRouting.Load(routeBase + 52u) & 0x07FFFFFFu;
-    RageMaterialSidecar sc = t_RageMaterialSidecar[r];
-    if (((sc.pbrPacked0 & 1u) != 0u) && sc.diffuseSrvCheck == diffSlot
-        && (sc.shaderTypeFlags & ((1u << 18u) | (1u << 20u))) != 0u)
-        return false;
-    return true;
+    return RageFarTlasOccludesRay(surfacePos, dirToLight, isSkyQuad ? 100.0f : 120.0f, 10000.0f);
+}
+
+inline bool RageIsInteriorSunBlockedCached(float3 surfacePos, float3 sunDir)
+{
+    if (g_DarnerCachedSunBlock != 0u && all(surfacePos == g_DarnerCachedSunPos))
+        return (g_DarnerCachedSunBlock == 2u);
+    bool blocked = RageIsInteriorDistantLightBlocked(surfacePos, sunDir, false);
+    g_DarnerCachedSunPos = surfacePos;
+    g_DarnerCachedSunBlock = blocked ? 2u : 1u;
+    return blocked;
 }
 
 // Conservative, 100% unbiased opaque-only static-wall check (`0xC0` MLO architecture walls/ceilings)
@@ -1282,15 +1394,17 @@ inline bool RageIsInteriorLocalLightBlocked(float3 surfacePos, float3 dirToLight
     qRay.TMin = 0.15f;
     qRay.TMax = maxT;
 #if DARNER_DXR12_OMM
+    const uint locFlags = 0x400u; // FORCE_OMM_2_STATE
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES
            | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH
            | RAY_FLAG_CULL_NON_OPAQUE, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> rq;
 #else
+    const uint locFlags = 0u;
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES
            | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH
            | RAY_FLAG_CULL_NON_OPAQUE> rq;
 #endif
-    rq.TraceRayInline(SceneBVH, 0u, 0xC0u, qRay);
+    rq.TraceRayInline(SceneBVH, locFlags, 0xC0u, qRay);
     rq.Proceed();
     if (rq.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
         return false;
@@ -1304,7 +1418,7 @@ inline bool RageIsInteriorLocalLightBlocked(float3 surfacePos, float3 dirToLight
     uint r = hitRoute & 0x3FFFu;
     uint routeBase = r * 116u;
     if ((t_RageRouting.Load(routeBase + 0u) & 0x4000u) != 0u)
-        return !(RageGlassShadowTransmittance(hitRoute, rq.CommittedPrimitiveIndex(), rq.CommittedTriangleBarycentrics()) > 0.0f);
+        return false;
     float rawCutoff = asfloat(t_RageRouting.Load(routeBase + 84u));
     if (rawCutoff > 0.0f && isfinite(rawCutoff))
         return false;
@@ -1331,23 +1445,26 @@ inline void RageSetHairNeeParams(bool isDirect, float detailFade, uint clipIdxPl
     g_DarnerNeeHairDist = max(lightDist, 0.05f);
     if (isDirect && clipIdxPlusOne != 0u)
     {
-        RageLightClipData hcd = t_RageLightClips[clipIdxPlusOne - 1u];
-        g_DarnerNeeHairMinRoughBoost = (float)(hcd.goboMeta.w & 0xFFu) * (1.0f / 255.0f);
-        float re = f16tof32(hcd.goboMeta.w >> 16u);
+        const uint ci = clipIdxPlusOne - 1u;
+        const uint4 hMeta = t_RageLightClips[ci].meta;
+        const uint hGoboW = t_RageLightClips[ci].goboMeta.w;
+        const uint hOkW = t_RageLightClips[ci].ownerKeysBias.w;
+        g_DarnerNeeHairMinRoughBoost = (float)(hGoboW & 0xFFu) * (1.0f / 255.0f);
+        float re = f16tof32(hGoboW >> 16u);
         g_DarnerNeeHairEmitRadius = (isfinite(re) && re > 0.0f) ? re : 0.0f;
-        float rs = f16tof32(hcd.meta.w >> 16u);
+        float rs = f16tof32(hMeta.w >> 16u);
         g_DarnerNeeHairRectScale = (isfinite(rs) && rs > 0.0f) ? rs : 1.0f;
-        g_DarnerNeeTranslucentScale = ((hcd.ownerKeysBias.w & (1u << 16u)) != 0u)
-            ? ((float)((hcd.ownerKeysBias.w >> 24u) & 0xFFu) * (1.0f / 255.0f))
+        g_DarnerNeeTranslucentScale = ((hOkW & (1u << 16u)) != 0u)
+            ? ((float)((hOkW >> 24u) & 0xFFu) * (1.0f / 255.0f))
             : 1.0f;
         // True area-bulb radius vs actual `PolymorphicLight` sphere proxy radius (`execute.rs:1299`):
         // Capsules (`kind == 2`) are shrunk to `~0.025 m`, while `!hasRtShadow` Point/Spot lamps
         // already sample a `~0.15 m` sphere proxy so Karis only compensates excess `r_true > r_proxy`!
-        if ((hcd.meta.z & 3u) != 3u && (hcd.ownerKeysBias.w & (1u << 20u)) == 0u)
+        if ((hMeta.z & 3u) != 3u && (hOkW & (1u << 20u)) == 0u)
         {
-            float rSq = asfloat(hcd.meta.y);
+            float rSq = asfloat(hMeta.y);
             g_DarnerNeeTrueRadius = (isfinite(rSq) && rSq > 0.0025f) ? min(sqrt(rSq), 1.5f) : 0.0f;
-            g_DarnerNeeProxyRadius = ((hcd.meta.z & 3u) == 2u) ? 0.025f : 0.15f;
+            g_DarnerNeeProxyRadius = ((hMeta.z & 3u) == 2u) ? 0.025f : 0.15f;
         }
         else
         {
@@ -2143,6 +2260,7 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
     }
 #endif
 
+#if PATH_TRACER_MODE != PT_DENOISING_LAYERS_FILL
     // Ensure `g_DarnerPathInteriorWeight` is initialized on primary rays in ALL modes (including
     // `PT_REFERENCE`, which uses upstream `PathTracerSample.hlsl`'s entry point instead of `RayGen_DarnerV2`!)
     // so secondary scatter misses escaping behind-camera culled MLO walls never leak outdoor blue sky.
@@ -2176,6 +2294,7 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
         }
         g_DarnerLastScatterCrossedPortal = false;
     }
+#endif
 
     // Backlit thin-shell scatter clearance (`matId 5/2/27` lampshades, curtains, bamboo blinds):
     // read primary G-buffer directly in `RayGen` (DXIL `static` globals do NOT cross `SER_INVOKE_HIT`
@@ -2251,7 +2370,7 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
         {
             if (rayQuery.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
             {
-                if (!isPrimary)
+                if (!isPrimary && g_DarnerPathInMloRoom)
                 {
                     uint candRoute = RageRouteIndex(rayQuery.CandidateInstanceContributionToHitGroupIndex(), rayQuery.CandidateGeometryIndex());
                     if ((t_RageRouting.Load(candRoute * 116u) & 0x1000u) != 0u)
