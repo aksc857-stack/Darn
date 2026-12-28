@@ -197,6 +197,8 @@
     "look.start.building_notice.label": "Сообщение о шейдерах в игре",
     "look.start.ds_gyro.about": "DualSense и DualShock 4: пешком, пока вы держите L2, камера поворачивается настолько, насколько вы повернули геймпад. Выше 100% — дальше. Стики работают как раньше. По умолчанию выключено. Действует сразу.",
     "look.start.ds_gyro.label": "Прицеливание гироскопом (PlayStation)",
+    "look.start.f10_key.about": "ВКЛ: F10 открывает это меню, как и F1. ВЫКЛ: F10 в Darner ничего не делает — для программ рядом с игрой, которые её используют. Если F1–F4 отданы модам, F10 всё равно открывает меню. Действует сразу.",
+    "look.start.f10_key.label": "F10 ОТКРЫВАЕТ ЭТО МЕНЮ",
     "look.start.game_keyboard.about": "Выкл: игра не получает нажатий клавиш, если вы играете на геймпаде, а клавиши нужны для другого. F1 и собственные клавиши Darner продолжают работать.",
     "look.start.game_keyboard.label": "Клавиатура в игре",
     "look.start.lt_strength.about": "How hard the keys and mouse buttons bound to the left trigger press it: aim, brake, aircraft throttle down. 100% is a full press, as before; at 60% holding the key holds the trigger at 60%. Controllers are not changed. Applies at once.",

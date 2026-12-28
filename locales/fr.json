@@ -203,6 +203,8 @@
         "look.start.building_notice.label": "Message des shaders en jeu",
         "look.start.ds_gyro.about": "DualSense et DualShock 4 : à pied, tant que vous maintenez L2, la caméra tourne autant que vous tournez la manette. Au-delà de 100 %, elle tourne davantage. Les sticks ne changent pas. Désactivé par défaut. Effet immédiat.",
         "look.start.ds_gyro.label": "Visée gyroscopique (PlayStation)",
+        "look.start.f10_key.about": "OUI : F10 ouvre ce menu, comme F1. NON : F10 ne fait rien dans Darner, pour les programmes à côté du jeu qui l'utilisent. Si F1 à F4 sont laissées aux mods, F10 ouvre quand même le menu. Effet immédiat.",
+        "look.start.f10_key.label": "F10 OUVRE CE MENU",
         "look.start.game_keyboard.about": "Désactivé : le jeu ne reçoit aucune touche, pour jouer à la manette pendant que le clavier sert à autre chose. F1 et les touches de Darner marchent toujours.",
         "look.start.game_keyboard.label": "Clavier dans le jeu",
         "look.start.lt_strength.about": "How hard the keys and mouse buttons bound to the left trigger press it: aim, brake, aircraft throttle down. 100% is a full press, as before; at 60% holding the key holds the trigger at 60%. Controllers are not changed. Applies at once.",

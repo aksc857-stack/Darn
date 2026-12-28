@@ -200,6 +200,8 @@
         "look.start.building_notice.label": "Oyundaki gölgelendirici mesajı",
         "look.start.ds_gyro.about": "DualSense ve DualShock 4: yayayken L2 basılı olduğu sürece kamera, kolu çevirdiğiniz kadar döner. %100 üzerinde daha fazla döner. Çubuklar eskisi gibi çalışır. Varsayılan olarak kapalı. Hemen uygulanır.",
         "look.start.ds_gyro.label": "Jiroskopla nişan alma (PlayStation)",
+        "look.start.f10_key.about": "AÇIK: F10 da F1 gibi bu menüyü açar. KAPALI: F10 Darner'da hiçbir şey yapmaz; oyunun yanında bu tuşu kullanan programlar içindir. F1-F4 modlara bırakıldıysa F10 menüyü yine de açar. Hemen uygulanır.",
+        "look.start.f10_key.label": "F10 BU MENÜYÜ AÇAR",
         "look.start.game_keyboard.about": "Kapalı: oyun hiçbir tuş almaz; kumandayla oynarken tuşlar başka bir iş için kullanılabilir. F1 ve Darner'ın kendi tuşları çalışmaya devam eder.",
         "look.start.game_keyboard.label": "Oyunda klavye",
         "look.start.lt_strength.about": "How hard the keys and mouse buttons bound to the left trigger press it: aim, brake, aircraft throttle down. 100% is a full press, as before; at 60% holding the key holds the trigger at 60%. Controllers are not changed. Applies at once.",

@@ -465,6 +465,18 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     extra::set(state().as_mut().unwrap(), switch, 0);
     base::begin::rows(&file);
     assert!(ours());
+    // And F10 alone.
+    let switch = extra::start("f10_key").unwrap();
+    let opens = || crate::panels::F10_OPENS.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(base::ready::not_ready(state().as_ref().unwrap(), look::Item::Start(switch)).is_none() && opens());
+    extra::set(state().as_mut().unwrap(), switch, 1);
+    assert!(!opens() && menus().contains("f10_key = 0"), "{}", menus());
+    crate::panels::let_f10(true);
+    base::begin::rows(&file);
+    assert!(!opens());
+    extra::set(state().as_mut().unwrap(), switch, 0);
+    base::begin::rows(&file);
+    assert!(opens());
     // Fast Simulation: off, until the player wants it; what the engine's mends look at is there at the next start.
     let switch = extra::start("fast_sim").unwrap();
     assert!(base::ready::not_ready(state().as_ref().unwrap(), look::Item::Start(switch)).is_none());

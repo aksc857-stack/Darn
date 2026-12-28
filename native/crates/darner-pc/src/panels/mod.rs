@@ -203,6 +203,18 @@ pub(crate) fn let_panel_keys(on: bool) {
     PANEL_KEYS.store(on, Relaxed);
 }
 
+/// Whether F10 opens the menu as F1 does. A program beside the game may have it for something else.
+static F10_OPENS: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn let_f10(on: bool) {
+    F10_OPENS.store(on, Relaxed);
+}
+
+/// Whether F10 does nothing now. It works whatever the player chose while F1 is left to mods: one key must open the menu.
+fn f10_rests(key: usize, open: bool, panel_keys: bool, opens: bool) -> bool {
+    key == 0x79 && !open && panel_keys && !opens
+}
+
 fn left_alone(key: usize, open: bool, ours: bool) -> bool {
     !ours && !open && (0x70..=0x73).contains(&key)
 }
@@ -232,6 +244,10 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     let ours = !mnk::capturing_rebind();
     if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) && left_alone(wparam, open(), PANEL_KEYS.load(Relaxed)) {
         return false;
+    }
+    // (Windows is not to have it either: F10 opens a window's own menu there, and the game would stand still.)
+    if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) && f10_rests(wparam, open(), PANEL_KEYS.load(Relaxed), F10_OPENS.load(Relaxed)) {
+        return true;
     }
     match message {
         WM_KEYDOWN | WM_SYSKEYDOWN if ours && wparam == F2 => {
@@ -659,6 +675,14 @@ mod tests {
         let free = |open, ours| (0x70..=0x7b).filter(|&key| super::left_alone(key, open, ours)).collect::<Vec<usize>>();
         assert_eq!(free(false, false), [0x70, 0x71, 0x72, 0x73], "F10 opens the menu still");
         assert!(free(false, true).is_empty() && free(true, false).is_empty() && free(true, true).is_empty());
+    }
+
+    #[test]
+    fn f10_can_rest_as_long_as_f1_opens_the_menu() {
+        let rests = |open, panel_keys, opens| (0x70..=0x7b).filter(|&key| super::f10_rests(key, open, panel_keys, opens)).collect::<Vec<usize>>();
+        assert_eq!(rests(false, true, false), [0x79]);
+        assert!(rests(false, false, false).is_empty(), "with F1 left to mods F10 is the only way in");
+        assert!(rests(true, true, false).is_empty() && rests(false, true, true).is_empty());
     }
 
     use super::*;

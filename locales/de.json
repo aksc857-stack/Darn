@@ -203,6 +203,8 @@
         "look.start.building_notice.label": "Shader-Meldung beim Spielen",
         "look.start.ds_gyro.about": "DualSense und DualShock 4: Zu Fuß dreht sich die Kamera, solange du L2 hältst, so weit, wie du den Controller drehst. Über 100 % dreht sie weiter. Die Sticks bleiben, wie sie sind. Standard: Aus. Wirkt sofort.",
         "look.start.ds_gyro.label": "Zielen durch Bewegen (PlayStation)",
+        "look.start.f10_key.about": "AN: F10 öffnet dieses Menü, wie F1. AUS: F10 tut in Darner nichts, für Programme neben dem Spiel, die diese Taste nutzen. Sind F1 bis F4 den Mods überlassen, öffnet F10 das Menü trotzdem. Wirkt sofort.",
+        "look.start.f10_key.label": "F10 ÖFFNET DIESES MENÜ",
         "look.start.game_keyboard.about": "Aus: das Spiel bekommt gar keine Tasten, wenn du mit Controller spielst und die Tasten für etwas anderes brauchst. F1 und Darners eigene Tasten funktionieren weiter.",
         "look.start.game_keyboard.label": "Tastatur im Spiel",
         "look.start.lt_strength.about": "How hard the keys and mouse buttons bound to the left trigger press it: aim, brake, aircraft throttle down. 100% is a full press, as before; at 60% holding the key holds the trigger at 60%. Controllers are not changed. Applies at once.",

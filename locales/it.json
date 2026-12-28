@@ -200,6 +200,8 @@
         "look.start.building_notice.label": "Avviso shader durante il gioco",
         "look.start.ds_gyro.about": "DualSense e DualShock 4: a piedi, finché tieni premuto L2, la visuale ruota quanto ruoti il controller. Oltre il 100% ruota di più. Le levette funzionano come prima. Disattivato di default. Effetto immediato.",
         "look.start.ds_gyro.label": "Mira col giroscopio (PlayStation)",
+        "look.start.f10_key.about": "SÌ: F10 apre questo menu, come F1. NO: F10 non fa nulla in Darner, per i programmi accanto al gioco che la usano. Se F1-F4 sono lasciati alle mod, F10 apre comunque il menu. Effetto immediato.",
+        "look.start.f10_key.label": "F10 APRE QUESTO MENU",
         "look.start.game_keyboard.about": "Disattivo: il gioco non riceve alcun tasto, per giocare con il controller mentre la tastiera serve ad altro. F1 e i tasti di Darner funzionano ancora.",
         "look.start.game_keyboard.label": "Tastiera nel gioco",
         "look.start.lt_strength.about": "How hard the keys and mouse buttons bound to the left trigger press it: aim, brake, aircraft throttle down. 100% is a full press, as before; at 60% holding the key holds the trigger at 60%. Controllers are not changed. Applies at once.",

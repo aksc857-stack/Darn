@@ -199,6 +199,8 @@
         "look.start.building_notice.label": "Komunikat o shaderach w grze",
         "look.start.ds_gyro.about": "DualSense i DualShock 4: pieszo, gdy trzymasz L2, kamera obraca się o tyle, o ile obrócisz pad. Powyżej 100% obraca się dalej. Gałki działają jak dotąd. Domyślnie wyłączone. Działa od razu.",
         "look.start.ds_gyro.label": "Celowanie żyroskopem (PlayStation)",
+        "look.start.f10_key.about": "WŁ.: F10 otwiera to menu, tak jak F1. WYŁ.: F10 nic nie robi w Darnerze, dla programów działających obok gry, które go używają. Jeśli F1–F4 są zostawione modom, F10 i tak otwiera menu. Działa od razu.",
+        "look.start.f10_key.label": "F10 OTWIERA TO MENU",
         "look.start.game_keyboard.about": "Wył.: gra nie dostaje żadnych klawiszy, gdy grasz na padzie, a klawisze służą do czegoś innego. F1 i własne klawisze Darnera nadal działają.",
         "look.start.game_keyboard.label": "Klawiatura w grze",
         "look.start.lt_strength.about": "How hard the keys and mouse buttons bound to the left trigger press it: aim, brake, aircraft throttle down. 100% is a full press, as before; at 60% holding the key holds the trigger at 60%. Controllers are not changed. Applies at once.",

@@ -200,6 +200,8 @@
         "look.start.building_notice.label": "SHADER MESSAGE WHILE PLAYING",
         "look.start.ds_gyro.about": "DualSense and DualShock 4: on foot, while you hold L2, the camera turns as far as you turn the controller. Above 100% it turns further. The sticks work as before. Off by default. Applies at once.",
         "look.start.ds_gyro.label": "Gyro aiming (PlayStation)",
+        "look.start.f10_key.about": "ON: F10 opens this menu, as F1 does. OFF: F10 does nothing in Darner, for programs beside the game that use it. If F1 to F4 are left to mods, F10 opens the menu all the same. Changes at once.",
+        "look.start.f10_key.label": "F10 OPENS THIS MENU",
         "look.start.game_keyboard.about": "Off: the game gets no keys at all, for playing with a controller while the keys do something else. F1 and Darner's own keys still work.",
         "look.start.game_keyboard.label": "Keyboard in the game",
         "look.start.lt_strength.about": "How hard the keys and mouse buttons bound to the left trigger press it: aim, brake, aircraft throttle down. 100% is a full press, as before; at 60% holding the key holds the trigger at 60%. Controllers are not changed. Applies at once.",

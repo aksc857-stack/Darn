@@ -655,6 +655,7 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "view_key", store: Store::Menu, values: ON_OFF, first: None },
     // F1 to F4 (`crate::panels::message`).
     Start { key: "mod_keys", store: Store::Menu, values: ON_OFF, first: None },
+    Start { key: "f10_key", store: Store::Menu, values: ON_OFF, first: None },
     // The small window while the picture waits for shaders (`crate::panels::building`).
     Start { key: "building_notice", store: Store::Menu, values: SHOWN_HIDDEN, first: None },
     Start { key: "cutscene_gate", store: Store::Menu, values: OFF_ON, first: Some("DARNER_CUTSCENE_GATE") },
@@ -1195,6 +1196,7 @@ pub(super) const LIVE_ROWS: &[&str] = &[
     "view_notice",
     "view_key",
     "mod_keys",
+    "f10_key",
     "building_notice",
     "pace",
     "screenshot_folder",
@@ -1417,6 +1419,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     }
     if o.key == "mod_keys" {
         crate::panels::let_panel_keys(value == "1");
+        return;
+    }
+    if o.key == "f10_key" {
+        crate::panels::let_f10(value == "1");
         return;
     }
     if o.key == "cutscene_gate" {

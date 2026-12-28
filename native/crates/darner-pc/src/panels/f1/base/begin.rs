@@ -113,6 +113,7 @@ pub(crate) fn rows(settings: &Path) {
     crate::panels::building::tell(kept.get("building_notice").is_none_or(|v| v != "0"));
     crate::settings::let_f7(kept.get("view_key").is_none_or(|v| v != "0"));
     crate::panels::let_panel_keys(kept.get("mod_keys").is_none_or(|v| v != "0"));
+    crate::panels::let_f10(kept.get("f10_key").is_none_or(|v| v != "0"));
     crate::render::generate::rest_in_cutscenes(kept.get("cutscene_gate").is_some_and(|v| v == "1"));
 }
 
