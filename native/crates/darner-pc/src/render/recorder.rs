@@ -706,6 +706,8 @@ pub(crate) struct Recorder {
     beside: Map<(u64, u32), (u64, u64)>,
     /// Queries that have begun in this list.
     asking: Vec<Asking>,
+    /// Mesh draws of this list that may be under way ([`super::drain`]).
+    meshes: u32,
     /// Our piece of the tables' buffer and our block of the ring, and what is used of them.
     piece: (u64, u64),
     /// How far into the piece the card was told of what is there.
@@ -786,6 +788,7 @@ impl Recorder {
             frame: 0,
             beside: Map::default(),
             asking: Vec::new(),
+            meshes: super::drain::UNKNOWN,
             piece: (0, PIECE),
             piece_sent: PIECE,
             ring: (0, BLOCK),
@@ -900,6 +903,7 @@ impl Recorder {
                 unsafe { open.list.SetDescriptorHeaps(&r.views.heaps()) };
                 work::begins(&open);
                 self.open = Some(open);
+                self.meshes = super::drain::UNKNOWN;
             }
             Err(why) => {
                 r.why(&why);
@@ -1186,6 +1190,10 @@ impl Recorder {
                 self.tracker.memory();
             }
             self.tracker.emit(&list);
+            if matches!(work, Work::Groups { .. } | Work::Indirect { kind: 3, .. }) {
+                let hashes = self.hashes();
+                super::drain::before(&list, &mut self.meshes, hashes);
+            }
             let counted = if listing::on() { listing::count(&list) } else { None };
             let mut drawn = true;
             let began = slow::begins();

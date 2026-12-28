@@ -37,6 +37,7 @@ mod crash;
 pub(crate) mod crawl;
 pub(crate) use crash::after_loss as watch_the_card;
 pub(crate) mod cvv;
+mod drain;
 mod driver;
 mod driver_profile;
 mod driver_room;
