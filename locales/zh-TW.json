@@ -1472,7 +1472,7 @@
         "setting.texture_level_bias.about": "手動加入的紋理層級偏移（小於 0 更銳利，大於 0 更模糊）。",
         "setting.texture_level_bias.label": "紋理層級偏移",
         "setting.texture_quality.about": "紋理品質，未發現讀取方。",
-        "setting.texture_quality.label": "紋理品質",
+        "setting.texture_quality.label": "紋理品質（無效果）",
         "setting.texture_streaming_quality.about": "紋理串流載入品質。",
         "setting.texture_streaming_quality.label": "紋理串流載入",
         "setting.texture_upgrades_a_frame.about": "串流載入器每幀最多執行的紋理細節升級次數。",

@@ -1493,7 +1493,7 @@
         "setting.texture_level_bias.about": "Texture level bias added by hand (below 0 sharper, above 0 blurrier).",
         "setting.texture_level_bias.label": "Texture level bias",
         "setting.texture_quality.about": "Texture quality; no reader of it was found.",
-        "setting.texture_quality.label": "Texture quality",
+        "setting.texture_quality.label": "Texture quality (no effect)",
         "setting.texture_streaming_quality.about": "Quality of texture streaming.",
         "setting.texture_streaming_quality.label": "Texture streaming quality",
         "setting.texture_upgrades_a_frame.about": "Texture detail upgrades the streamer makes a frame at most.",

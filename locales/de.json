@@ -1473,7 +1473,7 @@
         "setting.texture_level_bias.about": "Manueller Texturstufen-Versatz (unter 0 schärfer, über 0 weicher).",
         "setting.texture_level_bias.label": "Textur-Mip-Bias",
         "setting.texture_quality.about": "Texturqualität; kein Leser gefunden.",
-        "setting.texture_quality.label": "Texturqualität",
+        "setting.texture_quality.label": "Texturqualität (ohne Wirkung)",
         "setting.texture_streaming_quality.about": "Qualität des Textur-Streamings.",
         "setting.texture_streaming_quality.label": "Textur-Streaming",
         "setting.texture_upgrades_a_frame.about": "Maximale Textur-Detailstufen-Upgrades pro Frame durch den Streamer.",

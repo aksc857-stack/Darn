@@ -1472,7 +1472,7 @@
         "setting.texture_detail.about": "Texture in streaming di uno o due livelli più grossolane di quelle richieste dal gioco, a ogni distanza: ogni livello in meno toglie circa tre quarti della memoria delle texture più vicine sulla scheda. Per una scheda la cui memoria si riempie (la riga VRAM del pannello, F9).",
         "setting.texture_detail.label": "Qualità texture",
         "setting.texture_quality.about": "Qualità delle texture; non è stato trovato nessun lettore.",
-        "setting.texture_quality.label": "Qualità delle texture",
+        "setting.texture_quality.label": "Qualità delle texture (nessun effetto)",
         "setting.texture_streaming_quality.about": "Qualità dello streaming delle texture.",
         "setting.texture_streaming_quality.label": "Qualità dello streaming delle texture",
         "setting.third_person_fov.about": "Campo visivo orizzontale di base a 16:9, dietro il personaggio a piedi. La mira continua a zoomare.",

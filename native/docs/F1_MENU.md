@@ -283,7 +283,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 
 | Row | Setting key | Native program |
 | --- | --- | --- |
-| Texture quality | `texture_quality` | works |
+| Texture quality (no effect) | `texture_quality` | the engine has the value, no reader of it was found |
 | Decoration texture shift | `decoration_texture_shift` | works |
 | Grass detail distance | `grass_lod` | works |
 | Object detail distance | `object_detail_distance` | works |

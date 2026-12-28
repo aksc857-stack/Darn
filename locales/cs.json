@@ -1469,7 +1469,7 @@
         "setting.texture_level_bias.about": "Ruční posun úrovně detailů textur. Hodnoty pod 0 textury zostří, hodnoty nad 0 je rozostří.",
         "setting.texture_level_bias.label": "Posun úrovně detailů textur",
         "setting.texture_quality.about": "Kvalita textur. Nepodařilo se zjistit, zda ji hra používá.",
-        "setting.texture_quality.label": "Kvalita textur",
+        "setting.texture_quality.label": "Kvalita textur (bez účinku)",
         "setting.texture_streaming_quality.about": "Kvalita průběžně načítaných textur.",
         "setting.texture_streaming_quality.label": "Kvalita průběžně načítaných textur",
         "setting.texture_upgrades_a_frame.about": "Nejvyšší počet zvýšení úrovně detailů textur při průběžném načítání za jeden snímek.",

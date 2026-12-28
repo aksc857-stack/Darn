@@ -1473,7 +1473,7 @@
         "setting.texture_level_bias.about": "Biais manuel de niveau de texture (négatif plus net, positif plus flou).",
         "setting.texture_level_bias.label": "Biais mip textures",
         "setting.texture_quality.about": "Qualité des textures ; aucun lecteur trouvé.",
-        "setting.texture_quality.label": "Qualité textures",
+        "setting.texture_quality.label": "Qualité des textures (sans effet)",
         "setting.texture_streaming_quality.about": "Qualité du streaming de textures.",
         "setting.texture_streaming_quality.label": "Streaming textures",
         "setting.texture_upgrades_a_frame.about": "Nombre maximal de hausses de niveau de texture par image.",

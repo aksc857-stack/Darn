@@ -1471,7 +1471,7 @@
         "setting.texture_level_bias.about": "Sesgo de nivel de textura a mano (bajo 0 más nítido, sobre 0 más borroso).",
         "setting.texture_level_bias.label": "Sesgo de nivel de textura",
         "setting.texture_quality.about": "Calidad de texturas; no se encontró quién la lee.",
-        "setting.texture_quality.label": "Calidad de texturas",
+        "setting.texture_quality.label": "Calidad de texturas (sin efecto)",
         "setting.texture_streaming_quality.about": "Calidad del streaming de texturas.",
         "setting.texture_streaming_quality.label": "Calidad del streaming de texturas",
         "setting.texture_upgrades_a_frame.about": "Mejoras de detalle de textura que hace el streaming como mucho por fotograma.",

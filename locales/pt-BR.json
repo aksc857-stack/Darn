@@ -1469,7 +1469,7 @@
         "setting.texture_level_bias.about": "Ajuste manual no nível de textura (negativo = mais nítido; positivo = mais borrado).",
         "setting.texture_level_bias.label": "Ajuste de nível de textura",
         "setting.texture_quality.about": "Qualidade de textura interna do jogo (não há sinal de que o jogo use este valor).",
-        "setting.texture_quality.label": "Qualidade de textura (jogo)",
+        "setting.texture_quality.label": "Qualidade de textura (sem efeito)",
         "setting.texture_streaming_quality.about": "Qualidade do carregamento contínuo (streaming) de texturas.",
         "setting.texture_streaming_quality.label": "Streaming de texturas",
         "setting.texture_upgrades_a_frame.about": "Máximo de texturas que podem melhorar de qualidade a cada quadro.",

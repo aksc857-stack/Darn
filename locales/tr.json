@@ -1470,7 +1470,7 @@
         "setting.texture_level_bias.about": "Elle eklenen doku seviye sapması (0 altı daha keskin, üstü daha bulanık).",
         "setting.texture_level_bias.label": "Doku mip sapması",
         "setting.texture_quality.about": "Doku kalitesi; okuyucu bulunamadı.",
-        "setting.texture_quality.label": "Doku kalitesi",
+        "setting.texture_quality.label": "Doku kalitesi (etkisiz)",
         "setting.texture_streaming_quality.about": "Doku akışı kalitesi.",
         "setting.texture_streaming_quality.label": "Doku akış kalitesi",
         "setting.texture_upgrades_a_frame.about": "Akış yöneticisinin kare başına yapabileceği en fazla doku yükseltmesi.",

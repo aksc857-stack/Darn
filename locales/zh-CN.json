@@ -1473,7 +1473,7 @@
         "setting.texture_level_bias.about": "手动添加的纹理层级偏移（小于 0 更锐利，大于 0 更模糊）。",
         "setting.texture_level_bias.label": "纹理层级偏移",
         "setting.texture_quality.about": "纹理品质，未发现读取方。",
-        "setting.texture_quality.label": "纹理品质",
+        "setting.texture_quality.label": "纹理品质（无效果）",
         "setting.texture_streaming_quality.about": "纹理流式加载品质。",
         "setting.texture_streaming_quality.label": "纹理流式加载",
         "setting.texture_upgrades_a_frame.about": "流式加载器每帧最多执行的纹理细节升级次数。",
