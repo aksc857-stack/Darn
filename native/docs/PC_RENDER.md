@@ -444,7 +444,9 @@ elsewhere"), and has how many heaps were made and how long that took.
 Windows looks for one piece of the card's memory for each heap. Where it finds none that is long enough, the heap lies in the PC's memory, though hundreds
 of MiB may be free in all, and the card reads its textures over the bus in every frame. On an RTX 2070 Super (8 GB) that began at 6,272 to 6,432 MiB with
 heaps of 32 MiB, at 6,720 with 16 and at 6,952 with 8 (`what_a_full_card_puts_away_and_what_comes_back`). `DARNER_PC_RENDER_TEXTURE_HEAP=8` makes them that
-small; as many as make up 32 MiB become empty at a time then. A larger texture has a heap of its own. Not measured in the game.
+small; as many as make up 32 MiB become empty at a time then. A larger texture has a heap of its own. In the game
+small ones were worse: on that card, full, with heaps of 8 MiB in turns with 32, two flights each, 23.7 and 23.4 frames a second against 24.5 and 24.0, and
+172 and 303 frames over 50 ms against 55 and 80 (Jesper and Scully). So they stay at 32.
 
 **Nobody hands a slot what it is to show.** A slot hears "look again" and looks itself, under its own lock (`Shows::arrived`, `awaited`: they get a
 function to ask, not an answer). Two threads that each carry an answer of their own time to a slot may arrive in the wrong order: the older one stood
@@ -1056,7 +1058,7 @@ was of each kind. All threads count together, so it can be more than the frame t
 
 A frame of the world over 50 ms has a line at once, `long frame <n>`: the longest wait of each kind and how many there were, what is left unexplained
 when the usual time and the longest of all are taken away, the card's memory against its budget, and how much the driver's own threads work (they compile
-again what it learnt: `DARNER_PC_RENDER_LEARN=0`). Then what the PC did meanwhile: the longest of the engine's last ticks and how much of it its thread was
+again what it learnt). Then what the PC did meanwhile: the longest of the engine's last ticks and how much of it its thread was
 at work (`tick.rs`), and (`meanwhile.rs`) how many processors this program and all others had, the pages Windows put in place for it and what it read. Many
 pages at once mean memory that was taken away or is new; a tick mostly not at work waited for somebody. `compiling programs`: a pipeline that was not on disk; `programs from disk that stood still`: Windows'
 lock; `lines for the log`: the many lines every 300 frames; `waiting for the textures' books`: a thread had to wait for another one that had them, for
@@ -1147,7 +1149,7 @@ was lost, so the log can still name them then.
 | `DARNER_WATER_FILTER=1` | what water mirrors is gathered from its rays (`smooth/water.rs`) |
 | `DARNER_WHAT_LIMITS_FPS=1` | the panel that says what limits the frames (F2) is there from the start |
 | `DARNER_PC_RENDER_DRAIN=<programs>[:n]` | mesh draws of these programs (16 digits each, commas between them, or `all`) go one after another, or `n` at once: for a card that hangs in a long run of them (`drain.rs`) |
-| `DARNER_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
+| `DARNER_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more. It does not stop the driver's own threads: on an RTX 2070 Super they worked as much as before (`driver.rs`) |
 | `DARNER_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |
 | `DARNER_PC_RENDER_GROUPS=1` | the log says how many groups the particles and the sorted rays of reflections ask for ("Too many groups") |
 | `DARNER_PC_RENDER_GPU_UPLOAD=0` | Windows is taken not to have heaps of the card's that the processor writes, to try those of NVIDIA's driver (`DARNER_CVV=1`), or copies in their place |
