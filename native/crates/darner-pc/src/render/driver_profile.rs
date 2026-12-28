@@ -17,6 +17,10 @@ const ENOUGH: u32 = 1 << 30;
 /// Whether the driver keeps on disk what it compiled, and the most MiB of it (NVIDIA's own list has both: PS_SHADERDISKCACHE and its MAX_SIZE).
 const ON_DISK: u32 = 0x0019_8fff;
 const ON_DISK_MIB: u32 = 0x00ac_8497;
+/// Whether the driver holds the pictures by the screen, whatever a program asks for, and its own limit of frames a second (NVIDIA's own list:
+/// VSYNCMODE and FRL_FPS).
+const BY_THE_SCREEN: u32 = 0x00a8_79cf;
+const MOST_FRAMES: u32 = 0x1083_5002;
 /// The profile a program without one gets: the one `darner nv-profile` makes too (`apps/darner/src/nvprofile.rs`), whose `--remove` takes it away.
 const PROFILE: &str = "Darner (shader heap)";
 
@@ -229,6 +233,12 @@ unsafe fn in_session(driver: &Driver, all: Handle, whole: &mut Text, name: Text,
         tracing::info!("PC renderer: the driver's profile for this program is {named:?}, with {} MiB for its programs", before >> 20);
         crate::advice::driver_profile(named);
         tracing::info!("PC renderer: the driver's own files of compiled programs: {}", on_disk(driver, all, profile));
+        let (said, less) = held_back(value(driver, all, profile, BY_THE_SCREEN), value(driver, all, profile, MOST_FRAMES));
+        if less {
+            tracing::warn!("PC renderer: the driver holds the frames back, whatever is chosen here: {said}");
+        } else {
+            tracing::info!("PC renderer: the driver's own hold on the frames: {said}");
+        }
         let now = exactly.unwrap_or_else(|| before.max(ENOUGH));
         if now != before {
             let mut setting = empty::<Setting>();
@@ -260,20 +270,46 @@ unsafe fn name_of(driver: &Driver, all: Handle, profile: Handle) -> String {
     String::from_utf16_lossy(&info.name[..end])
 }
 
+/// What a setting is for a profile, or for all programs where the profile says nothing of its own; none: nobody set it.
+///
+/// # Safety
+/// As [`on_disk`].
+unsafe fn value(driver: &Driver, all: Handle, profile: Handle, id: u32) -> Option<u32> {
+    // SAFETY: as in `set`.
+    unsafe {
+        let read: unsafe extern "C" fn(Handle, Handle, u32, *mut Setting) -> i32 = driver.get(0x73bf_8338).ok()?;
+        let mut setting = empty::<Setting>();
+        (read(all, profile, id, &mut *setting) == 0).then_some(setting.value[0])
+    }
+}
+
+/// How the driver holds frames back by itself, and whether that is less than the screen could show. (With half the screen's rate, generated pictures
+/// count: 58 shown on a screen of 120 Hz are 29 of the game's own, with the card half idle, and nothing in our menu changes it.)
+fn held_back(screen: Option<u32>, most: Option<u32>) -> (String, bool) {
+    let (how, part) = match screen {
+        None | Some(0x6092_5292) => ("vertical sync as the game asks".to_owned(), false),
+        Some(0x0841_6747) => ("vertical sync off".to_owned(), false),
+        Some(0x4781_4940) => ("vertical sync on".to_owned(), false),
+        Some(0x3261_0244) => ("vertical sync at HALF the screen's rate".to_owned(), true),
+        Some(0x7127_1021) => ("vertical sync at a THIRD of the screen's rate".to_owned(), true),
+        Some(0x1324_5256) => ("vertical sync at a QUARTER of the screen's rate".to_owned(), true),
+        Some(0x1888_8888) => ("vertical sync \"fast\"".to_owned(), false),
+        Some(other) => (format!("vertical sync {other:#010x}"), false),
+    };
+    match most {
+        None | Some(0) => (format!("{how}; no limit of its own"), part),
+        Some(most) => (format!("{how}; a limit of its own of {most} frames a second, generated ones too"), true),
+    }
+}
+
 /// What the driver's settings say about its files, read and never written. (Without them every start compiles everything again, a hundred milliseconds
 /// for a program instead of a few, though what Direct3D gave us to keep is there.)
 ///
 /// # Safety
 /// `all` is an open session with its settings loaded, `profile` one of its profiles.
 unsafe fn on_disk(driver: &Driver, all: Handle, profile: Handle) -> String {
-    let read = |id| {
-        // SAFETY: as in `set`.
-        unsafe {
-            let read: unsafe extern "C" fn(Handle, Handle, u32, *mut Setting) -> i32 = driver.get(0x73bf_8338).ok()?;
-            let mut setting = empty::<Setting>();
-            (read(all, profile, id, &mut *setting) == 0).then_some(setting.value[0])
-        }
-    };
+    // SAFETY: the caller's.
+    let read = |id| unsafe { value(driver, all, profile, id) };
     let on = match read(ON_DISK) {
         Some(0) => {
             crate::advice::driver_keeps_no_files();
@@ -377,6 +413,16 @@ mod tests {
     }
 
     #[test]
+    fn what_the_driver_holds_back_by_itself_is_named() {
+        assert_eq!(held_back(None, None), ("vertical sync as the game asks; no limit of its own".to_owned(), false));
+        let (said, less) = held_back(Some(0x3261_0244), Some(0));
+        assert!(less && said.contains("HALF"), "{said}");
+        let (said, less) = held_back(Some(0x4781_4940), Some(58));
+        assert!(less && said.contains("vertical sync on") && said.contains("58"), "{said}");
+        assert!(!held_back(Some(0x4781_4940), None).1);
+    }
+
+    #[test]
     fn the_driver_says_what_it_keeps_on_disk() {
         let Ok(driver) = Driver::load() else { return };
         // SAFETY: as in `set`; everything here only reads.
@@ -388,6 +434,7 @@ mod tests {
             let (mut all, mut profile): (Handle, Handle) = (std::ptr::null_mut(), std::ptr::null_mut());
             assert_eq!((open(&mut all), load(all), everybodys(all, &mut profile)), (0, 0, 0));
             let said = on_disk(&driver, all, profile);
+            println!("{:?}", held_back(value(&driver, all, profile, BY_THE_SCREEN), value(&driver, all, profile, MOST_FRAMES)));
             let name = name_of(&driver, all, profile);
             println!("everybody's profile: {name}");
             assert!(!name.is_empty() && name != "a profile without a name");
