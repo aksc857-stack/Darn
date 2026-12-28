@@ -12,18 +12,14 @@ use windows::core::Interface;
 
 use crate::d3d::err;
 
-/// Whether rows go this way: where the processor cannot write the card's memory in place (`copies`), as it was only measured there.
-/// `DARNER_PC_RENDER_ROWS_BY_QUEUE=1` has it everywhere, `0` nowhere.
-pub(super) fn wanted(copies: bool) -> bool {
-    said(std::env::var("DARNER_PC_RENDER_ROWS_BY_QUEUE").ok().as_deref()).unwrap_or(copies)
+/// Whether rows go this way: only with `DARNER_PC_RENDER_ROWS_BY_QUEUE=1`. Without Resizable BAR it was up to 0.8 frames a second
+/// faster, but had two to three times as many long frames in the same place (two runs each): the card waited for lists that came late.
+pub(super) fn wanted() -> bool {
+    said(std::env::var("DARNER_PC_RENDER_ROWS_BY_QUEUE").ok().as_deref())
 }
 
-fn said(what: Option<&str>) -> Option<bool> {
-    match what.map(str::trim) {
-        Some("1") => Some(true),
-        Some("0") => Some(false),
-        _ => None,
-    }
+fn said(what: Option<&str>) -> bool {
+    what.is_some_and(|w| w.trim() == "1")
 }
 
 /// Memory of the card where rows wait.
@@ -225,9 +221,7 @@ mod tests {
     use super::said;
 
     #[test]
-    fn rows_go_by_the_queue_only_without_resizable_bar_unless_somebody_says_so() {
-        for copies in [false, true] {
-            assert_eq!([None, Some("1"), Some(" 0 "), Some("x")].map(|w| said(w).unwrap_or(copies)), [copies, true, false, copies]);
-        }
+    fn rows_go_by_the_queue_only_if_somebody_says_so() {
+        assert_eq!([None, Some("1"), Some(" 1 "), Some("0"), Some("x")].map(said), [false, true, true, false, false]);
     }
 }

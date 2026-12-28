@@ -1024,6 +1024,7 @@ impl Space {
     }
 
     /// The processor cannot write the card's memory in place.
+    #[cfg(test)]
     pub(crate) fn goes_by_copies(&self) -> bool {
         self.copies
     }

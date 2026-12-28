@@ -435,7 +435,7 @@ impl Recorder {
         let align = u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
         let bytes: u64 = written.iter().filter_map(|t| t.in_place.as_ref()).map(|p| p.rows.bytes.next_multiple_of(align)).sum();
         let r = self.shared();
-        let room = back::wanted(r.space.goes_by_copies()).then(|| r.rooms.take(&r.device, bytes, card::full())).flatten();
+        let room = back::wanted().then(|| r.rooms.take(&r.device, bytes, card::full())).flatten();
         let (mut used, mut behind) = (0, Vec::new());
         for t in &written {
             behind.extend(self.put_in_place(&list, t, room.as_ref().map(|room| (room, &mut used))));

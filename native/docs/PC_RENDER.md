@@ -187,7 +187,7 @@ six frames after the last one went (frames that count, see below). It is card me
   a size from the frames' data that the engine had never written.)
 * **The title's own memory is shown to the card only where somebody needs it** (`Space::show`, `Wants`). Some buffers are the processor's and the
   card's at once, without a word when one of them has written; those lie in the title's own memory, which the card reaches over the bus. So do the rows
-  of a texture that the processor reads in place (`InPlace`), for as long as the engine has the texture. (Without Resizable BAR the graphics queue copies them into
+  of a texture that the processor reads in place (`InPlace`), for as long as the engine has the texture. (With `DARNER_PC_RENDER_ROWS_BY_QUEUE=1` the graphics queue copies them into
   memory of the card's, and a queue for copies takes them from there over the bus: `back.rs`. A batch is over when they are there. While less than 256 MiB of what Windows
   gives are free no more of that memory is made, and rows without any go straight.) (Where the card has memory of its own from a
   buffer that is just gone, the rows wait for a later frame's end, 60 of them at the most: `rows for the processor lie where the card has memory of its
@@ -1168,7 +1168,7 @@ was lost, so the log can still name them then.
 | `DARNER_CACHED_LASTING_DIFF=1` | the lasting data is sent to the card only where it changed, not whole every frame (to compare) |
 | `DARNER_PC_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
 | `DARNER_PC_RENDER_FRAMES_COPY=0` | without Resizable BAR: the last 100 MiB of the frames' data stay in ordinary memory, and the card reads them over the bus (to compare) |
-| `DARNER_PC_RENDER_ROWS_BY_QUEUE=0` | without Resizable BAR: rows for the title's processor go straight over the bus on the queue that made them (`1`: by a queue of their own with Resizable BAR too, which is not measured) |
+| `DARNER_PC_RENDER_ROWS_BY_QUEUE=1` | rows for the title's processor go over the bus by a queue of their own, not on the queue that made them. Off: without Resizable BAR it was a little faster and had more long frames; with it, it is not measured (`back.rs`) |
 | `DARNER_PC_RENDER_CARDS_HEAP=0` | without Resizable BAR: the frame heap only the card writes stays in ordinary memory |
 | `DARNER_PC_RENDER_LATE_CONSTANTS=1` | without Resizable BAR: every list's constants are looked at again as it goes to a queue, not one list's of 16 (`space:` counts those written so late) |
 | `DARNER_PC_RENDER_LOOK=<hash>+<hash>+rays` | with a `shot`: what these programs were given, word by word, what they wrote, and all that rays can hit |
