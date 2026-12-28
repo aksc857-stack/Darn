@@ -271,7 +271,7 @@ const GRID: u64 = 0x5ad3_a82b_1c3c_c63a;
 
 /// Whether the converter makes program `hash` otherwise than for the pack of the version before.
 fn anew(hash: u64) -> bool {
-    COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || hash == GRID
+    COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || hash == GRID || emit::has_light_in_order(hash)
 }
 
 /// Runs `f` with the rules for program `hash` alone.
@@ -328,7 +328,7 @@ fn form(hash: u64, container: &[u8], raw: bool, behind_mesh: bool) -> Vec<Result
     let translated = |quad: bool, rooted: bool| {
         let made = || if quad { emit::translate_quad_masked(container) } else { emit::translate(container) };
         let bound = || by_program(hash, || emit::with_unknown_rows(behind_mesh, || bound(rooted, made)));
-        guarded(|| if raw && emit::has_raw_rays(hash) { emit::with_raw_rays(bound) } else { bound() }.map_err(|e| e.to_string()))
+        guarded(|| if raw && emit::has_raw_rays(hash) { emit::with_raw_rays(bound) } else { emit::with_light_in_order(bound) }.map_err(|e| e.to_string()))
     };
     let whole = |stage| -> Result<Made, Missing> {
         let made = || -> Result<Made, String> {
@@ -1061,6 +1061,12 @@ mod tests {
         // No pack at all, or something else: everything is made.
         std::fs::write(&old, b"something else").unwrap();
         assert!(Before::open(&old).is_err() && Before::open(&at.0.join("none")).is_err());
+    }
+
+    #[test]
+    fn the_light_of_the_pack_before_is_made_again() {
+        assert!(anew(0x39f0_e9ae_b156_a61c) && anew(0xb538_852f_58c9_9307));
+        assert!(!anew(0x1171_43a2_78e9_a631) && !anew(0xfd83_93c7_f4e0_e3da) && !anew(1));
     }
 
     #[test]
