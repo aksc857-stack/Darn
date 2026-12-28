@@ -1198,6 +1198,8 @@
         "building.load": "Wczytywanie shaderów na kartę graficzną",
         "building.why": "Obraz stoi w miejscu do końca, potem gra rusza sama.",
         "building.done": "Gotowe: {0}",
+        "card.others.head": "Pamięć karty graficznej",
+        "card.others.text": "Inne programy zajmują około {0} GB, więc gra może działać dużo wolniej. Zamknij je i uruchom grę ponownie.",
         "native.step.programs": "Konwertowanie shaderów",
         "native.make.title": "Przygotowywanie gry",
         "native.make.about": "Tworzone raz z twoich plików gry. Wszystko zostaje na tym PC.",

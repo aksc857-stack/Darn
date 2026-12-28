@@ -1202,6 +1202,8 @@
         "building.load": "Chargement des shaders sur la carte graphique",
         "building.why": "L'image reste figée jusqu'à la fin, puis le jeu reprend tout seul.",
         "building.done": "{0} terminés",
+        "card.others.head": "Mémoire de la carte graphique",
+        "card.others.text": "D'autres programmes en occupent environ {0} Go, le jeu peut donc être bien plus lent. Fermez-les et relancez le jeu.",
         "native.step.programs": "Conversion des shaders",
         "native.make.title": "Préparation du jeu",
         "native.make.about": "Créé une seule fois à partir de vos fichiers du jeu. Tout reste sur ce PC.",

@@ -1245,6 +1245,8 @@
         "building.load": "Loading shaders onto the graphics card",
         "building.why": "The picture freezes until this is done, then the game goes on by itself.",
         "building.done": "{0} done",
+        "card.others.head": "Graphics card memory",
+        "card.others.text": "Other programs hold about {0} GB of it, so the game can run much slower. Close them and start the game again.",
         "native.step.programs": "Converting the shaders",
         "native.make.title": "Preparing the game",
         "native.make.about": "Made once from your own game files. It all stays on this PC.",

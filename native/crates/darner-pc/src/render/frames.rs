@@ -219,6 +219,7 @@ pub(super) fn shown() {
         slow.iter().for_each(|long| tracing::info!("{long}"));
         let mut times: Vec<_> = SHOWN.back().take(past.frames as usize).map(ms).collect();
         crate::session::figures(&mut times, past.gone, past.draws, memory);
+        super::others::looked_at();
     }
 }
 

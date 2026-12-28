@@ -1200,6 +1200,8 @@
         "building.load": "Cargando shaders en la tarjeta gráfica",
         "building.why": "La imagen se detiene hasta que termine y luego el juego continúa solo.",
         "building.done": "{0} listos",
+        "card.others.head": "Memoria de la tarjeta gráfica",
+        "card.others.text": "Otros programas ocupan unos {0} GB, así que el juego puede ir mucho más lento. Ciérralos y vuelve a iniciar el juego.",
         "native.step.programs": "Convirtiendo los shaders",
         "native.make.title": "Preparando el juego",
         "native.make.about": "Se crea una vez con tus archivos del juego. Todo queda en este PC.",

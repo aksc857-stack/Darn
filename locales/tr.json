@@ -1199,6 +1199,8 @@
         "building.load": "Gölgelendiriciler ekran kartına yükleniyor",
         "building.why": "Bu bitene kadar görüntü durur, sonra oyun kendiliğinden devam eder.",
         "building.done": "{0} tamamlandı",
+        "card.others.head": "Ekran kartı belleği",
+        "card.others.text": "Diğer programlar yaklaşık {0} GB kullanıyor, bu yüzden oyun çok daha yavaş çalışabilir. Onları kapatıp oyunu yeniden başlatın.",
         "native.step.programs": "Gölgelendiriciler dönüştürülüyor",
         "native.make.title": "Oyun hazırlanıyor",
         "native.make.about": "Kendi oyun dosyalarından bir kez yapılır. Hepsi bu bilgisayarda kalır.",

@@ -498,6 +498,9 @@ By itself the renderer goes by what Windows gives the game of the card's memory,
 less than that as the whole: `DARNER_CARD_BUDGET_MB`, or the menu's "Video memory limit" while the game runs. Everything that asks how much there is goes
 by it: whether a card counts as a small one (at the start only), when textures of the files are taken away, the figures, the log.
 
+Windows usually gives nine tenths of the card. Where it is under six tenths, other programs hold the rest (one that ran a language model kept 9 of a
+12 GB card), and the game is slow whatever its settings are: `others.rs` says so once, in the log and over the picture.
+
 `DARNER_RRB=1` (the menu's "Reverse ReBAR") is for a card that is too small for the textures of the files: when there is no more room, further heaps for
 them are made in the PC's memory, where the card reads them over the bus, instead of taking textures away. Only these textures go there: the card
 only samples them, and they are far more than anything else. As soon as there is room on the card for a heap, and 512 MiB beside it, one of those outside

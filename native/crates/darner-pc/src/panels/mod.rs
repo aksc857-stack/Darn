@@ -40,6 +40,12 @@ use notice::Notices;
 pub(crate) use notice::{brief, lasting as lasting_notice, show as notice};
 use page::Page;
 
+/// Other programs hold so many GB of the card's memory.
+pub(crate) fn others_hold(gigabytes: &str) {
+    use f1::i18n;
+    lasting_notice(i18n::text("card.others.head"), i18n::format("card.others.text", &[&gigabytes]));
+}
+
 /// A panel as it lies over a picture.
 pub(crate) struct Pane {
     /// Its upper left corner in the picture.

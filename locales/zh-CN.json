@@ -1202,6 +1202,8 @@
         "building.load": "正在将着色器加载到显卡",
         "building.why": "完成之前画面会静止，之后游戏会自动继续。",
         "building.done": "已完成 {0}",
+        "card.others.head": "显卡内存",
+        "card.others.text": "其他程序占用了约 {0} GB，游戏可能会慢很多。请关闭它们，然后重新启动游戏。",
         "native.step.programs": "正在转换着色器",
         "native.make.title": "正在准备游戏",
         "native.make.about": "用你自己的游戏文件生成，只需一次。全部保留在这台电脑上。",

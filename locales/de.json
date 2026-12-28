@@ -1202,6 +1202,8 @@
         "building.load": "Shader werden auf die Grafikkarte geladen",
         "building.why": "Das Bild steht still, bis das fertig ist, dann geht es von selbst weiter.",
         "building.done": "{0} fertig",
+        "card.others.head": "Speicher der Grafikkarte",
+        "card.others.text": "Andere Programme belegen etwa {0} GB davon, das Spiel kann dadurch viel langsamer laufen. Schließe sie und starte das Spiel neu.",
         "native.step.programs": "Shader werden umgewandelt",
         "native.make.title": "Spiel wird vorbereitet",
         "native.make.about": "Einmal aus deinen eigenen Spieldateien erstellt. Alles bleibt auf diesem PC.",

@@ -1198,6 +1198,8 @@
         "building.load": "Načítání shaderů do grafické karty",
         "building.why": "Obraz stojí, dokud to neskončí, pak hra pokračuje sama.",
         "building.done": "Hotovo: {0}",
+        "card.others.head": "Paměť grafické karty",
+        "card.others.text": "Jiné programy zabírají asi {0} GB, takže hra může běžet mnohem pomaleji. Zavřete je a spusťte hru znovu.",
         "native.step.programs": "Převádějí se shadery",
         "native.make.title": "Příprava hry",
         "native.make.about": "Vytvoří se jednou z vašich souborů hry. Vše zůstane v tomto PC.",
