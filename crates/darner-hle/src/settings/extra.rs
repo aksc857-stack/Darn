@@ -1618,8 +1618,10 @@ mod tests {
             let o = STARTS.iter().find(|o| o.key == key).unwrap_or_else(|| panic!("{key}: a row"));
             assert_eq!(o.store, Store::Controls, "{key}");
             assert!(o.first.is_none(), "{key}: no variable");
-            assert_eq!(o.values, ON_OFF, "{key}: on (as before) first");
-            assert_eq!(vibration::parse_switch(o.values[1].0), Some(false));
+            // (Gunfire on the triggers came later and is off unless asked for.)
+            let first = key != "vibration_gunfire";
+            assert_eq!(o.values, if first { ON_OFF } else { OFF_ON }, "{key}: its default first");
+            assert_eq!(vibration::parse_switch(o.values[0].0), Some(first));
         }
         let keys = [vibration::STRENGTH_KEY, vibration::TRIGGER_KEY].into_iter().chain(vibration::SOURCES.iter().map(|(_, k)| *k));
         for key in keys {
