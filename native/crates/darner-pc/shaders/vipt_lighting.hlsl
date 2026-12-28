@@ -2,8 +2,8 @@
 // Adapted from noasden/VIPT v0.3.4 (4d0d78e00983d2db87663c92fe5574123bb2f235)
 // full_pt/trace.hlsl: hilbert, evenly, cosineSample, intersect1, startOf;
 // full_pt/path.hlsl: place, shown, onward (USE_PICTURE), together.
-// One diffuse bounce and a mirror sample. The optional Experimental variant
-// also evaluates direct sunlight at supported off-screen surfaces.
+// Experimental. One diffuse bounce and a mirror sample, with an
+// optional second diffuse segment from supported off-screen hits.
 #ifdef PROOF_TRACE
 #define SECOND_TRACE
 #endif
@@ -217,7 +217,14 @@ void main(uint2 id : SV_DispatchThreadID) {
                 float3 term = w * (bounced.w < 0 ? 0 : bounced.rgb);
                 if (i == 0 && j == 0 && bounced.w < 0) {
 #ifdef CONTROL
-                    if (any(id != selected))
+                    if (all(id == selected)) {
+                        // Remove only the new segment. Reproduce the one-bounce
+                        // value as it was stored in the FP16 ray texture.
+                        if (snapshot.Load(156) == 2) {
+                            float3 first = asfloat(snapshot.Load3(144)) * asfloat(snapshot.Load(204));
+                            localSun = f16tof32(f32tof16(min(first,65000)));
+                        }
+                    } else
 #endif
                     localSun = bounced.rgb;
                 }

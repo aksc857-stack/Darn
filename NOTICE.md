@@ -12,6 +12,8 @@ Darner is free software under the **GNU General Public License, version 3 or lat
   `crates/larp-gpu/src/full_pt.rs` and its `full_pt/{trace.hlsl,path.hlsl,scene.hlsl,colour.hlsli,gather.hlsl,lamps.hlsl}`.
   Darner supplies the Native bindings, queue ordering, typed file snapshots, single-ray measurements and Ray Reconstruction integration.
   The experimental diffuse estimate uses the average of a small resident base mip. It omits layer masks and vertex tints.
+  The optional second diffuse segment adapts the sampling and path throughput in `full_pt/trace.hlsl` and `full_pt/path.hlsl`.
+  Native traces both segments against the current near structures and evaluates sunlight at each supported hit.
 
 - **The original base:** the `larp` source by CNF, commit `1c2a608` (GPL-3.0-or-later).
 - **The new base (branch `base-next`):** LarpCity, `github.com/larpcity/larp`, branch `main` at commit `0fb659f67` (GPL-3.0-or-later), which was built on the original base. Darner renamed it (crates, program, folders and `DARNER_*` switches) and carries its own changes on top.

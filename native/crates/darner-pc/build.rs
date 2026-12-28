@@ -275,6 +275,7 @@ fn main() {
         let capture = "shaders/vipt_capture.hlsl";
         println!("cargo:rerun-if-changed={capture}");
         println!("cargo:rerun-if-changed=shaders/vipt_secondary.hlsli");
+        println!("cargo:rerun-if-changed=shaders/vipt_bounce.hlsli");
         println!("cargo:rerun-if-changed=shaders/vipt_frame.hlsli");
         println!("cargo:rerun-if-changed=shaders/vipt_witness.hlsl");
         for step in ["TRACE", "RESOLVE", "RECORDS", "ALBEDO", "EXPOSURE", "SUN", "SECOND_TRACE", "PROOF_TRACE", "LOCAL_SUN", "CONTROL", "WITNESS"] {

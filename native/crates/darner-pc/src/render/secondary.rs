@@ -17,7 +17,9 @@ const MAX_RECORDS: u32 = 32768;
 const PROOF: usize = 256 + 25 * 32;
 // Per material (0..512): selected, geometry matched, facing the sun,
 // visible to it, visible in near scene zero and in near scene one.
-const MEASURED: usize = PROOF + 512 * 24;
+const PATH_BYTES: usize = 256;
+const PATH_PROOF: usize = PROOF + PATH_BYTES;
+pub(super) const MEASURED: usize = PATH_PROOF + 512 * 24;
 const MAX_SLOTS: usize = 4;
 const RECORD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_RECORDS.dxil"));
 const LIGHT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SUN.dxil"));
@@ -61,6 +63,7 @@ impl Kernel {
 }
 
 struct Witness {
+    two: bool,
     file: std::path::PathBuf,
     writer: Mutex<Writer>,
 }
@@ -81,7 +84,7 @@ impl Writer {
         self.count < Self::LIMIT && self.next <= frame
     }
 
-    fn append(&mut self, path: &std::path::Path, frame: u64, words: &[u32; PROOF / 4]) -> std::io::Result<()> {
+    fn append(&mut self, path: &std::path::Path, frame: u64, words: &[u32]) -> std::io::Result<()> {
         use std::io::Write;
         if self.stream.is_none() {
             self.stream = Some(std::fs::OpenOptions::new().create_new(true).write(true).open(path)?);
@@ -333,11 +336,19 @@ impl Hold {
             std::ptr::copy_nonoverlapping(mapped.cast::<u32>(), report.as_mut_ptr(), report.len());
             back.Unmap(0, Some(&D3D12_RANGE::default()));
         }
-        let (words, metrics) = report.split_first_chunk::<{ PROOF / 4 }>().expect("measurement header");
+        let (words, rest) = report.split_first_chunk::<{ PROOF / 4 }>().expect("measurement header");
+        let (path, metrics) = rest.split_at(PATH_BYTES / 4);
         if [words[0], words[1]] != [self.frame as u32, (self.frame >> 32) as u32] {
             return;
         }
         if self.frame % 60 == 0 {
+            if m.witness.two {
+                tracing::info!(
+                    "VIPT path frame={} launched/hit/material/geometry/facing/lit/offscreen/dark_off/lit_first/dark_first/near0/near1/id16/id147/id36/id98={:?}",
+                    self.frame,
+                    &path[48..64]
+                );
+            }
             use std::fmt::Write;
             let mut rows = String::new();
             for (id, counts) in metrics.chunks_exact(6).enumerate() {
@@ -363,22 +374,24 @@ impl Hold {
                 words[18]
             );
         }
-        if !valid_witness(words) {
+        if !valid_witness(words, if m.witness.two { path } else { &[] }) {
             return;
         }
         let mut writer = m.witness.writer.lock().unwrap_or_else(|e| e.into_inner());
         if !writer.due(self.frame) {
             return;
         }
-        match writer.append(&m.witness.file, self.frame, words) {
+        let bytes = if m.witness.two { PATH_PROOF } else { PROOF };
+        match writer.append(&m.witness.file, self.frame, &report[..bytes / 4]) {
             Ok(()) => tracing::info!(
-                "VIPT secondary witness RR accepted frame={} pixel=({}, {}) material={} near={} changed={} guides_equal=true",
+                "VIPT secondary witness RR accepted frame={} pixel=({}, {}) material={} near={} changed={} guides_equal=true next={}",
                 self.frame,
                 words[20],
                 words[21],
                 words[22],
                 words[23],
-                words[17]
+                words[17],
+                path[1]
             ),
             Err(why) => {
                 writer.count = Writer::LIMIT;
@@ -388,19 +401,92 @@ impl Hold {
     }
 }
 
-// Word layout shared with the three private shaders:
+fn material_ok(id: u32, tag: u32, rgb: &[u32]) -> bool {
+    if matches!(id, 16 | 147) {
+        return tag == 0 && rgb.iter().all(|&v| f32::from_bits(v) == 0.05);
+    }
+    matches!(id, 36 | 98)
+        && (tag & 0x8000_03ff) == (0x8000_0000 | id)
+        && ((tag >> 24) & 127) <= 15
+        && (1..=8).contains(&((tag >> 16) & 255))
+        && (1..=8).contains(&((tag >> 10) & 63))
+        && rgb.iter().all(|&v| (0.0..=1.0).contains(&f32::from_bits(v)))
+        && rgb.iter().any(|&v| f32::from_bits(v) > 0.0)
+}
+
+fn outside(x: f32, y: f32, z: f32) -> bool {
+    x.is_finite() && y.is_finite() && z.is_finite() && (z < 0.0 || (z > 0.1 && x.abs().max(y.abs()) > 1.0))
+}
+
+// Extension written only for a two-bounce control. Layout in vipt_bounce.hlsli:
+// hit identity, distance, cosine, geometric normal, reflectance, sampled
+// direction, throughput-weighted radiance, both points and last-hit radiance.
+// The final 16 words are per-frame counters, never inputs to the lighting.
+fn valid_continuation(w: &[u32; PROOF / 4], b: &[u32]) -> bool {
+    if b.len() != PATH_BYTES / 4
+        || b[0] != 2
+        || b[2] > 1
+        || b[4] >= w[56 + b[2] as usize]
+        || b[6].checked_add(b[8]) != Some(b[7])
+        || b[7] >= w[2]
+        || [b[2], b[4], b[8], b[9]] == [w[23], w[24], w[25], w[26]]
+        || !material_ok(b[1], b[3], &b[16..19])
+        || b[27] > 1
+        || b[39] != 1
+        || b[53] == 0
+        || b[54] == 0
+    {
+        return false;
+    }
+    let f = |i: usize| f32::from_bits(w[i]);
+    let g = |i: usize| f32::from_bits(b[i]);
+    if !outside(g(31), g(35), g(15))
+        || !(0.03 < g(10) && g(10) <= 250.0)
+        || !(g(11) > 0.0 && g(19) > 0.0 && g(23) > 0.0)
+        || !(10..39).filter(|&i| i != 27).all(|i| g(i).is_finite())
+        || !(24..27).any(|i| g(i) > 0.0)
+    {
+        return false;
+    }
+    let dot = |a: usize, b: usize| (0..3).map(|i| g(a + i) * g(b + i)).sum::<f32>();
+    let at_first = (0..3).map(|i| f(40 + i) * g(20 + i)).sum::<f32>();
+    let at_sun = (0..3).map(|i| f(4 + i) * g(12 + i)).sum::<f32>();
+    if (dot(12, 12) - 1.0).abs() > 1e-3
+        || (dot(20, 20) - 1.0).abs() > 1e-3
+        || (dot(12, 20) + g(23)).abs() > 1e-4
+        || (at_first - g(19)).abs() > 1e-4
+        || (at_sun - g(11)).abs() > 1e-4
+    {
+        return false;
+    }
+    (0..3).all(|i| {
+        let q = g(28 + i) + 0.012 * f(40 + i) + g(10) * g(20 + i);
+        let sun = g(16 + i) * f(8 + i) * at_sun / std::f32::consts::PI;
+        let path = f(32 + i) * sun;
+        (q - g(32 + i)).abs() <= 0.001
+            && (sun - g(36 + i)).abs() <= 1e-4 * sun.abs().max(1.0)
+            && (path - g(24 + i)).abs() <= 1e-4 * path.abs().max(1.0)
+    })
+}
+
+// Word layout shared with the private shaders:
 // 0..4 frame, record count, exposure, 4..14 sun and receiver albedo,
 // 14..20 counts and selection, 20..32 pixel, material, hit and projection,
 // 32..48 secondary reflectance, mip tag, radiance, normal, exposure
 // source and instance identity. 48..58 size, inverse and current exposure,
 // submitted build IDs and counts. 58..64 base color and light.
 // The remaining 25 rows each contain the control and actual RR input.
-fn valid_witness(w: &[u32; PROOF / 4]) -> bool {
+fn valid_witness(w: &[u32; PROOF / 4], path: &[u32]) -> bool {
+    let two = !path.is_empty();
+    if w[39] != (if two { 2 } else { 0 }) || (two && path.len() != PATH_BYTES / 4) {
+        return false;
+    }
+    let direct = !two || path[27] == 1;
     if w[7] != 1
         || w[14] < w[15]
         || w[15] < w[16]
         || w[14] > w[55]
-        || w[16] == 0
+        || (direct && w[16] == 0)
         || w[17] != 1
         || w[18] != 0
         || w[19] != 1
@@ -435,10 +521,10 @@ fn valid_witness(w: &[u32; PROOF / 4]) -> bool {
         || f(50) <= 0.0
         || f(51) <= 0.0
         || (f(50) * f(51) - 1.0).abs() > 0.01
-        || f(30) <= 0.1
-        || f(31) <= 0.0
+        || (direct && f(31) <= 0.0)
         || f(46) <= 0.03
-        || f(28).abs().max(f(29).abs()) <= 1.0
+        || !outside(f(28), f(29), f(30))
+        || (!two && f(30) <= 0.1)
     {
         return false;
     }
@@ -448,26 +534,17 @@ fn valid_witness(w: &[u32; PROOF / 4]) -> bool {
     {
         return false;
     }
-    if matches!(w[22], 16 | 147) {
-        if w[35] != 0 || !(32..35).all(|i| f(i) == 0.05) {
-            return false;
-        }
-    } else {
-        let tag = w[35];
-        if (tag & 0x8000_03ff) != (0x8000_0000 | w[22])
-            || ((tag >> 24) & 127) > 15
-            || !(1..=8).contains(&((tag >> 16) & 255))
-            || !(1..=8).contains(&((tag >> 10) & 63))
-            || !(32..35).all(|i| (0.0..=1.0).contains(&f(i)))
-            || !(32..35).any(|i| f(i) > 0.0)
-        {
-            return false;
-        }
+    if !material_ok(w[22], w[35], &w[32..35]) || (two && !valid_continuation(w, path)) {
+        return false;
     }
     let cosine = (0..3).map(|i| f(4 + i) * f(40 + i)).sum::<f32>();
     if (cosine - f(31)).abs() > 1e-4
         || !(0..3).all(|i| {
-            let expected = f(32 + i) * f(8 + i) * cosine / std::f32::consts::PI;
+            let expected = if direct {
+                f(32 + i) * f(8 + i) * cosine / std::f32::consts::PI
+            } else {
+                0.0
+            };
             (expected - f(36 + i)).abs() <= 1e-4 * expected.abs().max(1.0)
         })
     {
@@ -492,6 +569,7 @@ fn valid_witness(w: &[u32; PROOF / 4]) -> bool {
 #[derive(Default)]
 pub(super) struct State {
     opaque: bool,
+    two: bool,
     pool: Vec<Arc<Slot>>,
     pending: Option<Frame>,
     pub(super) async_top: bool,
@@ -536,19 +614,24 @@ impl State {
         if std::env::var_os("DARNER_VIPT_SECONDARY").as_deref() != Some(std::ffi::OsStr::new("1")) {
             return None;
         }
+        let opaque = std::env::var_os("DARNER_VIPT_OPAQUE").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let two = opaque && std::env::var_os("DARNER_VIPT_BOUNCES").as_deref() == Some(std::ffi::OsStr::new("2"));
         let witness = std::env::var_os("DARNER_VIPT_WITNESS").filter(|p| !p.is_empty()).map(|file| {
             Arc::new(Witness {
+                two,
                 file: file.into(),
                 writer: Mutex::default(),
             })
         });
-        let opaque = std::env::var_os("DARNER_VIPT_OPAQUE").as_deref() == Some(std::ffi::OsStr::new("1"));
+
         tracing::info!(
-            "VIPT secondary: Experimental tyre lighting, opaque={opaque}, one sun, single-ray control={}",
+            "VIPT secondary: Experimental opaque={opaque}, diffuse bounces={}, one sun, single-ray control={}",
+            if two { 2 } else { 1 },
             witness.is_some()
         );
         Some(Mutex::new(Self {
             opaque,
+            two,
             witness,
             ..Self::default()
         }))
@@ -619,7 +702,12 @@ impl State {
         let verify = self.witness.as_ref().is_some_and(|w| w.sample(frame));
         Some(Sample {
             slot: a.slot.clone(),
-            params: [a.records, end, (frame >> 32) as u32, u32::from(verify) | (u32::from(a.wide) << 1)],
+            params: [
+                a.records,
+                end,
+                (frame >> 32) as u32,
+                u32::from(verify) | (u32::from(a.wide) << 1) | (u32::from(self.two && a.wide) << 2),
+            ],
             buffers,
         })
     }
@@ -1208,13 +1296,13 @@ mod tests {
                 p[5] = 0.05f32.to_bits();
             }
         }
-        assert!(valid_witness(&w));
+        assert!(valid_witness(&w, &[]));
         let mut colored = w;
         colored[22] = 98;
         colored[35] = 0x8804_1000 | 98;
         colored[32] = 0.25f32.to_bits();
         colored[36] = 0.25f32.to_bits();
-        assert!(valid_witness(&colored));
+        assert!(valid_witness(&colored, &[]));
         for (word, bad) in [
             (35, 0),
             (35, 0x8804_1000 | 36),
@@ -1224,7 +1312,7 @@ mod tests {
         ] {
             let mut other = colored;
             other[word] = bad;
-            assert!(!valid_witness(&other));
+            assert!(!valid_witness(&other, &[]));
         }
         for (index, value) in [
             (53, 0),
@@ -1251,8 +1339,82 @@ mod tests {
         ] {
             let mut bad = w;
             bad[index] = value;
-            assert!(!valid_witness(&bad), "word {index}");
+            assert!(!valid_witness(&bad, &[]), "word {index}");
         }
+    }
+
+    #[test]
+    fn a_path_control_retains_the_first_hit_and_checks_the_second_segment() {
+        let mut w = [0; PROOF / 4];
+        for i in [7, 14, 15, 17, 19, 23, 43, 47, 52, 53, 54, 55, 56, 57] {
+            w[i] = 1;
+        }
+        w[2] = 2;
+        for i in [3, 6, 30, 31, 42, 46, 50, 51] {
+            w[i] = 1f32.to_bits();
+        }
+        w[8] = std::f32::consts::PI.to_bits();
+        w[20..23].copy_from_slice(&[4, 4, 147]);
+        w[28] = 2f32.to_bits();
+        w[32..35].fill(0.05f32.to_bits());
+        w[39] = 2;
+        w[48..50].fill(9);
+        for (i, p) in w[64..].chunks_exact_mut(8).enumerate() {
+            p[0] = (2 + i as u32 % 5) | ((2 + i as u32 / 5) << 16);
+            p[4] = p[0];
+            if i == 12 {
+                p[5] = 0.015f32.to_bits();
+            }
+        }
+        let mut b = [0; PATH_BYTES / 4];
+        b[0] = 2;
+        b[1] = 98;
+        b[3] = 0x80010400 | 98;
+        for i in [6, 7, 39, 53, 54] {
+            b[i] = 1;
+        }
+        b[10..16].copy_from_slice(&[2., 0.6, -0.8, 0., 0.6, -1.].map(f32::to_bits));
+        b[16..20].copy_from_slice(&[0.5, 0.5, 0.5, 0.6].map(f32::to_bits));
+        b[20..24].copy_from_slice(&[0.8, 0., 0.6, 0.28].map(f32::to_bits));
+        b[24] = 0.015f32.to_bits();
+        b[32..35].copy_from_slice(&[1.6, 0., 1.212].map(f32::to_bits));
+        b[36] = 0.3f32.to_bits();
+        assert!(valid_witness(&w, &b)); // a shadowed first hit is allowed
+        assert!(!valid_witness(&w, &[]));
+        for (i, bad) in [
+            (0, 0),
+            (1, 147),
+            (2, 2),
+            (4, 1),
+            (6, u32::MAX),
+            (10, 0),
+            (11, 0),
+            (15, 1f32.to_bits()),
+            (16, 0),
+            (19, 0),
+            (20, f32::NAN.to_bits()),
+            (23, 0),
+            (24, 0.3f32.to_bits()),
+            (27, 1),
+            (32, 0),
+            (36, 0),
+            (39, 0),
+            (54, 0),
+        ] {
+            let mut other = b;
+            other[i] = bad;
+            assert!(!valid_witness(&w, &other), "path word {i}");
+        }
+        // Both light terms may coexist. Dropping the first from its
+        // reference must not turn it into additional second-hit energy.
+        b[27] = 1;
+        w[16] = 1;
+        w[36] = 0.05f32.to_bits();
+        w[64 + 12 * 8 + 1] = 0.05f32.to_bits();
+        w[64 + 12 * 8 + 5] = 0.065f32.to_bits();
+        assert!(valid_witness(&w, &b));
+        b[24] = 0.065f32.to_bits();
+        assert!(!valid_witness(&w, &b));
     }
 
     #[test]

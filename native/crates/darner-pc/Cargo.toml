@@ -13,6 +13,7 @@ vipt-probe = []
 # Experimental one-bounce lighting. Requires RR and DARNER_VIPT=1.
 # DARNER_VIPT_SECONDARY=1 adds off-screen tyres. With both enabled,
 # DARNER_VIPT_OPAQUE=1 also samples the base textures of materials 36 and 98.
+# DARNER_VIPT_BOUNCES=2 continues supported off-screen hits once more.
 vipt = ["vipt-probe"]
 # The bench kit drives the program from outside (src/bench_remote): never in one for players.
 bench-remote = ["darner-input/bench-remote"]

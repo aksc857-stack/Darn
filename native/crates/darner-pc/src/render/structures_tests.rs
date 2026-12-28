@@ -269,3 +269,136 @@ fn rays_hit_what_was_described() {
     s.d.rec.segment();
     s.d.quiet();
 }
+
+// Real DXR, one receiver and two different near structures. With the
+// camera looking down -X the first diffuse sample (+X at tick zero)
+// hits the small plane at x=2 behind the camera. The continuation hits
+// the second plane at x=-2 outside the image. Only the latter sees +X.
+#[cfg(feature = "vipt")]
+#[test]
+fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
+    use crate::render::{
+        passes::{self, Is, turn},
+        rays,
+    };
+    let Some(mut s) = Scene::new() else { return };
+    let shape = |x: f32, y: f32, z: f32| {
+        let a = [x, y - 1.0, z - 1.0];
+        let b = [x, y + 1.0, z - 1.0];
+        let c = [x, y, z + 1.0];
+        [a, b, c, a, c, b]
+    };
+    let first = shape(2.0, 0.0, 0.0);
+    let next = shape(-2.0, 3.6, -1.8);
+    let wall = shape(3.0, 3.6, -1.8);
+    let mut scene = |i: u64, mesh: &[[f32; 3]], contribution: u32| {
+        let at = HIGH + 0x100 + 512 * i;
+        let instance = INSTANCES + 256 * i;
+        s.d.write(at, &mesh.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+        let geometry = s.geometry([0, 6], [0, mesh.len() as u32], 0, 0, at, 12);
+        let (bottom, location) = s.record(4, &[geometry], 0);
+        let mut words = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.].map(f32::to_bits).to_vec();
+        words.extend([0xff00_0000 | (5 + i as u32), contribution, location as u32, (location >> 32) as u32]);
+        s.d.write(instance, &words);
+        let (record, top) = s.record_of(Inputs::new(TOP, 8, 1, instance), 0);
+        // SAFETY: disjoint synthetic triangle and instance records in the test arena.
+        unsafe {
+            s.d.rec.build(&[bottom], &[location], &[]);
+            s.d.rec.build(&[record], &[top], &[]);
+        }
+        s.d.rec.end();
+        top
+    };
+    let a = scene(0, &first, 0);
+    let b = scene(1, &next, 1);
+    let blocked = scene(2, &[next, wall].concat(), 1);
+    let gpu = &s.d.gpu;
+    let device = &gpu.device;
+    let r = &s.d.r.rays;
+    let texture = |format| passes::texture(device, [1, 1], format).unwrap();
+    let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let pixel = |format, data: &[u8]| {
+        let tex = texture(format);
+        let upload = rays::own_buffer(device, 256).unwrap();
+        gpu.write_buffer(&upload, 0, data);
+        gpu.copy_rows(&tex, &upload, format, [1, 1], 256, true);
+        tex
+    };
+    let depth = pixel(DXGI_FORMAT_R32_FLOAT, &1f32.to_le_bytes());
+    let normal = pixel(rgba, &[255, 0, 0, 255]);
+    let face = pixel(rgba, &[0, 255, 15, 128]);
+    let reads = [
+        None,
+        Some((&depth, DXGI_FORMAT_R32_FLOAT)),
+        None,
+        None,
+        Some((&normal, rgba)),
+        None,
+        Some((&face, rgba)),
+    ];
+    let full = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    let diffuse = texture(full);
+    let mirror = texture(full);
+    let writes = [(&diffuse, full), (&mirror, full)];
+    let code = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SECOND_TRACE.dxil"));
+    let mut pass = passes::Pass::with_buffers(device, code, 24, 7, 2, [3, 2]).unwrap();
+    let start = secondary::MEASURED / 4;
+    let mut header = vec![0u32; start + 8];
+    let snapshot = rays::own_buffer(device, header.len() as u64 * 4).unwrap();
+    let gate = rays::own_buffer(device, 32).unwrap();
+    let mut trace = |second: u64, mode: u32, tag: u32, valid: u32, frame: u32, light: f32| {
+        let place = |top| r.beside(top).unwrap() as u32;
+        gpu.write_buffer(&gate, 0, &words(&[valid, 42, 43, 0, place(a), place(second), 1, 1]));
+        header[0] = frame;
+        header[2] = 2;
+        header[4] = light.to_bits();
+        header[7] = 1;
+        header[8..11].copy_from_slice(&[8., 16., 4.].map(|v| (std::f32::consts::PI * v).to_bits()));
+        header[50..52].copy_from_slice(&[4., 0.25].map(f32::to_bits));
+        header[start] = 0x80010400 | 98;
+        header[start + 1..start + 4].copy_from_slice(&[0.25, 0.5, 0.125].map(f32::to_bits));
+        header[start + 4] = tag;
+        header[start + 5..start + 8].copy_from_slice(&[0.5, 0.25, 1.].map(f32::to_bits));
+        gpu.write_buffer(&snapshot, 0, &words(&header));
+        let mut constants = [0u32; 24];
+        constants[..4].copy_from_slice(&[1, 1, 0, 3f32.to_bits()]);
+        for i in [5, 7, 10, 11, 12, 16] {
+            constants[i] = 1f32.to_bits();
+        }
+        constants[20..].copy_from_slice(&[2, r.pool_end(), 0, mode]);
+        // SAFETY: the desk owns both TLAS and the pool through completion.
+        let buffers = unsafe { [a, second, gate.GetGPUVirtualAddress(), snapshot.GetGPUVirtualAddress(), r.pool()] };
+        gpu.run(|list| {
+            for &(t, _) in reads.iter().flatten() {
+                turn(list, t, Is::Home, Is::Read)
+            }
+            for &(t, _) in &writes {
+                turn(list, t, Is::Home, Is::Written)
+            }
+            pass.run_with(device, list, &constants, &reads, &writes, &buffers, [1, 1]);
+            for &(t, _) in &writes {
+                turn(list, t, Is::Written, Is::Home)
+            }
+            for &(t, _) in reads.iter().flatten() {
+                turn(list, t, Is::Read, Is::Home)
+            }
+        });
+        let result = rays::own_buffer(device, 256).unwrap();
+        gpu.copy_rows(&diffuse, &result, full, [1, 1], 256, false);
+        let bytes = gpu.read_buffer(&result, 0, 16);
+        std::array::from_fn::<_, 4, _>(|i| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()))
+    };
+    let tag = 0x80010400 | 36;
+    assert_eq!(trace(b, 2, tag, 1, 0, 1.), [0.; 4]);
+    let lit = trace(b, 6, tag, 1, 0, 1.);
+    eprintln!("VIPT diffuse after second intersection {lit:?}");
+    assert!(lit.into_iter().zip([0.25, 0.5, 0.125, -1.]).all(|(x, y)| (x - y).abs() < 0.00001));
+    assert_eq!(trace(blocked, 6, tag, 1, 0, 1.), [0.; 4]);
+    assert_eq!(trace(b, 6, 0, 1, 0, 1.), [0.; 4]);
+    assert_eq!(trace(b, 6, tag, 0, 0, 1.), [0.; 4]);
+    assert_eq!(trace(b, 6, tag, 1, 1, 1.), [0.; 4]);
+    let direct = trace(b, 2, tag, 1, 0, -1.);
+    assert!(direct[0] > 0.);
+    assert_eq!(trace(b, 6, tag, 1, 0, -1.), direct);
+    s.d.quiet();
+}

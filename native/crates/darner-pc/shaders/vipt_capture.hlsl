@@ -106,6 +106,7 @@ uint4 identify(uint id, bool wide) {
 [numthreads(64,1,1)]
 void main(uint id : SV_DispatchThreadID) {
     if ((params.y & 32u) && id < 512) {
+        if (id < 16) capture.Store4(PATH + 16*id, 0);
         capture.Store4(METRICS + 24*id, 0);
         capture.Store2(METRICS + 24*id + 16, 0);
     }

@@ -82,17 +82,27 @@ bool occluded(float3 origin, float3 direction) {
     return query.CommittedStatus() != COMMITTED_NOTHING;
 }
 
-float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
+// Match the exact same nearest surface for both diffuse segments.
+// Defer geometry and material reads until the screen test on the first.
+bool closest(inout NearQuery a, inout NearQuery b, float3 o, float3 d, out bool second) {
     RayDesc ray = {o, 0.003, d, 250};
-    NearQuery a, b;
     b.TraceRayInline(scene1, RAY_FLAG_NONE, 218u, ray);
     while (b.Proceed()) {}
-    bool second = b.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    second = b.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
     if (second) ray.TMax = b.CommittedRayT();
     a.TraceRayInline(scene, RAY_FLAG_NONE, 218u, ray);
     while (a.Proceed()) {}
     if (a.CommittedStatus() == COMMITTED_TRIANGLE_HIT) second = false;
-    else if (!second) return 0;
+    else if (!second) return false;
+    return true;
+}
+
+#include "vipt_bounce.hlsli"
+
+float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
+    NearQuery a, b;
+    bool second;
+    if (!closest(a,b,o,d,second)) return 0;
     float t = second ? b.CommittedRayT() : a.CommittedRayT();
     if (t <= 0.03) return 0;
     float3 p = o + t*d;
@@ -120,34 +130,49 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
     if (any(hit.geometric != 0)) snapshot.InterlockedAdd(bin+4,1,previous);
     snapshot.InterlockedAdd(56,1,previous);
 #endif
+    if (!any(hit.geometric != 0)) return 0;
     float3 l = asfloat(snapshot.Load3(16));
+    float3 energy = asfloat(snapshot.Load3(32));
     float cosine = dot(hit.geometric,l);
-    if (!(cosine > 0)) return 0;
+    bool direct = false;
+    if (cosine > 0) {
 #ifdef PROOF_TRACE
-    snapshot.InterlockedAdd(bin+8,1,previous);
-    snapshot.InterlockedAdd(60,1,previous);
+        snapshot.InterlockedAdd(bin+8,1,previous);
+        snapshot.InterlockedAdd(60,1,previous);
 #endif
-    if (occluded(p + 0.012 * hit.geometric, l)) return 0;
-
+        direct = !occluded(p + 0.012 * hit.geometric, l);
+    }
     float3 reflectance = hit.reflectance;
-    float3 outgoing = reflectance * asfloat(snapshot.Load3(32)) * (cosine / 3.14159265);
-    float3 exposed = outgoing * pair.y;
+    float3 outgoing = direct ? reflectance * energy * (cosine / 3.14159265) : 0;
+    bool two = (mode & 6u) == 6u;
+    Continuation extra = (Continuation)0;
+    // A shadow at the first hit extinguishes only its own direct term.
+    // The path can still reach a surface in the sun.
+    [branch] if (two) extra = continueDiffuse(pixel, p, hit, l, energy);
+    float3 exposed = (outgoing + extra.radiance) * pair.y;
     if (!all(isfinite(exposed)) || !any(exposed > 0)) return 0;
 #ifdef PROOF_TRACE
     {
-        snapshot.InterlockedAdd(bin+12,1,previous);
-        snapshot.InterlockedAdd(bin+16+4*hit.sceneIndex,1,previous);
-        snapshot.InterlockedAdd(64,1,previous);
-        // Prefer a hit in front of the camera but outside the frustum, with
-        // a complete 5x5 resolve neighbourhood for the control measurement.
-        // In the extended diagnostic rotate between both base textures
-        // and the independent tyre control. The rendered path is identical.
+        if (direct) {
+            snapshot.InterlockedAdd(bin+12,1,previous);
+            snapshot.InterlockedAdd(bin+16+4*hit.sceneIndex,1,previous);
+            snapshot.InterlockedAdd(64,1,previous);
+        }
+        if (any(extra.radiance > 0)) {
+            if (extra.outside && !direct) countPath(7);
+            countPath(direct ? 8 : 9);
+        }
+        // Select a real off-screen second hit, including a path whose
+        // first surface has no direct sun. The alternate mode retains
+        // the one-bounce selection and file format.
         uint pick = (tick / 240) % 3;
-        bool selectHit = !(mode & 2u) || (pick == 0 ? material == 98 :
-                         pick == 1 ? material == 36 : hit.tag == 0);
-        if (selectHit && z > 0.1 && all(pixel >= 2) && all(pixel+2 < size)) {
+        bool selectHit = two ? extra.outside : (!(mode & 2u) ||
+            (pick == 0 ? material == 98 : pick == 1 ? material == 36 : hit.tag == 0));
+        bool projected = z > 0.1 || (two && z < 0);
+        if (selectHit && projected && all(pixel >= 2) && all(pixel+2 < size)) {
             snapshot.InterlockedCompareExchange(76,0,1,previous);
             if (!previous) {
+                if (two) savePath(extra,p,hit,direct);
                 snapshot.Store(12,asuint(preExposure));
                 snapshot.Store4(80,uint4(pixel,material,hit.sceneIndex));
                 snapshot.Store4(96,uint4(hit.instance,hit.geometry,hit.primitive,hit.record));
