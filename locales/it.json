@@ -371,6 +371,7 @@
         "look.pause_idle.300": "DOPO 5 MIN",
         "look.pause_idle.60": "DOPO 1 MIN",
         "look.pending_restart": "Alcune modifiche si applicano al riavvio del gioco.",
+        "look.perf.large": "Grande",
         "look.perf.medium": "Medio",
         "look.perf.small": "Piccolo",
         "look.preload.about": "Chiude il gioco, crea in anticipo tutti gli shader e poi riavvia il gioco. Richiede un po' di tempo, forse molto, a seconda dell'hardware. I progressi non salvati vanno persi.",

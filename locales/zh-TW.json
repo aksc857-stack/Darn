@@ -373,6 +373,7 @@
         "look.pause_idle.300": "5 分鐘後",
         "look.pause_idle.60": "1 分鐘後",
         "look.pending_restart": "部分變更將在遊戲重新啟動後生效。",
+        "look.perf.large": "大",
         "look.perf.medium": "中",
         "look.perf.small": "小",
         "look.preload.about": "關閉遊戲，預先產生所有著色器，然後重新啟動遊戲。需要一段時間，視硬體而定可能很久。未儲存的進度會遺失。",

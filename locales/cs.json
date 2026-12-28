@@ -370,6 +370,7 @@
         "look.pause_idle.300": "PO 5 MIN",
         "look.pause_idle.60": "PO 1 MIN",
         "look.pending_restart": "Některé změny se projeví po restartu hry.",
+        "look.perf.large": "Velký",
         "look.perf.medium": "Střední",
         "look.perf.small": "Malý",
         "look.preload.about": "Ukončí hru, předkompiluje shadery a poté hru znovu spustí. Podle výkonu počítače to může chvíli trvat. Postup od posledního uložení hry se ztratí.",

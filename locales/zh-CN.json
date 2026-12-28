@@ -374,6 +374,7 @@
         "look.pause_idle.300": "5 分钟后",
         "look.pause_idle.60": "1 分钟后",
         "look.pending_restart": "部分更改将在游戏重启后生效。",
+        "look.perf.large": "大",
         "look.perf.medium": "中",
         "look.perf.small": "小",
         "look.preload.about": "关闭游戏，预先生成所有着色器，然后重新启动游戏。需要一段时间，视硬件而定可能很久。未保存的进度会丢失。",

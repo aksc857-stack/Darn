@@ -99,11 +99,7 @@ pub fn install() {
         Err(e) => tracing::warn!("panels: there are none: {e}"),
     }
     let begins = std::env::var("DARNER_PERF_OVERLAY").unwrap_or_default();
-    let figures = match begins.trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "off" => 0,
-        "mini" | "small" | "simple" => 1,
-        _ => 2,
-    };
+    let figures = overlay::size_named(&begins);
     FIGURES.store(figures, Relaxed);
     if figures > 0 || rows::limits() || rows::fps_line() || notice::waits() {
         tell(Event::Changed);
@@ -155,7 +151,7 @@ pub(crate) fn page_changed() {
 }
 
 fn more_figures() {
-    FIGURES.store((FIGURES.load(Relaxed) + 1) % 3, Relaxed);
+    FIGURES.store(overlay::next_size(FIGURES.load(Relaxed)), Relaxed);
     tell(Event::Changed);
 }
 
@@ -504,18 +500,18 @@ impl Panels {
         if !limits {
             self.painted[3] = None;
         }
-        if figures != 2 && !limits {
+        if figures < overlay::MEDIUM && !limits {
             self.load = None;
         }
         if figures == 0 && !limits && !rate {
             self.next = None;
         } else if figures_due {
             self.next = Some(now + Self::FIGURES);
-            let all = figures == 2;
+            let more = figures >= overlay::MEDIUM;
             let mut numbers = Figures::of_frames(&render::frames::last_minute());
             numbers.shown = render::frames::with_generated();
             numbers.less = render::streamline::less();
-            if all || limits {
+            if more || limits {
                 self.load.get_or_insert_with(Load::default).fill(&mut numbers, now);
             }
             if let Some(line) = &mut self.rate {
@@ -524,8 +520,8 @@ impl Panels {
             let [place, other] = if settings::panel_left() { [Place::Left, Place::Right] } else { [Place::Right, Place::Left] };
             if figures > 0 {
                 // (The plain panel stands in where Darner's cannot be painted.)
-                let own = self.overlay.pane(&numbers, all, picture, now);
-                self.painted[1] = own.or_else(|| self.paint(&numbers.page(all), settings::panel_scale(), place));
+                let own = self.overlay.pane(&numbers, figures, picture, now);
+                self.painted[1] = own.or_else(|| self.paint(&numbers.page(more), settings::panel_scale(), place));
             }
             if limits {
                 self.painted[3] = self.paint(&limits::page(&numbers, &limits::Also::now()), settings::panel_scale(), other);

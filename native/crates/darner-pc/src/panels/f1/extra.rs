@@ -422,14 +422,14 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "perf_overlay",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium"), ("large", "look.perf.large")],
         first: Some("DARNER_PERF_OVERLAY"),
     },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("DARNER_NO_ADVISOR") },
     Start {
         key: "panel_shown",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium"), ("large", "look.perf.large")],
         first: None,
     },
     Start {
@@ -452,13 +452,13 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "panel_opacity",
         store: Store::Menu,
-        values: &[("50", "50%"), ("0", "0%"), ("25", "25%"), ("75", "75%"), ("100", "100%")],
+        values: &[("75", "75%"), ("0", "0%"), ("25", "25%"), ("50", "50%"), ("100", "100%")],
         first: Some("DARNER_PANEL_OPACITY"),
     },
     Start {
         key: "panel_color",
         store: Store::Menu,
-        values: &[("black", "look.color.black"), ("plum", "look.color.plum"), ("graphite", "look.color.graphite"), ("navy", "look.color.navy"), ("petrol", "look.color.petrol"), ("forest", "look.color.forest"), ("wine", "look.color.wine"), ("violet", "look.color.violet"), ("brown", "look.color.brown"), ("midnight", "look.color.midnight")],
+        values: &[("darner", "Darner"), ("black", "look.color.black"), ("plum", "look.color.plum"), ("graphite", "look.color.graphite"), ("navy", "look.color.navy"), ("petrol", "look.color.petrol"), ("forest", "look.color.forest"), ("wine", "look.color.wine"), ("violet", "look.color.violet"), ("brown", "look.color.brown"), ("midnight", "look.color.midnight")],
         first: Some("DARNER_PANEL_COLOR"),
     },
     Start { key: "panel_small_detail", store: Store::Menu, values: ON_OFF, first: Some("DARNER_PANEL_SMALL_DETAIL") },
@@ -647,7 +647,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "stats_see",
         store: Store::Menu,
-        values: &[("", "look.stats_see.default"), ("25", "25%"), ("50", "50%"), ("75", "75%"), ("100", "100%")],
+        values: &[("", "look.stats_see.default"), ("0", "0%"), ("25", "25%"), ("50", "50%"), ("75", "75%"), ("100", "100%")],
         first: Some("DARNER_PANEL_SEE"),
     },
     Start { key: "stats_fps", store: Store::Menu, values: SHOWN_HIDDEN, first: Some("DARNER_PANEL_FPS") },

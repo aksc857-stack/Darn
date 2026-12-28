@@ -980,18 +980,19 @@ the program has in it and writes beside itself. `DARNER_DLSS5_DIRECT=0` leaves t
 
 ### Panels
 
-`src/panels/`: how the game runs, in a corner of the picture (F9: how fast, all of it, off), what limits it and what helps (F2), and the player's settings (F1, or F10). Nothing of a panel is
-`src/panels/`: how the game runs, in a corner of the picture (F3: all of it or nothing; F9: one line, all of it, off), and the player's settings (F1, or F10). Nothing of a panel is
+`src/panels/`: how the game runs, in a corner of the picture (F9: how fast, what one looks at most, all of it, off), what limits it and what helps (F2), and the player's settings (F1, or F10). Nothing of a panel is
+`src/panels/`: how the game runs, in a corner of the picture (F3: all of it or nothing; F9: one line, what one looks at most, all of it, off), and the player's settings (F1, or F10). Nothing of a panel is
 drawn by the card but the panel itself: a thread of ours works out what it says (`page.rs`), Windows' own drawing makes a picture of it in ordinary
 memory (`paint.rs`), and the present lays that over the frame, texel for texel, from memory the card reads directly. A panel is painted anew when
 something on it changes, the figures twice a second at most. While none is open, that is a look at one number a frame, and the thread sleeps.
 
-The figures look as Darner's do (`panels/overlay/`). They come from the frames' times, from `render/figures.rs` (what the renderer counts, the card's
-memory by what it is for, what the picture is made with) and from Windows. The bar "HELD UP" is what `render/slow.rs` notes, for each frame and all threads
+Every size of the figures, and the frame rate at the top (F4), is drawn with the canvas, letters and colours of the menu (`panels/overlay/draw.rs` on
+`f1/overlay/dfont.rs`), on a ground one sees through. They come from the frames' times, from `render/figures.rs` (what the renderer counts, the card's
+memory by what it is for, what the picture is made with) and from Windows. The bar "Held up" is what `render/slow.rs` notes, for each frame and all threads
 together, so it is no part of the frame's time as Darner's bar of phases is. Not shown, since nothing here knows it: the milliseconds the card was busy,
 what a frame copied, the card's temperature. `DARNER_PANEL_CORNER` (`top-left`, `top-right`, `bottom-left`, `bottom-right`; else `panel_side`),
-`DARNER_PANEL_OPACITY` and `DARNER_PANEL_COLOR` (the one line's shade), `DARNER_PANEL_SMALL_DETAIL=0` (only how fast), `DARNER_PANEL_SEE` (percent one sees through
-the whole one's ground), `DARNER_UI_PCT` (its scale), and `DARNER_PANEL_<part>=0` for `FPS`, `GAME`, `PICTURE`, `GPU`, `MEMORY`, `CPU`, `SPECS`, `GRAPHS`
+`DARNER_PANEL_OPACITY` and `DARNER_PANEL_COLOR` (the ground), `DARNER_PANEL_SMALL_DETAIL=0` (only how fast), `DARNER_PANEL_SEE` (percent one sees through
+the whole one's ground, if not as much as through the others), `DARNER_UI_PCT` (its scale), and `DARNER_PANEL_<part>=0` for `FPS`, `GAME`, `PICTURE`, `GPU`, `MEMORY`, `CPU`, `SPECS`, `GRAPHS`
 (`COST=1`: what the panel costs) are Darner's options; `overlay::set` changes them while the game runs, by the names in Darner's menu.
 
 The keys come from the window (`panels::message`, before the input side sees them), pads are read by the thread while the menu is open, and the game

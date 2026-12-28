@@ -386,7 +386,7 @@ Darner reads controllers one of two ways, and `play.log` says which (`host pads:
 | **F6** | With mouse and keyboard: captures or releases the mouse. |
 | **F7** | First / third person (also Create + touchpad click). F1 > Controls > `F7 changes the view` Off leaves the key alone. Game build b99f876b only. |
 | **F8** | With mouse and keyboard: vehicle camera auto-center on or off. |
-| **F9** | Cycles the performance panel: small, medium, off. In the Darner layout with mouse and keyboard on, F9 captures or releases the mouse instead. |
+| **F9** | Cycles the performance panel: small, medium, large, off. In the Darner layout with mouse and keyboard on, F9 captures or releases the mouse instead. |
 
 Esc, F1, F3, F7, F10 and F11 are Darner's own: they cannot be given to a trainer option.
 

@@ -341,6 +341,7 @@
         "look.pause_idle.300": "AFTER 5 MIN",
         "look.pause_idle.60": "AFTER 1 MIN",
         "look.pending_restart": "Some changes apply when the game restarts.",
+        "look.perf.large": "Large",
         "look.perf.medium": "Medium",
         "look.perf.small": "Small",
         "look.preload.about": "Closes the game, makes every shader ahead, then starts the game again. Takes a while, maybe a long time, depending on hardware. Progress not saved is lost.",

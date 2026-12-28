@@ -371,6 +371,7 @@
         "look.pause_idle.300": "5 DK SONRA",
         "look.pause_idle.60": "1 DK SONRA",
         "look.pending_restart": "Bazı değişiklikler oyun yeniden başlatıldığında uygulanır.",
+        "look.perf.large": "Büyük",
         "look.perf.medium": "Orta",
         "look.perf.small": "Küçük",
         "look.preload.about": "Oyunu kapatır, tüm gölgelendiricileri önceden oluşturur, sonra oyunu yeniden başlatır. Donanıma bağlı olarak biraz, belki uzun sürer. Kaydedilmemiş ilerleme kaybolur.",

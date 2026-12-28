@@ -19,7 +19,7 @@ struct Fixed {
 fn fixed() -> &'static Fixed {
     static FIXED: OnceLock<Fixed> = OnceLock::new();
     FIXED.get_or_init(|| Fixed {
-        processor: registry_text("ProcessorNameString").map_or("UNKNOWN".into(), |name| processor(&name)),
+        processor: registry_text("ProcessorNameString").map_or("unknown".into(), |name| processor(&name)),
         megahertz: registry_number("~MHz").unwrap_or(0),
         threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
         memory: firmware().and_then(|tables| sticks(tables.get(8..)?)),
@@ -30,20 +30,20 @@ fn fixed() -> &'static Fixed {
 pub(super) fn line() -> String {
     let fixed = fixed();
     let memory = fixed.memory.map_or(String::new(), |(fast, sticks)| format!(" ({sticks} sticks, {fast} MT/s)"));
-    format!("{}, {} threads, {} MHz{memory}", fixed.processor, fixed.threads, fixed.megahertz)
+    format!("{}, {} threads, {} MHz{memory}", fixed.processor.to_uppercase(), fixed.threads, fixed.megahertz)
 }
 
 /// A processor's name without the words that every one has.
 fn processor(name: &str) -> String {
-    let mut name = name.to_ascii_uppercase();
-    for word in ["(R)", "(TM)", " CPU", " PROCESSOR", " WITH RADEON GRAPHICS", " W/ RADEON GRAPHICS"] {
+    let mut name = name.to_owned();
+    for word in ["(R)", "(TM)", " CPU", " Processor", " with Radeon Graphics", " w/ Radeon Graphics"] {
         name = name.replace(word, "");
     }
     plain(name.split(" @ ").next().unwrap_or_default())
 }
 
 fn card(name: &str) -> String {
-    plain(&["NVIDIA ", "AMD ", "(R)", "(TM)"].iter().fold(name.to_ascii_uppercase(), |name, word| name.replace(word, "")))
+    plain(&["NVIDIA ", "AMD ", "(R)", "(TM)"].iter().fold(name.to_owned(), |name, word| name.replace(word, "")))
 }
 
 fn plain(name: &str) -> String {
@@ -139,15 +139,15 @@ pub(super) fn lines(memory: u64) -> Vec<String> {
     let (f, gigabytes) = (fixed(), |bytes: u64| bytes as f64 / f64::from(1 << 30));
     let clock = match (performance(), f64::from(f.megahertz) / 1000.0) {
         (_, 0.0) => String::new(),
-        (Some(percent), usual) => format!("{:.2} GHZ  ", usual * percent / 100.0),
-        (None, usual) => format!("BASE {usual:.2} GHZ  "),
+        (Some(percent), usual) => format!("{:.2} GHz  ", usual * percent / 100.0),
+        (None, usual) => format!("base {usual:.2} GHz  "),
     };
     let sticks = match f.memory {
-        Some((0, n)) => format!("  {n} STICKS"),
-        Some((fast, n)) => format!("  {fast} MT/S  {n} STICKS"),
+        Some((0, n)) => format!("  {n} sticks"),
+        Some((fast, n)) => format!("  {fast} MT/s  {n} sticks"),
         None => String::new(),
     };
-    let mut lines = vec![format!("CPU {}", f.processor), format!("CPU {clock}{} THREADS", f.threads), format!("RAM {:.0} GB{sticks}", gigabytes(memory))];
+    let mut lines = vec![format!("CPU {}", f.processor), format!("CPU {clock}{} threads", f.threads), format!("RAM {:.0} GB{sticks}", gigabytes(memory))];
     lines.extend(render::card_name().map(|name| format!("GPU {}  {:.0} GB", card(&name), gigabytes(render::card_memory()))));
     lines
 }
@@ -158,9 +158,9 @@ mod tests {
 
     #[test]
     fn names_are_short() {
-        assert_eq!(processor("AMD Ryzen 7 7800X3D 8-Core Processor           "), "AMD RYZEN 7 7800X3D 8-CORE");
-        assert_eq!(processor("Intel(R) Core(TM) i9-14900K CPU @ 3.20GHz"), "INTEL CORE I9-14900K");
-        assert_eq!(card("NVIDIA GeForce RTX 5090 [x]"), "GEFORCE RTX 5090 X");
+        assert_eq!(processor("AMD Ryzen 7 7800X3D 8-Core Processor           "), "AMD Ryzen 7 7800X3D 8-Core");
+        assert_eq!(processor("Intel(R) Core(TM) i9-14900K CPU @ 3.20GHz"), "Intel Core i9-14900K");
+        assert_eq!(card("NVIDIA GeForce RTX 5090 [x]"), "GeForce RTX 5090 x");
     }
 
     #[test]

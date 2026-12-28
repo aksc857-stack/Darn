@@ -370,6 +370,7 @@
         "look.pause_idle.300": "Após 5 min",
         "look.pause_idle.60": "Após 1 min",
         "look.pending_restart": "Algumas mudanças exigem reiniciar o jogo.",
+        "look.perf.large": "Grande",
         "look.perf.medium": "Médio",
         "look.perf.small": "Pequeno",
         "look.preload.about": "Fecha o jogo, compila todos os shaders de uma vez e abre o jogo de novo. Pode demorar bastante dependendo da CPU. O progresso não salvo será perdido.",
