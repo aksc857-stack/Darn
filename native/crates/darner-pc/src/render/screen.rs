@@ -106,6 +106,8 @@ struct State {
     shown: u64,
     covered: u64,
     microseconds: u64,
+    /// Since when this picture is handed over, until that is noted ([`State::held`]).
+    began: Option<Instant>,
     whys: BTreeMap<String, u64>,
 }
 
@@ -140,6 +142,7 @@ impl Screen {
             shown: 0,
             covered: 0,
             microseconds: 0,
+            began: None,
             whys: BTreeMap::new(),
         }))))
     }
@@ -155,11 +158,12 @@ impl Screen {
         if s.lost || count == 0 || first.is_null() {
             return;
         }
+        s.began = Some(began);
         // SAFETY: the caller's.
         let done = s.show(unsafe { std::slice::from_raw_parts(first, count as usize) });
         s.has_pacer(&self.0);
         s.microseconds += began.elapsed().as_micros() as u64;
-        slow::spent(On::Screen, began.elapsed());
+        s.held();
         if let Err(why) = done {
             super::neural::not_run();
             ends_if_gone(&s.device, &why);
@@ -299,6 +303,7 @@ impl State {
         if !through && !intels && self.generates(&engines, self.shots.wants(frame))? {
             self.shown += 1;
             self.covered += u64::from(over.is_some());
+            self.held();
             frames::shown();
             return Ok(());
         }
@@ -431,12 +436,21 @@ impl State {
         (0..between).for_each(|_| frames::given(true));
         frames::given(false);
         self.shown += 1;
+        self.held();
         frames::shown();
         Ok(())
     }
 }
 
 impl State {
+    /// Notes how long the picture took to hand over, once for each. (Before the frame counts as shown: a present that stood still for 100 ms was the next
+    /// frame's otherwise, and the one it held up had that time as unexplained.)
+    fn held(&mut self) {
+        if let Some(began) = self.began.take() {
+            slow::spent(On::Screen, began.elapsed());
+        }
+    }
+
     /// Until the card is through with all of ours.
     fn settle(&mut self) -> Result<(), String> {
         self.air.settle(&self.queue)?;
