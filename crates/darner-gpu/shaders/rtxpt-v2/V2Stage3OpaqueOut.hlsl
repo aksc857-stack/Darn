@@ -138,9 +138,23 @@ inline float Stage3TraceSpecHitT(float3 posW, float3 N, float distLen, float3 ra
                 rq.CandidateInstanceContributionToHitGroupIndex(),
                 rq.CandidateGeometryIndex());
             uint w0 = t_RageRouting.Load(cRoute * 116u);
-            // Skip invisible MLO portals (0x1000) and shadow-only cards (0x0A00)
+            // Skip invisible MLO portals (0x1000) and shadow-only cards (0x0A00), and alpha-test
+            // cutout foliage/fences so reflection `hitT` rays don't stop on transparent quad edges!
             if ((w0 & 0x1A00u) == 0u)
-                rq.CommitNonOpaqueTriangleHit();
+            {
+                float ct = rq.CandidateTriangleRayT();
+                float3 cPos = rray.Origin + R * ct;
+                if (RageAlphaTestCore(
+                    rq.CandidateInstanceID(),
+                    rq.CandidateInstanceContributionToHitGroupIndex(),
+                    rq.CandidateGeometryIndex(),
+                    rq.CandidatePrimitiveIndex(),
+                    rq.CandidateTriangleBarycentrics(),
+                    1.0f, false, false, cPos, false, ct >= 40.0f, false))
+                {
+                    rq.CommitNonOpaqueTriangleHit();
+                }
+            }
         }
     }
     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)

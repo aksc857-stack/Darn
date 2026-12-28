@@ -1552,8 +1552,16 @@ inline void TraceWaterRadianceSample(
             }
             else if (giCrossedPortal && Bridge::HasEnvMap())
             {
+                // BUG-29: Clamp isolated 1-bounce indoor window-portal sky escapes relative to
+                // scene exposure so dark undersides (e.g. terrarium glass under blue box) never
+                // receive 50x bright cyan speckles on rare rays escaping through a window portal!
                 float3 gt = t_CloudShadowParams[6].yzw;
-                giRad = env.Eval(giDir, 3.0f) * (any(gt > 1e-4f) ? gt : float3(1.0f, 1.0f, 1.0f));
+                float3 pSky = env.Eval(giDir, 3.0f) * (any(gt > 1e-4f) ? gt : float3(1.0f, 1.0f, 1.0f));
+                float pSkyCap = max(g_Const.ptConsts.preExposedGrayLuminance * 6.0f, 1.5f);
+                float pSkyLum = dot(pSky, float3(0.2126f, 0.7152f, 0.0722f));
+                if (pSkyLum > pSkyCap)
+                    pSky *= pSkyCap / pSkyLum;
+                giRad = pSky;
             }
             reflRad += hitDiffAlb * giRad * (1.0f - sharcBlend);
         }
@@ -2696,9 +2704,10 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex
     // has stencil bit 3 = 1, and an exterior roof eave hangs right above the door frame!).
     bool glassInMlo = GlassFrontSideIsInsideMlo(glassPosW, V, gs_GlassTileCamInMlo != 0u);
     float glassIntW = glassInMlo ? 1.0f : 0.0f;
-    // Stabilize rough/frosted glass with 4 stratified R2 samples using a low-discrepancy temporal
-    // Golden-Ratio sequence so DLSS-RR + our glass temporal EMA converge smoothly over frames.
-    uint spp = isRefMode ? 16u : ((glassRough > 0.06f) ? 4u : 1u);
+    // BUG-29: Use 4 stratified R2 samples on rough glass AND smooth indoor glass (`glassInMlo`,
+    // e.g. terrarium & round glass dining table — tiny screen fraction, ~0.25 ms total) so
+    // indoor Bounce-2 indirect GI reflections are whisper-smooth with zero cyan/ceiling speckles!
+    uint spp = isRefMode ? 16u : ((glassRough > 0.06f || glassInMlo) ? 4u : 1u);
     uint frameIdx = g_Const.ptConsts.frameIndex;
     float baseU1 = frac(WaterHash01(px, 97532u) + float(frameIdx & 31u) * 0.754877666f);
     float baseU2 = frac(WaterHash01(px, 97533u) + float(frameIdx & 31u) * 0.569840291f);
@@ -2767,16 +2776,16 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex
                     float3 prevRad = max(prevHist.rgb * expRatio, 0.0f.xxx);
                     float prevLum = dot(prevRad, float3(0.2126f, 0.7152f, 0.0722f));
                     float curLum = dot(sampleRad, float3(0.2126f, 0.7152f, 0.0722f));
-                    float softCap = max(prevLum * 6.0f + 0.5f, 8.0f);
+                    // BUG-29: Tighten EMA firefly clamp (removed 8.0 floor that let 50x cyan speckles
+                    // through onto dark indoor glass reflections!).
+                    float softCap = max(prevLum * 3.5f + 0.15f, 1.2f);
                     if (curLum > softCap)
                         sampleRad *= softCap / max(curLum, 1e-5f);
                     float2 pxMove = abs(prevUv * g_Const.view.viewportSize - (float2(px) + 0.5f.xx));
                     bool moving = (pxMove.x + pxMove.y) > 0.35f;
-                    // On smooth moving glass, let DLSS-RR (which has exact virtual `SpecularMvec`)
-                    // own temporal accumulation so reflections stay razor-crisp with zero trailing!
                     float alpha = (glassRough > 0.06f)
-                        ? (moving ? 0.50f : 0.12f)
-                        : (moving ? 0.85f : 0.22f);
+                        ? (moving ? 0.45f : 0.12f)
+                        : (moving ? 0.50f : 0.16f);
                     sampleRad = lerp(prevRad, sampleRad, alpha);
                 }
             }

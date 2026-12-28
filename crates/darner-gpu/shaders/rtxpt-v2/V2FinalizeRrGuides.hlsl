@@ -263,15 +263,11 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         float glassRoughRaw = float((glassWord.x >> 24u) & 31u) * (1.0f / 31.0f);
         float glassRough = clamp(glassRoughRaw, 0.02f, 1.0f);
 
-        // Distinguish three coplanar (`gd == od`) forward-glass cases cleanly:
-        //   1. Smooth coherent tabletop glass (e.g. nightstand glass sheet, `glassRoughRaw == 0`,
-        //      neighbor glass normals coherent `dot > 0.98`, wood underneath `stage3NR.w < 0.70`):
-        //      keep crisp smooth glass roughness & `glassSpecHitT` so DLSS-RR preserves sharp contact highlights!
-        //   2. 2x2 screen-space dithered/mesh normal checkerboard (e.g. wire wastebasket, `dot < 0.98`)
-        //      OR frosted coplanar window (`stage3NR.w > 0.35`): preserve Stage-3 roughness AND Stage-3
-        //      normal (`outGlassNorm = stage3NR.xyz`) so DLSS-RR never sharpens a 2x2 raster grid!
+        // BUG-24 + BUG-25: Tighten `isCoplanar` to genuinely coplanar overlays (`0.3%` depth = 3 cm at 10 m,
+        // NOT `1.5%` = 15-45 cm which misclassified building windows, car windows, and car headlight lenses
+        // as matte `isFrostedCoplanar`, killing virtual `SpecMV` & oscillating across fluted lenses!).
         float4 stage3NR = u_RRNormalsAndRoughness[px];
-        bool isCoplanar = (hwDepth > 0.0f) && (abs(glassDepth - hwDepth) < hwDepth * 0.015f);
+        bool isCoplanar = (hwDepth > 0.0f) && (abs(glassDepth - hwDepth) < hwDepth * 0.003f);
         bool glassNormCoherent = true;
         if (isCoplanar)
         {
@@ -303,8 +299,8 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
                     glassNormCoherent = false;
             }
         }
-        bool isSmoothCoplanarTabletop = isCoplanar && glassNormCoherent && (glassRoughRaw <= 0.01f) && (stage3NR.w < 0.70f);
-        bool isFrostedCoplanar = isCoplanar && (stage3NR.w > 0.35f) && !isSmoothCoplanarTabletop;
+        bool isDitheredMesh = isCoplanar && !glassNormCoherent && (stage3NR.w > 0.50f);
+        bool isFrostedCoplanar = isCoplanar && (glassRoughRaw >= 0.35f || isDitheredMesh);
         if (isFrostedCoplanar)
             glassRough = max(glassRough, saturate(stage3NR.w));
         float3 outGlassNorm = (isFrostedCoplanar && dot(stage3NR.xyz, stage3NR.xyz) > 1e-6f)
@@ -312,11 +308,11 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
             : glassNorm;
 
         float nDotV = saturate(dot(glassNorm, -camRay.dir));
-        // Match Stock `dlss/rr/glass.rs:214-222`: zero non-frosted glass smudge roughness (`<= 0.45`)
-        // in the DLSS-RR normal/roughness guide so smudges (on `DLSS.TransparencyLayer`) never blur
-        // mirror reflections, and keep `specGuide >= 0.25 * (1 - frosted)` for crisp SpecularMvec tracking.
+        // BUG-24 + BUG-29: Match Native Stock `rr_glass.hlsl:143` (do NOT zero `rrGlassRough = 0.0f`
+        // without `DLSS.TransparencyLayer` — `0.0f` disables DLSS-RR spatial denoising on smooth glass,
+        // causing raw speckles on terrariums, glass tables, and car headlights!). Keep `>= 0.045f`.
         float glassFrosted = smoothstep(0.45f, 0.75f, glassRough);
-        float rrGlassRough = isFrostedCoplanar ? glassRough : (glassRough * glassFrosted);
+        float rrGlassRough = isFrostedCoplanar ? glassRough : max(glassRough, 0.045f);
         float3 specGuide = FinalizeEnvBRDF(0.04f.xxx, rrGlassRough * rrGlassRough, nDotV);
         float glassSpecFloor = 0.25f * (1.0f - glassFrosted);
         specGuide = max(specGuide, glassSpecFloor.xxx);
@@ -327,15 +323,30 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         float reflWeight = smoothstep(0.65f, 0.45f, glassRough);
         // On frosted windows (`reflWeight <= 1e-3`, e.g. kitchen/bathroom `rough = 0.835`) with
         // opaque geometry behind the pane (`hwDepth > 0`), keep `glassSpecMv = rawTitleMv` so
-        // `primary_motion`, `u_Depth = hwDepth`, and `SpecularMvec` all agree during live camera pans
-        // (eliminating the 4x pane-vs-wall MV mismatch that caused frosted-window pan boiling!).
+        // `primary_motion`, `u_Depth = hwDepth`, and `SpecularMvec` all agree during live camera pans.
         if ((reflWeight > 1e-3f || !(hwDepth > 0.0f)) && FinalizeReconstructDist(px, glassDepth, glassDist))
         {
             float3 glassPanePos = camRay.origin + camRay.dir * glassDist;
             float2 glassPaneMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(glassPanePos, glassPanePos).xy, invMvScale);
+            // BUG-24: Moving car windows carry vehicle object velocity! When opaque cabin geometry
+            // sits close behind the glass (`< 2.5 m`), `rawTitleMv - behindCamMv` is identically 0
+            // on static buildings/tables and equals the exact vehicle pixel velocity on moving cars!
+            float2 vehObjVel = float2(0.0f, 0.0f);
+            float behindDist = 0.0f;
+            if (hwDepth > 0.0f && FinalizeReconstructDist(px, hwDepth, behindDist) && abs(behindDist - glassDist) < 2.5f)
+            {
+                float3 behindPos = camRay.origin + camRay.dir * behindDist;
+                float2 behindCamMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(behindPos, behindPos).xy, invMvScale);
+                float2 dVel = rawTitleMv - behindCamMv;
+                if (all(isfinite(dVel)) && dot(dVel, dVel) < 4.0f)
+                    vehObjVel = dVel;
+            }
+            glassPaneMv += vehObjVel;
             glassSpecMv = (hwDepth > 0.0f) ? lerp(rawTitleMv, glassPaneMv, reflWeight) : glassPaneMv;
-            // Depth-aware 3x3 filter of `glass_hit_t` (`t_RageGlassTrans[q].r`) with Stock sky-hit majority vote.
+            // BUG-24: Normal-gated + grazing-aware 3x3 filter of `glass_hit_t` (`t_RageGlassTrans[q].r`)
+            // so curved car windshields and grazing building windows keep exact virtual parallax!
             int2 gMaxPx = int2((int)g_Const.ptConsts.imageWidth - 1, (int)g_Const.ptConsts.imageHeight - 1);
+            float gDepthTol = glassDepth * (0.02f / max(nDotV, 0.15f));
             float ghSum = 0.0f;
             float ghW = 0.0f;
             float gFarW = 0.0f;
@@ -348,8 +359,20 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
                     int2 gq = clamp(int2(px) + int2(gdx, gdy), int2(0, 0), gMaxPx);
                     uint2 gwq = t_RageGlassLayer[gq];
                     float gdq = asfloat(gwq.y);
-                    if ((gwq.x & 0xFFFFFFu) == 0u || !(gdq > 0.0f) || abs(gdq - glassDepth) > glassDepth * 0.03f)
+                    uint gpq = gwq.x & 0xFFFFFFu;
+                    if (gpq == 0u || !(gdq > 0.0f) || abs(gdq - glassDepth) > gDepthTol)
                         continue;
+                    if (gdx != 0 || gdy != 0)
+                    {
+                        float2 eq = float2((float)(gpq & 0xFFFu), (float)((gpq >> 12u) & 0xFFFu)) * (1.0f / 2047.5f) - 1.0f;
+                        float3 nq = float3(eq, 1.0f - abs(eq.x) - abs(eq.y));
+                        float tq = saturate(-nq.z);
+                        nq.x -= nq.x >= 0.0f ? tq : -tq;
+                        nq.y -= nq.y >= 0.0f ? tq : -tq;
+                        float lq = dot(nq, nq);
+                        if (lq > 1e-8f && dot(glassNorm, nq * rsqrt(lq)) < 0.90f)
+                            continue;
+                    }
                     float hq = t_RageGlassTrans[gq].r;
                     float w = (gdx == 0 && gdy == 0) ? 2.0f : 1.0f;
                     if (isfinite(hq) && hq > 1e-3f && hq < 65000.0f)
@@ -369,7 +392,8 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
                 glassSpecHitT = gh;
                 float3 virtualPos = camRay.origin + camRay.dir * (glassDist + gh);
                 float2 virtMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(virtualPos, virtualPos).xy, invMvScale);
-                glassSpecMv = lerp(glassPaneMv, virtMv, reflWeight);
+                float vehObjW = saturate(1.0f / (1.0f + gh * 0.25f));
+                glassSpecMv = lerp(glassPaneMv, virtMv + vehObjVel * vehObjW, reflWeight);
             }
             else if (reflWeight > 1e-3f && isfinite(gh) && gh >= 65000.0f)
             {
@@ -380,15 +404,19 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
 
         // Match Stock `dlss/rr/glass.rs`: NEVER overwrite `DLSS.Input.Depth` (`u_Depth`) with
         // `glassDepth` when opaque geometry sits behind the glass (`hwDepth > 0`), because
-        // `primary_motion` carries the behind-glass motion at `hwDepth`! Overwriting `u_Depth` with
-        // `glassDepth` (35 cm closer on the microwave door) causes continuous DLSS-RR disocclusion flicker!
+        // `primary_motion` carries the behind-glass motion at `hwDepth`!
         u_Depth[px] = (hwDepth > 0.0f) ? hwDepth : glassDepth;
-        // NEVER derive `u_RRDiffuseAlbedo` from noisy post-glass `stockCol` when opaque geometry
-        // sits behind the glass; include attenuated behind-glass specular albedo (`* 0.35`) so bare
-        // metallic interiors behind glass (microwave cavity `F0 = 0.506`) do not demodulate by `0.04`!
+        // BUG-24 + BUG-29: Match Stock `rr_glass.hlsl:147-153` (NVIDIA DLSS-RR Guide 3.4.1):
+        // attenuate behind-glass diffuse albedo on glossy reflective panes so DLSS-RR tracks
+        // `SpecularMvec` and denoises reflections cleanly instead of locking onto behind-glass motion!
         if (hwDepth > 0.0f)
         {
-            float3 behindAlb = max(u_RRDiffuseAlbedo[px].rgb + u_RRSpecAlbedo[px].rgb * 0.35f, 0.04f.xxx);
+            float specLumG = dot(specGuide, float3(0.2126f, 0.7152f, 0.0722f));
+            float keepDiff = isFrostedCoplanar
+                ? 1.0f
+                : saturate(1.0f - saturate(specLumG * 2.2f + 0.30f * (1.0f - glassRough)));
+            float3 baseBehind = u_RRDiffuseAlbedo[px].rgb + u_RRSpecAlbedo[px].rgb * (isFrostedCoplanar ? 0.35f : 0.12f);
+            float3 behindAlb = max(baseBehind * keepDiff, 0.04f.xxx);
             u_RRDiffuseAlbedo[px] = float4(behindAlb, 1.0f);
         }
         else

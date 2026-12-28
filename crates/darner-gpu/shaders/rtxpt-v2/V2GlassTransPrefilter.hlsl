@@ -106,8 +106,9 @@ void V2GlassTransPrefilterMipCS(
                 if (isfinite(od0) && isfinite(gd0) && gd0 > 0.0f && od0 > 0.0f && od0 < gd0)
                 {
                     float lum0 = dot(rgb0, float3(0.2126f, 0.7152f, 0.0722f));
-                    if (lum0 > 0.5f)
+                    if (lum0 > 0.25f)
                     {
+                        float3 nbRgbSum = float3(0.0f, 0.0f, 0.0f);
                         float nbSum = 0.0f;
                         float nbCnt = 0.0f;
                         [unroll]
@@ -122,6 +123,7 @@ void V2GlassTransPrefilterMipCS(
                                 if (isfinite(odq) && abs(odq - od0) <= od0 * 0.05f)
                                 {
                                     float3 nrgb = SanitizeRgb(t_SrcColor.Load(int3(nq, 0)).rgb);
+                                    nbRgbSum += nrgb;
                                     nbSum += dot(nrgb, float3(0.2126f, 0.7152f, 0.0722f));
                                     nbCnt += 1.0f;
                                 }
@@ -129,10 +131,14 @@ void V2GlassTransPrefilterMipCS(
                         }
                         if (nbCnt >= 3.0f)
                         {
+                            // BUG-25: Tame raw 1-spp curved-chrome car headlight/taillight reflector
+                            // spikes behind clear lenses (`od0 < gd0`) before Stage-6 refraction!
                             float nbMean = nbSum / nbCnt;
-                            float capLum = max(nbMean * 5.0f + 0.25f, 1.5f);
+                            float capLum = max(nbMean * 2.5f + 0.20f, 0.8f);
                             if (lum0 > capLum)
                                 rgb0 *= capLum / lum0;
+                            else if (lum0 > nbMean * 2.0f + 0.25f)
+                                rgb0 = lerp(rgb0, nbRgbSum / nbCnt, 0.25f);
                         }
                     }
                 }
@@ -147,10 +153,26 @@ void V2GlassTransPrefilterMipCS(
     //      from foreground window frames/utensils that sit in front of `gd`).
     //    - Winsorizes single-pixel 1-spp firefly spikes (`> 4x` box mean) so one random `+279`
     //      Monte Carlo sample never punches a moving blob into Mip 1..5 while panning!
+    // BUG-25: Check if any pixel in this 2x2 center has forward glass so we do NOT mix non-glass
+    // surrounding car-body pixels into a small headlight/taillight housing! Also trim the 2 highest
+    // 1-spp reflector spikes out of 16 and store behind-glass `od` depth for disocclusion rejection.
+    bool centerHasGlass = false;
+    [unroll]
+    for (int cy = 0; cy <= 1; ++cy)
+    {
+        [unroll]
+        for (int cx = 0; cx <= 1; ++cx)
+        {
+            float cgd = abs(t_GlassDepth.Load(int3(clamp(int2(p0Base) + int2(cx, cy), int2(0, 0), maxP0), 0)));
+            if (isfinite(cgd) && cgd > 0.0f)
+                centerHasGlass = true;
+        }
+    }
     float3 sum1 = float3(0.0f, 0.0f, 0.0f);
     float cnt1 = 0.0f;
-    float maxLum1 = 0.0f;
-    float3 maxRgb1 = float3(0.0f, 0.0f, 0.0f);
+    float odSum = 0.0f;
+    float maxLum1 = 0.0f, maxLum2 = 0.0f;
+    float3 maxRgb1 = float3(0.0f, 0.0f, 0.0f), maxRgb2 = float3(0.0f, 0.0f, 0.0f);
     float2 mvSum = float2(0.0f, 0.0f);
     float mvCnt = 0.0f;
     [unroll]
@@ -164,16 +186,22 @@ void V2GlassTransPrefilterMipCS(
             float gd = abs(t_GlassDepth.Load(int3(q, 0)));
             if (!isfinite(od)) od = 0.0f;
             if (!isfinite(gd)) gd = 0.0f;
-            if (gd <= 0.0f || od <= gd * 1.0005f)
+            bool includePx = centerHasGlass ? (gd > 0.0f && od <= gd * 1.0005f) : (gd <= 0.0f || od <= gd * 1.0005f);
+            if (includePx)
             {
                 float3 srgb = SanitizeRgb(t_SrcColor.Load(int3(q, 0)).rgb);
                 float sl = dot(srgb, float3(0.2126f, 0.7152f, 0.0722f));
                 if (sl > maxLum1)
                 {
-                    maxLum1 = sl;
-                    maxRgb1 = srgb;
+                    maxLum2 = maxLum1; maxRgb2 = maxRgb1;
+                    maxLum1 = sl;      maxRgb1 = srgb;
+                }
+                else if (sl > maxLum2)
+                {
+                    maxLum2 = sl; maxRgb2 = srgb;
                 }
                 sum1 += srgb;
+                odSum += od;
                 cnt1 += 1.0f;
                 if (dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1)
                 {
@@ -187,22 +215,22 @@ void V2GlassTransPrefilterMipCS(
             }
         }
     }
-    if (cnt1 >= 4.0f && maxLum1 > 0.5f)
+    if (cnt1 >= 5.0f && maxLum1 > 0.5f)
     {
-        float3 restRgb = max(sum1 - maxRgb1, 0.0f.xxx);
-        float restMeanLum = dot(restRgb, float3(0.2126f, 0.7152f, 0.0722f)) / (cnt1 - 1.0f);
-        float winCap = max(restMeanLum * 4.0f + 0.5f, 4.0f);
-        if (maxLum1 > winCap)
-            sum1 = restRgb + maxRgb1 * (winCap / maxLum1);
+        float3 restRgb = max(sum1 - maxRgb1 - maxRgb2, 0.0f.xxx);
+        float restMeanLum = dot(restRgb, float3(0.2126f, 0.7152f, 0.0722f)) / (cnt1 - 2.0f);
+        float winCap = max(restMeanLum * 3.5f + 0.4f, 3.0f);
+        float3 r1 = (maxLum1 > winCap) ? (maxRgb1 * (winCap / maxLum1)) : maxRgb1;
+        float3 r2 = (maxLum2 > winCap) ? (maxRgb2 * (winCap / maxLum2)) : maxRgb2;
+        sum1 = restRgb + r1 + r2;
     }
 
     float4 v1 = (cnt1 > 0.0f) ? float4(sum1 / cnt1, 1.0f) : float4(0.0f, 0.0f, 0.0f, 0.0f);
-    // 2b. Motion-reprojected temporal EMA stabilization on Mip 1 (inherited by Mip 2..5 & BlurX/Y):
-    //     Reproject using behind-glass pixel-space `mvPx` (averaged over valid behind-glass 2x2
-    //     texels so foreground window mullions never corrupt behind-glass reprojection during pans).
+    float curOd = (cnt1 > 0.0f) ? max(odSum / cnt1, 1e-5f) : 0.0f;
+    // 2b. Motion-reprojected + depth-validated temporal EMA stabilization on Mip 1.
     if (p1.x < mip1W && p1.y < mip1H)
     {
-        if (g_HistValid != 0u && v1.a > 0.5f)
+        if (g_HistValid != 0u && v1.a > 0.5f && curOd > 0.0f)
         {
             float2 mvPx = (mvCnt > 0.0f)
                 ? (mvSum / mvCnt)
@@ -213,7 +241,8 @@ void V2GlassTransPrefilterMipCS(
             if (all(prevUv > 0.001f.xx) && all(prevUv < 0.999f.xx))
             {
                 float4 prev = t_PrevMip1Hist.SampleLevel(s_LinClamp, prevUv, 0.0f);
-                if (prev.a > 0.5f && all(isfinite(prev.rgb)))
+                if (prev.a > 0.0f && isfinite(prev.a) && all(isfinite(prev.rgb))
+                    && abs(prev.a - curOd) <= max(curOd * 0.08f, 1e-4f))
                 {
                     float expRatio = asfloat(g_ExpRatioBits);
                     if (!isfinite(expRatio) || expRatio < 0.05f || expRatio > 20.0f)
@@ -221,7 +250,7 @@ void V2GlassTransPrefilterMipCS(
                     float3 prevRgb = max(prev.rgb * expRatio, 0.0f.xxx);
                     float prevLum = dot(prevRgb, float3(0.2126f, 0.7152f, 0.0722f));
                     float curLum = dot(v1.rgb, float3(0.2126f, 0.7152f, 0.0722f));
-                    float maxAllowed = max(prevLum * 4.5f + 0.4f, 6.0f);
+                    float maxAllowed = max(prevLum * 3.5f + 0.3f, 4.0f);
                     float3 curRgb = (curLum > maxAllowed) ? (v1.rgb * (maxAllowed / curLum)) : v1.rgb;
                     float mvLen = length(mvPx);
                     float alpha = (mvLen > 8.0f) ? 0.14f : 0.08f;
@@ -231,7 +260,7 @@ void V2GlassTransPrefilterMipCS(
         }
         if ((g_Aux & 2u) != 0u)
             u_Mip1[p1] = v1;
-        u_CurrMip1Hist[p1] = v1;
+        u_CurrMip1Hist[p1] = float4(v1.rgb, curOd);
         gs_Mip[gtid.y][gtid.x] = v1;
     }
     else
