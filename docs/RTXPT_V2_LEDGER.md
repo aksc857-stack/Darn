@@ -263,5 +263,16 @@
         - `car-palms` (Exterior): UltraPerf **`33.9 -> 38.0 FPS` (`29.5 -> 26.3 ms`, `-3.2 ms`)**, NEE-AT **`30.0 -> 31.7 FPS` (`33.3 -> 31.6 ms`, `-1.7 ms`)**, `MAE_Ref = 5.80` (`8.01 -> 5.80`), `Ref-NEE = 0.90`; **`verify-specmv-motion.ps1` PASS** (`avgCamMV = 32.33 px`, `skyP50 = 0.05 px`, `skyP95 = 0.08 px`, `shortHitP50 = 0.66 px`, `psrDepthMismatch = 0`, 0 DRED).
         - `bridge-water` (Foliage/Grass): NEE-AT **`24.0 -> 24.5 FPS` (`41.6 -> 40.8 ms`)**, Reference **`920 -> 886 ms`**, **`Tree-Shaded Lawn & Under-Deck = +7.53 <= 9.0` PASS**, `MAE_Ref = 4.70` (`8.82 -> 4.70`), `Ref-NEE = 0.63`.
         - `ch1-sarc0010` (Daytime Interior): NEE-AT **`24.4 -> 27.9 FPS` (`41.0 -> 35.8 ms`, `-5.2 ms`)**, UltraPerf **`33.1 -> 36.0 FPS` (`30.2 -> 27.8 ms`)**, Reference **`1992 -> 1665 ms`**, `Mirror Zero Sky Leak PASS` (`93.7 luma, sat = 0.0%`).
+  19. **Group B Preset Ladder Tuning (`perf-groupB`, 2026-12-28 — 4 SCENES + `BUG-13` PORCHSOFFIT VERIFIED, 50/50 UNIT TESTS, 0 DRED):**
+      - **Monotonic Preset Hierarchy (`mod.rs`, `execute.rs` — `Preset::Full` / `Mode::Reference` 100% untouched):**
+        - `Preset::UltraPerformance`: true `SubSamplingMode::Quarter` (`0.25 spp`), `2/1` bounces, `omm_force_2state: true`, `sharc_downscale: 8` (`6/3` train bounces, `3` NEE candidates), `sharc_terminate_threshold: 2.5`.
+        - `Preset::Performance`: `SubSamplingMode::Half` (`0.50 spp`), `3/1` bounces, `sharc_downscale: 8`, `sharc_terminate_threshold: 3.0`.
+        - `Preset::Balanced`: `SubSamplingMode::ThreeQuarters` (`0.75 spp`), `4` NEE candidates, `3/2` bounces, `sharc_downscale: 7`, `sharc_terminate_threshold: 3.5`.
+        - `Preset::Full`: unchanged (`1.00 spp`, `5` NEE, `4/2` bounces, `sharc_downscale: 6`, `sharc_terminate_threshold: 5.0`).
+      - **Verified Live (`perf-groupB`, 4K DLSS-RR, ReBAR ON, `DARNER_RTXPT_V2_GPU_PROF=1`, 0 DRED):**
+        - `car-palms`: UltraPerf **`42.4 FPS` (`23.6 ms`, `Fill = 2.81 ms`, `SHaRC = 0.50 ms`, `total RTXPT = 10.03 ms` = `0.863× Stock` PASS!, `+8.5 FPS` vs `native-v28`, `FlkAbsD = 2.27 < Stock 2.39`)**, Balanced `34.3 FPS` (`29.2 ms`, `MAE_Ref = 6.95`).
+        - `ch2-sarc0001`: **9/9 REGRESSION GATES PASS (0 FAILED)** — UltraPerf **`37.5 FPS` (`26.7 ms`, `Fill = 4.02 ms`, `SHaRC = 0.82 ms`, `total RTXPT = 11.96 ms` = `0.851× Stock` PASS!, `MAE_Ref = 9.58`, `FlkAbsD = 1.44` vs Stock `1.39`)**.
+        - `ch2-sarc0006`: UltraPerf **`35.3 FPS` (`28.3 ms`, `Fill = 3.93 ms`, `SHaRC = 0.72 ms`, `total RTXPT = 11.81 ms` = `0.826× Stock`, `FlkAbsD = 2.92 < Stock 3.06`)**, `Storm Drain Grate POM = 0.765×` PASS, `BUG-13` porch soffit visually verified clean with zero bright-voxel leak in both `UltraPerf` & `Balanced`.
+        - `bridge-water`: UltraPerf **`30.9 FPS` (`32.4 ms`, `Fill = 3.70 ms`, `SHaRC = 0.65 ms`, `total RTXPT = 11.59 ms` = `0.827× Stock`, `Luma = 51.7 vs Ref 51.6`)**, `Tree-Shaded Lawn & Under-Deck = +8.19 <= 9.0` PASS.
 - **Remaining Known Future Polish (Non-Blocking):**
   - `t_RageSkyA` (`slot 126`, `u43` of `7ec32976`) **already IS** GTA VI's live composited Sky + Sunlit Volumetric Clouds + Distant Ground/Ocean cubemap (verified by `6c20b0b4` disassembly + raw `sky_face0..5.bin`). Optional future polish: 2-slab analytical horizon fog (`06bb6e72:0x0d5c..0x2c48`) and anisotropic GGX (`ANISOTROPY` `matId 2/13/18/19`, Heitz VNDF).

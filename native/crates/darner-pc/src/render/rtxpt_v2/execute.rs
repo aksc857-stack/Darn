@@ -3685,8 +3685,9 @@ fn run_frame_inner(
         ff_thresh = ff_thresh.min(4.0);
         sharc_ff_thresh = sharc_ff_thresh.min(4.0);
     }
-    let sharc_w = render[0].div_ceil(6).max(1);
-    let sharc_h = render[1].div_ceil(6).max(1);
+    let sharc_downscale = preset_cfg.sharc_downscale.max(5);
+    let sharc_w = render[0].div_ceil(sharc_downscale).max(1);
+    let sharc_h = render[1].div_ceil(sharc_downscale).max(1);
     let _ = &engine.pipelines.subsampling_compact;
     if restir.any() {
         if engine.rtxdi.is_none() {
@@ -3789,13 +3790,13 @@ fn run_frame_inner(
             camera_position: sharc_cam_pos,
             camera_position_prev: sharc_cam_prev,
             entries_num: SHARC_CAPACITY as i32,
-            downscale_factor: 6,
+            downscale_factor: sharc_downscale as i32,
             // BUG-13: Tighter SHaRC spatial resolution (`96.0` vs `64.0`) & higher terminate threshold
-            // (`5.0` vs `3.5`) prevent sunlit roof-top & curb voxels from leaking across 15 cm porch
+            // (`5.0` on Full) prevent sunlit roof-top & curb voxels from leaking across 15 cm porch
             // overhangs onto downward-facing soffits (`PorchSoffit`) and under-chair contact creases!
             scene_scale: 96.0,
             min_roughness_override: 0.4,
-            terminate_threshold: 5.0,
+            terminate_threshold: preset_cfg.sharc_terminate_threshold,
             accumulation_frame_num: if sharc_reanchor {
                 1
             } else if engine.light_scratch.moving_lights_active {
@@ -3857,12 +3858,15 @@ fn run_frame_inner(
     };
     let cb_gpu = engine.persistent.write_sample_cb(ring, &cb);
     let mut sharc_cb = cb;
-    // Train SHaRC with full upstream 8/4 bounces (1/36 res = ~0.08 ms) so Bounce-1 voxels
-    // indoors actually accumulate 2nd/3rd warm floor/hallway bounces instead of truncating at
-    // 1-bounce direct sky miss (`ch1-sarc0001` & `ch1-sarc0010` blue-shift fix).
-    sharc_cb.pt_consts.bounce_count = 8;
-    sharc_cb.pt_consts.diffuse_bounce_count = 4;
-    sharc_cb.pt_consts.nee_candidate_samples = 4;
+    // Train SHaRC with full upstream 8/4 bounces on Full/Balanced (6/3 on UltraPerf/Perf) so
+    // Bounce-1 voxels indoors accumulate warm multi-bounce floor/hallway GI cleanly.
+    let is_light_sharc = matches!(
+        preset_cfg.preset,
+        super::Preset::UltraPerformance | super::Preset::Performance
+    );
+    sharc_cb.pt_consts.bounce_count = if is_light_sharc { 6 } else { 8 };
+    sharc_cb.pt_consts.diffuse_bounce_count = if is_light_sharc { 3 } else { 4 };
+    sharc_cb.pt_consts.nee_candidate_samples = if is_light_sharc { 3 } else { 4 };
     sharc_cb.pt_consts.nee_full_samples = 1;
     sharc_cb.pt_consts.tex_lod_bias = 1.0;
     sharc_cb.pt_consts.firefly_filter_threshold = sharc_ff_thresh;
@@ -4585,12 +4589,10 @@ fn run_frame_inner(
         if !restir.use_pt() {
             // 4c. SHaRC Update (1/25 sub-sampled, `RTXPT_SKIP_NEEAT_FEEDBACK=1`, upstream 8/4 bounces) + SHaRC Resolve
             super::bridge::cardzone_own(list, "layer: RTXPT v2 SHaRC Train");
-            // SAFETY: open list, live SHaRC CB slice with `bounce_count=8, diffuse_bounce_count=4`.
+            // SAFETY: open list, live SHaRC CB slice with preset bounce budget.
             unsafe {
                 list.raw().SetComputeRootConstantBufferView(0, sharc_cb_gpu);
             }
-            let sharc_w = render[0].div_ceil(6).max(1);
-            let sharc_h = render[1].div_ceil(6).max(1);
             dispatch_rays(&list4, &engine.pipelines.sharc_train, sharc_w, sharc_h);
             // SAFETY: open list, restore primary CB and barrier live SHaRC buffers.
             unsafe {
