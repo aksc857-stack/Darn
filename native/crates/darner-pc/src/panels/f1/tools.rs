@@ -572,6 +572,34 @@ pub(super) fn bug_bundle(s: &mut State) {
     }
 }
 
+/// The photos taken with the game's phone as files, on a thread of its own; their folder is shown then.
+pub(super) fn phone_photos(s: &mut State) {
+    let work = || {
+        let note = match crate::screenshot::phone_photos() {
+            Ok((folder, done)) => {
+                tracing::info!("settings       menu: the phone's photos: {done:?}");
+                if done.new + done.there == 0 {
+                    t(if done.unread == 0 { "look.phone_photos.none" } else { "look.phone_photos.failed" }).to_owned()
+                } else {
+                    if let Err(e) = std::process::Command::new("explorer.exe").arg(&folder).spawn() {
+                        tracing::warn!("settings       menu: File Explorer did not start ({e})");
+                    }
+                    t("look.phone_photos.done").replace("{new}", &done.new.to_string()).replace("{all}", &(done.new + done.there).to_string())
+                }
+            }
+            Err(e) => {
+                tracing::warn!("settings       menu: the phone's photos were not written ({e})");
+                t("look.phone_photos.failed").to_owned()
+            }
+        };
+        crate::panels::notice(t("look.phone_photos.label"), note.clone());
+        menu_says(&note);
+    };
+    if std::thread::Builder::new().name("darner-photos".to_owned()).spawn(work).is_err() {
+        say(s, t("look.phone_photos.failed"));
+    }
+}
+
 pub(crate) fn menu_says(note: &str) {
     if let Some(s) = super::state().as_mut()
         && super::menu_open()
