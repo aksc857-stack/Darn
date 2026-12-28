@@ -104,7 +104,15 @@ fn decode_sized(source: Source<'_>, side: Option<u32>) -> windows::core::Result<
 mod tests {
     #[test]
     fn the_manifest_has_a_slot_for_every_achievement() {
-        assert_eq!(super::EMBEDDED.len(), super::super::ALL);
+        assert_eq!(super::EMBEDDED.len(), super::super::WORTH.len());
+    }
+
+    #[test]
+    fn what_is_built_in_can_be_read() {
+        let read: Vec<bool> = super::load().iter().map(Option::is_some).collect();
+        for (i, bytes) in super::EMBEDDED.iter().enumerate() {
+            assert!(bytes.is_none() || read[i], "picture {}", i + 1);
+        }
     }
 
     #[test]
