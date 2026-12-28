@@ -278,10 +278,13 @@ fn main() {
         println!("cargo:rerun-if-changed=shaders/vipt_bounce.hlsli");
         println!("cargo:rerun-if-changed=shaders/vipt_frame.hlsli");
         println!("cargo:rerun-if-changed=shaders/vipt_witness.hlsl");
-        for step in ["TRACE", "RESOLVE", "RECORDS", "ALBEDO", "EXPOSURE", "SUN", "SECOND_TRACE", "PROOF_TRACE", "LOCAL_SUN", "CONTROL", "WITNESS"] {
+        println!("cargo:rerun-if-changed=shaders/vipt_sky.hlsli");
+        println!("cargo:rerun-if-changed=shaders/vipt_sky.hlsl");
+        for step in ["SKY_CAPTURE", "TRACE", "RESOLVE", "RECORDS", "ALBEDO", "EXPOSURE", "SUN", "SECOND_TRACE", "PROOF_TRACE", "LOCAL_SUN", "CONTROL", "WITNESS"] {
             let source = match step {
                 "RECORDS" | "ALBEDO" | "EXPOSURE" | "SUN" => capture,
                 "WITNESS" => "shaders/vipt_witness.hlsl",
+                "SKY_CAPTURE" => "shaders/vipt_sky.hlsl",
                 _ => source,
             };
             let output = Path::new(&std::env::var_os("OUT_DIR").unwrap()).join(format!("vipt_{step}.dxil"));

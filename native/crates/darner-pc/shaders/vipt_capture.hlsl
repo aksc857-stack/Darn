@@ -113,6 +113,7 @@ void main(uint id : SV_DispatchThreadID) {
     }
     if (!id) {
         capture.Store4(0, uint4(params.zw, params.x, 0));
+        if (params.y & 128u) capture.Store4(SKY_DATA,0);
         [unroll] for (uint k = 16; k < MEASUREMENTS; k += 16) capture.Store4(k, 0);
     }
     if (params.y & 16u) {

@@ -12,6 +12,8 @@ const EXPOSURE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_EXPOSURE.
 const ALBEDO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_ALBEDO.dxil"));
 const SUN: u64 = 0xa53a_7977_fe76_2268;
 const MAX_RECORDS: u32 = 32768;
+const SKY_CAPTURE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SKY_CAPTURE.dxil"));
+const SKY_BYTES: u64 = 16 + 32 * 32 * 16;
 // 64 header words followed by the two colors of the 25 pixels affected
 // by one diffuse ray. Counters and private materials follow on the GPU.
 const PROOF: usize = 256 + 25 * 32;
@@ -130,6 +132,7 @@ struct Colors {
 }
 
 struct Slot {
+    sky: Option<Kernel>,
     colors: Mutex<Option<Colors>>,
     data: ID3D12Resource,
     gate: ID3D12Resource,
@@ -139,7 +142,7 @@ struct Slot {
 }
 
 impl Slot {
-    fn new(device: &ID3D12Device, kernels: Arc<[Kernel; 3]>, witness: Option<Arc<Witness>>, opaque: bool) -> Result<Self, String> {
+    fn new(device: &ID3D12Device, kernels: Arc<[Kernel; 3]>, witness: Option<Arc<Witness>>, opaque: bool, gi: u32) -> Result<Self, String> {
         // A bounded list of affected pixels only for same-frame depth controls.
         let extra = if witness.as_ref().is_some_and(|w| w.steps > 1) {
             u64::from(MAX_COMPARE) * 16
@@ -147,7 +150,23 @@ impl Slot {
             0
         };
         let records = u64::from(MAX_RECORDS) * if opaque { 16 } else { 1 };
-        let data = rays::own_buffer(device, MEASURED as u64 + records + extra)?;
+        let sky = if opaque && gi >= 2 {
+            match Kernel::new(device, SKY_CAPTURE) {
+                Ok(k) => Some(k),
+                Err(why) => {
+                    tracing::warn!("VIPT sky unavailable: {why}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let tail = if sky.is_some() {
+            u64::from(MAX_COMPARE) * 16 + SKY_BYTES
+        } else {
+            extra
+        };
+        let data = rays::own_buffer(device, MEASURED as u64 + records + tail)?;
         let measurement = if let Some(witness) = witness {
             Some(Measurement {
                 witness,
@@ -181,6 +200,7 @@ impl Slot {
             measurement,
             gate: gate.ok_or("no gate")?,
             kernels,
+            sky,
             built: Mutex::default(),
         })
     }
@@ -391,7 +411,10 @@ impl Hold {
             }
             use std::fmt::Write;
             let mut rows = String::new();
-            for (id, counts) in metrics.chunks_exact(7).enumerate() {
+            if m.witness.gi >= 2 {
+                tracing::info!("VIPT sky frame={} misses/up/added={:?}", self.frame, &metrics[..3]);
+            }
+            for (id, counts) in metrics.chunks_exact(7).enumerate().skip(1) {
                 if counts[0] != 0 || counts[6] != 0 {
                     let _ = write!(rows, " {id}={counts:?}");
                 }
@@ -553,7 +576,7 @@ fn valid_gi(w: &[u32; PROOF / 4], b: &[u32]) -> bool {
     let g = |i: usize| f32::from_bits(b[i]);
     let reached = w[39] & 255;
     if b[31] != w[39] >> 8
-        || b[31] != 1
+        || !matches!(b[31], 1 | 2)
         || b[39] != 1
         || b[27] > 1
         || b[0] < 2
@@ -566,15 +589,23 @@ fn valid_gi(w: &[u32; PROOF / 4], b: &[u32]) -> bool {
     {
         return false;
     }
-    if !matches!(b[1], 67 | 77 | 81 | 122 | 132 | 203 | 236 | 278 | 293 | 331)
-        || b[2] != (0x40000000 | b[1])
-        || b[3] & 65535 >= w[48]
-        || b[3] >> 16 >= w[49]
-    {
+    let dot = (0..3).map(|i| g(32 + i) * g(36 + i)).sum::<f32>();
+    if b[31] == 1 || b[2] & 0x40000000 != 0 {
+        if !matches!(b[1], 67 | 77 | 81 | 122 | 132 | 203 | 236 | 278 | 293 | 331)
+            || b[2] != (0x40000000 | b[1])
+            || b[3] & 65535 >= w[48]
+            || b[3] >> 16 >= w[49]
+        {
+            return false;
+        }
+    } else if !material_ok(b[1], b[2], &b[4..7]) {
         return false;
     }
-    let dot = (0..3).map(|i| g(32 + i) * g(36 + i)).sum::<f32>();
-    if (dot / std::f32::consts::PI - g(11)).abs() > 0.0001 {
+    if b[31] == 2 {
+        if !(g(38) > 0.0 && dot > 0.0 && g(11) == 1.0 && g(23) == 2000.0) {
+            return false;
+        }
+    } else if (dot / std::f32::consts::PI - g(11)).abs() > 0.0001 {
         return false;
     }
     (0..3).all(|i| {
@@ -743,10 +774,10 @@ impl State {
         }
         let opaque = std::env::var_os("DARNER_VIPT_OPAQUE").as_deref() == Some(std::ffi::OsStr::new("1"));
         let steps = continuations(opaque, std::env::var("DARNER_VIPT_BOUNCES").ok().as_deref());
-        let gi = if steps > 0 && std::env::var("DARNER_VIPT_GI").as_deref() == Ok("materials") {
-            1
-        } else {
-            0
+        let gi = match (steps, std::env::var("DARNER_VIPT_GI").as_deref()) {
+            (1.., Ok("materials")) => 1,
+            (1.., Ok("sky")) => 2,
+            _ => 0,
         };
         let witness = std::env::var_os("DARNER_VIPT_WITNESS").filter(|p| !p.is_empty()).map(|file| {
             Arc::new(Witness {
@@ -787,7 +818,7 @@ impl State {
                     Kernel::new(device, EXPOSURE)?,
                 ]),
             };
-            let s = Arc::new(Slot::new(device, kernels, self.witness.clone(), self.opaque)?);
+            let s = Arc::new(Slot::new(device, kernels, self.witness.clone(), self.opaque, self.gi)?);
             self.pool.push(s.clone());
             s
         };
@@ -842,7 +873,7 @@ impl State {
                 (frame >> 32) as u32,
                 u32::from(verify)
                     | if a.wide {
-                        2 | ((self.steps as u32) << 2) | (self.gi << 5)
+                        2 | ((self.steps as u32) << 2) | ((if a.slot.sky.is_none() { self.gi.min(1) } else { self.gi }) << 5)
                     } else {
                         0
                     },
@@ -992,7 +1023,11 @@ impl Recorder {
                 // The low nibble is the byte shift. The other bits describe
                 // the layout of our private output, never the source buffer.
                 let measure = state.witness.is_some();
-                let mode = shift | (u32::from(state.opaque) << 4) | (u32::from(measure) << 5) | (u32::from(state.gi != 0) << 6);
+                let mode = shift
+                    | (u32::from(state.opaque) << 4)
+                    | (u32::from(measure) << 5)
+                    | (u32::from(state.gi != 0) << 6)
+                    | (u32::from(slot.sky.is_some()) << 7);
                 slot.kernels[0].set(list, &slot, [records, mode, frame as u32, (frame >> 32) as u32]);
                 list.SetComputeRootShaderResourceView(2, from);
                 let lanes = if state.opaque { records } else { records.div_ceil(4) };
@@ -1104,6 +1139,27 @@ impl Recorder {
                 list.SetComputeRootDescriptorTable(6, D3D12_GPU_DESCRIPTOR_HANDLE { ptr });
                 list.Dispatch(1, 1, 1);
                 p.sun = true;
+                // Optional, on the very same list. Never invalidate the
+                // sun when the cube or either raw view is unavailable.
+                if let Some(sky) = &p.slot.sky
+                    && let Some((ex, shift, _)) = self.secondary_raw(pipe, stage, 0, 17, 12)
+                    && let Some((frame_data, bias, _)) = self.secondary_raw(pipe, stage, 0, 20, 1836)
+                    && let Some((table, offset)) = view(stage, 0, 90, 5)
+                    && let Some(start) = bound(&self.sets[1], table)
+                    && let Some(i) = pipe.roots(self.ctx).and_then(|roots| roots.table_at(0))
+                    && let cell = self.cell(1, i, 90)
+                    && cell.record != 0
+                    && cell.slot != NULL
+                    && cell.slot != NONE
+                {
+                    let ptr = start + u64::from(offset) * (r.views.card(1).ptr - r.views.card(0).ptr);
+                    self.mark(0x5649_5054_0000_0005, || "VIPT sky".into());
+                    sky.set(list, &p.slot, [shift, bias, frame as u32, (frame >> 32) as u32]);
+                    list.SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE { ptr });
+                    list.SetComputeRootShaderResourceView(3, ex);
+                    list.SetComputeRootShaderResourceView(4, frame_data);
+                    list.Dispatch(1, 1, 1);
+                }
             }
         }
         rays::barrier(list);

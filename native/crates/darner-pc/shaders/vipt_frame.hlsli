@@ -14,6 +14,7 @@ static const uint MATERIAL_IDS = METRICS + 512 * 28;
 // The first segment's unused eight words hold the aggregate counts.
 static const uint COMPARE = PATH + 160;
 static const uint MAX_COMPARE = 8192;
+static const uint SKY_DATA = MATERIAL_IDS + (32768 + MAX_COMPARE) * 16;
 uint compareRow(uint records, uint index) { return MATERIAL_IDS + 16 * (records + index); }
 uint3 packedRGB(float3 a, float3 b) { return f32tof16(a) | (f32tof16(b) << 16); }
 float3 firstRGB(uint3 packed) { return f16tof32(packed & 65535); }

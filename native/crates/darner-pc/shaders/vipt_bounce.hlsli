@@ -80,6 +80,7 @@ Continuation continueDiffuse(uint2 pixel, float3 p, SurfaceHit prev, uint prevMa
     float3 through = prev.reflectance;
 #ifdef PROOF_TRACE
     uint pick = (tick / 240) % 3;
+    float3 beforeSurface = 1;
     uint gi = mode >> 5;
     bool changed = false;
     result.baseline = firstSun;
@@ -97,7 +98,29 @@ Continuation continueDiffuse(uint2 pixel, float3 p, SurfaceHit prev, uint prevMa
         // Never skip an unsupported surface to shade one behind it.
         NearQuery a, b;
         bool second;
-        if (!closest(a,b,o,d,second)) break;
+        if (!closest(a,b,o,d,second)) {
+            [branch] if ((mode >> 5) >= 2u) {
+                float3 sky = viptSkyMiss(o,d);
+                float3 incident = through * sky;
+#ifdef PROOF_TRACE
+                if (!replay) {
+                    uint unused;
+                    snapshot.InterlockedAdd(METRICS,1,unused);
+                    if (d.z > 0) snapshot.InterlockedAdd(METRICS+4,1,unused);
+                    if (any(incident > 0)) snapshot.InterlockedAdd(METRICS+8,1,unused);
+                }
+                if (!step) result.twoHits = result.radiance + incident;
+                if (gi == 2 && any(incident > 0)) {
+                    result.reached = step+2;
+                    result.selectHit = true;
+                    if (replay) recordGI(step+2,prevMaterial,prev.tag,prev.texel,prev.reflectance,prev.sceneIndex,
+                        beforeSurface,1,sky,o,2000,n,prev.record,d);
+                }
+#endif
+                result.radiance += incident;
+            }
+            break;
+        }
 #ifdef PROOF_TRACE
         if (!replay) countPath(at,1);
 #endif
@@ -134,6 +157,7 @@ Continuation continueDiffuse(uint2 pixel, float3 p, SurfaceHit prev, uint prevMa
                     through,c / 3.14159265,energy,q,hit.distance,hit.geometric,hit.record,light);
             }
         }
+        beforeSurface = through;
         if (!changed) result.baseline += term;
         if (replay && !gi) {
             saveSegment(at,step+2,hit,material,p,n,d,q,float3(ndc,z),c,

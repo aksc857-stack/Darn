@@ -139,6 +139,7 @@ bool closest(inout NearQuery a, inout NearQuery b, float3 o, float3 d, out bool 
     return true;
 }
 
+#include "vipt_sky.hlsli"
 #include "vipt_bounce.hlsli"
 
 float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
