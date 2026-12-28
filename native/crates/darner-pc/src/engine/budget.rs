@@ -2,7 +2,7 @@
 //!
 //! It asks for one block, as large as a number it has for each kind of console says, cuts every back buffer out of it, and stops the program unless
 //! less than 2 MiB are left. So the number must fit the output of this run: two pictures of that size, and two for the interface, which has a plane
-//! of its own except at 3840x2160. Wide output keeps a separate plane even when both sizes match.
+//! of its own except at 3840x2160 (there only for Frame Warp: `layered`). Wide output keeps a separate plane even when both sizes match.
 
 /// The default interface size.
 const INTERFACE: (u32, u32) = (3840, 2160);
@@ -103,12 +103,12 @@ pub(crate) fn interface_size(width: u32, height: u32) -> (u32, u32) {
     LAYOUT.get().copied().unwrap_or_else(|| Layout::from_menu(None, None)).plane(width, height)
 }
 
-fn bytes_for(width: u32, height: u32, ui: (u32, u32)) -> Option<u32> {
+fn bytes_for(width: u32, height: u32, ui: (u32, u32), layered: bool) -> Option<u32> {
     if width == 0 || height == 0 {
         return None;
     }
     let picture = |(w, h): (u32, u32)| u64::from(w.div_ceil(SQUARE)) * u64::from(h.div_ceil(SQUARE)) * SQUARE_BYTES;
-    let interface = if (width, height) == INTERFACE { 0 } else { picture(ui) };
+    let interface = if (width, height) == INTERFACE && !layered { 0 } else { picture(ui) };
     u32::try_from((2 * (picture((width, height)) + interface)).next_multiple_of(STEP)).ok()
 }
 
@@ -116,10 +116,10 @@ fn bytes_for(width: u32, height: u32, ui: (u32, u32)) -> Option<u32> {
 ///
 /// # Safety
 /// The program of this build is mapped at `base` and has not made its back buffers yet. (That happens once, after its first settings.)
-pub unsafe fn fit(base: usize, width: u32, height: u32) -> Result<(), String> {
+pub unsafe fn fit(base: usize, width: u32, height: u32, layered: bool) -> Result<(), String> {
     let sites = super::known(super::places()?.capacities.as_ref(), "the back buffers' block")?.backbuffer_budget;
     let ui = interface_size(width, height);
-    let bytes = bytes_for(width, height, ui).ok_or_else(|| format!("no back buffers for an output of {width}x{height}"))?;
+    let bytes = bytes_for(width, height, ui, layered).ok_or_else(|| format!("no back buffers for an output of {width}x{height}"))?;
     if ui != INTERFACE {
         tracing::info!("Ultrawide: planned interface {}x{} for {width}x{height}", ui.0, ui.1);
     }
@@ -136,7 +136,7 @@ pub unsafe fn fit(base: usize, width: u32, height: u32) -> Result<(), String> {
     if u64::from(ui.0) * 9 < u64::from(ui.1) * 16 {
         NARROW.store(u64::from(ui.0) << 32 | u64::from(ui.1), std::sync::atomic::Ordering::Relaxed);
     }
-    tracing::info!("the engine: {} MiB for the back buffers of an output of {width}x{height}", bytes >> 20);
+    tracing::info!("the engine: {} MiB for the back buffers of an output of {width}x{height}{}", bytes >> 20, if layered && (width, height) == INTERFACE { ", its interface beside it" } else { "" });
     Ok(())
 }
 
@@ -145,7 +145,7 @@ mod tests {
     use super::*;
 
     fn bytes(w: u32, h: u32) -> Option<u32> {
-        bytes_for(w, h, INTERFACE)
+        bytes_for(w, h, INTERFACE, false)
     }
 
     fn plane(w: u32, h: u32, mode: Mode) -> (u32, u32) {
@@ -174,7 +174,7 @@ mod tests {
         for (w, h, expected) in [(2560, 1600, (3840, 2400)), (1920, 1200, (3840, 2400)), (1920, 1440, (3840, 2880)), (1280, 1024, (3840, 3072))] {
             assert_eq!(plane(w, h, Mode::Enabled), expected);
             assert!([Mode::Auto, Mode::Disabled].iter().all(|&mode| plane(w, h, mode) == INTERFACE));
-            assert!(bytes_for(w, h, expected) > bytes(w, h));
+            assert!(bytes_for(w, h, expected, false) > bytes(w, h));
         }
         assert_eq!(Layout::from_menu(Some("enabled"), Some("80")).plane(2560, 1600), (4800, 3000));
         assert_eq!(Layout::from_menu(Some("enabled"), Some("120")).plane(2560, 1600), (3200, 2000));
@@ -190,11 +190,21 @@ mod tests {
         for (w, h, expected, mib) in [(5120, 1440, 7680, 188), (3440, 1440, 5160, 128), (2560, 1080, 5120, 108), (3840, 1600, 5184, 136)] {
             let ui = plane(w, h, Mode::Auto);
             assert_eq!(ui, (expected, 2160));
-            assert_eq!(bytes_for(w, h, ui), Some(mib << 20));
+            assert_eq!(bytes_for(w, h, ui, false), Some(mib << 20));
         }
         for (w, h) in [(3840, 2160), (1920, 1080), (1280, 1024)] {
             assert_eq!(plane(w, h, Mode::Auto), INTERFACE);
-            assert_eq!(bytes_for(w, h, plane(w, h, Mode::Auto)), bytes(w, h));
+            assert_eq!(bytes_for(w, h, plane(w, h, Mode::Auto), false), bytes(w, h));
+        }
+    }
+
+    #[test]
+    fn an_interface_beside_a_picture_as_large_takes_as_much_again() {
+        let layered = |w, h| bytes_for(w, h, plane(w, h, Mode::Auto), true);
+        assert_eq!(layered(3840, 2160), Some(0x0800_0000));
+        // Everywhere else it has its room already.
+        for (w, h) in [(2560, 1440), (3440, 1440), (0, 1440)] {
+            assert_eq!(layered(w, h), bytes_for(w, h, plane(w, h, Mode::Auto), false));
         }
     }
 

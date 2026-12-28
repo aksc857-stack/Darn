@@ -1287,7 +1287,7 @@
         "setting.frame_generator.label": "Tipo de geração de quadros",
         "setting.frame_rate.about": "Limite máximo de FPS do jogo.",
         "setting.frame_rate.label": "Limite de FPS",
-        "setting.frame_warp.about": "Reprojeta cada quadro instantes antes de exibir para acompanhar movimentos rápidos do mouse ou analógico, reduzindo a latência visual. Requer GPU RTX, DLSS e o arquivo nvngx_latewarp.dll na pasta dlss\\. Funciona com geração de quadros DLSS do Darner (não com FSR, MVFG, DittoSR ou Streamline).",
+        "setting.frame_warp.about": "Reprojeta cada quadro instantes antes de exibir para acompanhar movimentos rápidos do mouse ou analógico, reduzindo a latência visual. Requer GPU RTX, DLSS e o arquivo nvngx_latewarp.dll na pasta dlss\\. Funciona com geração de quadros DLSS do Darner (não com FSR, MVFG, DittoSR ou Streamline). Em 3840x2160, reinicie o jogo depois de ativar para que a interface também fique parada.",
         "setting.frame_warp.label": "NVIDIA Frame Warp",
         "perf.frame_warp.calibrating": "Calibrando",
         "perf.frame_warp.ready": "Pronto",

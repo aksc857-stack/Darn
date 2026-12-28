@@ -1288,7 +1288,7 @@
         "setting.frame_generator.label": "KARE OLUŞTURMA TÜRÜ",
         "setting.frame_rate.about": "Oyunun hedeflediği saniyedeki kare sayısı: kare aralığını ve saat adımını belirler.",
         "setting.frame_rate.label": "Kare hızı sınırı",
-        "setting.frame_warp.about": "Her kare gösterilmeden hemen önce, fare ya da çubuğun o anda nişan alacağı yere doğru biraz döndürülür; böylece bir dönüş bir kare önce görünür. RTX kart, kullanılabilir DLSS ve NVIDIA'nın nvngx_latewarp.dll dosyası gerekir (kendi kopyanız, darner.exe'nin yanındaki dlss\\ içinde ya da DLSS model klasöründe). DLSS kare oluşturmayla oyunun karesi ara kareler oluşturulmadan önce döndürülür; FSR, MVFG, DittoSR veya Streamline kare oluşturmayla çalışmaz. Dönüşün ortaya çıkardığı kenarlar görüntü kenarının bir yansımasını gösterir.",
+        "setting.frame_warp.about": "Her kare gösterilmeden hemen önce, fare ya da çubuğun o anda nişan alacağı yere doğru biraz döndürülür; böylece bir dönüş bir kare önce görünür. RTX kart, kullanılabilir DLSS ve NVIDIA'nın nvngx_latewarp.dll dosyası gerekir (kendi kopyanız, darner.exe'nin yanındaki dlss\\ içinde ya da DLSS model klasöründe). DLSS kare oluşturmayla oyunun karesi ara kareler oluşturulmadan önce döndürülür; FSR, MVFG, DittoSR veya Streamline kare oluşturmayla çalışmaz. Dönüşün ortaya çıkardığı kenarlar görüntü kenarının bir yansımasını gösterir. 3840x2160 çözünürlükte, arayüzün de sabit kalması için açtıktan sonra oyunu yeniden başlatın.",
         "setting.frame_warp.label": "NVIDIA Frame Warp",
         "perf.frame_warp.calibrating": "Öğreniyor",
         "perf.frame_warp.ready": "Hazır",

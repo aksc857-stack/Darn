@@ -77,6 +77,8 @@ struct State {
     opts: Vec<Opt>,
     /// The size of the pictures the engine makes, once its first settings are current.
     output: Option<(u32, u32)>,
+    /// The interface has a picture of its own at every size, for Frame Warp to leave alone: as it was at the start, for the engine makes its pictures once.
+    layered: bool,
     /// What of the engine's own the player changed, and the engine has not heard of.
     changed: Vec<&'static str>,
     /// Last `object_detail_distance` written into a settings block, restored if world LOD init resets it to `1.0`.
@@ -292,7 +294,8 @@ pub fn load(path: PathBuf) {
     let [now, later] = [now, later].map(|some| some.into_iter().filter_map(|o| Some((o.def.key, o.text(o.value()?)))).collect::<Vec<_>>());
     crate::session::settings(&path, &now, &later, opts.len());
     opts.iter().for_each(tell);
-    *state() = Some(State { path, unread, turned_off, opts, output: None, changed: Vec::new(), applied_lod: None });
+    let layered = crate::render::warp::meant();
+    *state() = Some(State { path, unread, turned_off, opts, output: None, layered, changed: Vec::new(), applied_lod: None });
 }
 
 /// For the process that only compiles, before it opens the card: tells of the one option without which the card may not do there though it does in the
@@ -517,8 +520,8 @@ pub(crate) struct Shown {
 /// All options that do something here and can be chosen while the game runs.
 pub(crate) fn shown() -> Vec<Shown> {
     let guard = state();
-    let output = guard.as_ref().and_then(|s| s.output);
-    let there = |o: &&Opt| !(o.def.ini_only() || idle(o.def) || output.is_some_and(|size| in_vain(o.def.target, size)));
+    let output = guard.as_ref().and_then(|s| Some((s.output?, s.layered)));
+    let there = |o: &&Opt| !(o.def.ini_only() || idle(o.def) || output.is_some_and(|(size, layered)| in_vain(o.def.target, size, layered)));
     let all = guard.iter().flat_map(|s| &s.opts).filter(there).map(|o| Shown {
         def: o.def,
         usual: match o.def.key {
@@ -536,13 +539,13 @@ pub(crate) fn shown() -> Vec<Shown> {
     all.collect()
 }
 
-/// It changes nothing in a picture of this size.
-fn in_vain(target: Target, (width, height): (u32, u32)) -> bool {
+/// It changes nothing in a picture of this size, whose interface is a picture of its own at any size (`layered`) or not.
+fn in_vain(target: Target, (width, height): (u32, u32), layered: bool) -> bool {
     match target {
         // (The interface is as wide as such a picture.)
         Target::HudPlacement => u64::from(width) * 9 <= u64::from(height) * 16,
         // (It has no picture of its own then: [`interface`].)
-        Target::HudScale => (width, height) == (3840, 2160),
+        Target::HudScale => (width, height) == INTERFACE && !layered,
         // (On a card that has none of it.)
         Target::FrameWarp | Target::FrameWarpReach => !crate::render::warp::offered(),
         _ => false,
@@ -805,7 +808,7 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
             let chosen = chosen(&s.opts).map(|(shape, _)| shape.output);
             let (w, h) = *s.output.get_or_insert_with(|| chosen.unwrap_or_else(|| shape::listed((w, h))));
             block.takes(o.def.target, size(w, h));
-            interface(block, (w, h));
+            interface(block, (w, h), s.layered);
             ours.push(format!("the picture is {w}x{h}"));
         }
     }
@@ -875,17 +878,31 @@ unsafe fn rate(block: Block) -> Option<u32> {
     unsafe { block.has(def.target) }.map(|v| v as u32)
 }
 
-/// Keep the interface dimensions in agreement with the back buffer allocation.
+/// The output whose picture is as large as the engine's usual interface.
+const INTERFACE: (u32, u32) = (3840, 2160);
+
+/// Whether Frame Warp turns the interface with the scene until the next start, because it was turned on after this one.
+pub(crate) fn warp_waits() -> bool {
+    let at_start = state().as_ref().map(|s| (s.output, s.layered));
+    at_start.is_some_and(|(output, layered)| warp_is_late(output, layered, crate::render::warp::meant()))
+}
+
+fn warp_is_late(output: Option<(u32, u32)>, layered: bool, warp: bool) -> bool {
+    warp && !layered && output == Some(INTERFACE)
+}
+
+/// Keep the interface dimensions in agreement with the back buffer allocation. An output of [`INTERFACE`] has no picture for the interface alone
+/// unless Frame Warp was on at the start (`layered`), which would turn it with the scene.
 ///
 /// # Safety
 /// As for [`applying`].
-unsafe fn interface(block: Block, output: (u32, u32)) {
+unsafe fn interface(block: Block, output: (u32, u32), layered: bool) {
     const OWN: usize = 0x638;
     const WIDTH: usize = 0x63C;
     const HEIGHT: usize = 0x640;
     // SAFETY: by contract; read in the engine's code.
     unsafe {
-        if output == (3840, 2160) {
+        if output == INTERFACE && !layered {
             block.put(OWN, Kind::Bool, 0.0);
         } else {
             block.put(OWN, Kind::Bool, 1.0);
@@ -941,14 +958,14 @@ extern "system" fn apply(manager: usize, block: *mut u8, flag: u32) -> u64 {
         // (How long a frame takes is the renderer's. The engine counts its time by this field from now on, and not from when the player chose: before
         // the world is there that can be long ago, and with more frames than the field says its time would run too fast.)
         crate::render::frames::limit(rate);
-        (said, s.output.filter(|_| !given))
+        (said, s.output.filter(|_| !given).map(|size| (size, s.layered)))
     });
     if let Some((Some(said), output)) = told {
         tracing::info!("settings: the engine's first ones: {said}");
         // (A size it kept itself is not known before.)
-        if let (Some((w, h)), Some(&base)) = (output, BASE.get()) {
+        if let (Some(((w, h), layered)), Some(&base)) = (output, BASE.get()) {
             // SAFETY: the program of this build, which makes its pictures after this.
-            if let Err(why) = unsafe { engine::budget::fit(base, w, h) } {
+            if let Err(why) = unsafe { engine::budget::fit(base, w, h, layered) } {
                 tracing::error!("{why}");
             }
         }
@@ -1097,9 +1114,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     let f = &manager.apply;
     // SAFETY: by contract; the bytes are compared.
     unsafe {
-        let chosen = state().as_ref().and_then(|s| chosen(&s.opts));
-        if let Some((shape::Shape { output: (w, h), smaller }, why)) = chosen {
-            engine::budget::fit(base, w, h)?;
+        let chosen = state().as_ref().and_then(|s| Some((chosen(&s.opts)?, s.layered)));
+        if let Some(((shape::Shape { output: (w, h), smaller }, why), layered)) = chosen {
+            engine::budget::fit(base, w, h, layered)?;
             engine::shapes::fit(base, w, h)?;
             if engine::budget::wide() {
                 engine::wide_interface::install(base)?;
@@ -1166,6 +1183,7 @@ mod tests {
             turned_off: None,
             opts: opts("[picture]\nshadow_soft_shadows = high\n"),
             output: None,
+            layered: false,
             changed: Vec::new(),
             applied_lod: None,
         };
@@ -1375,7 +1393,7 @@ mod tests {
                 b.put(0x638, Kind::Bool, 0.0);
             };
             fill();
-            let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("frame_rate = 60\ngrass_lod = default\n"), output: None, changed: Vec::new(), applied_lod: None };
+            let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("frame_rate = 60\ngrass_lod = default\n"), output: None, layered: false, changed: Vec::new(), applied_lod: None };
             opt(&mut s.opts, "draw_distance").env = Some(0.5);
             let said = applying(&mut s, b).unwrap();
             assert!(said.contains("frame_rate = 60 (it had 30)") && said.contains("the picture is 1920x1080"), "{said}");
@@ -1393,14 +1411,21 @@ mod tests {
             assert_eq!(applying(&mut s, b), None);
             near(b.get(lod.0, lod.1), 0.5);
             assert_eq!(b.get(height_at, Kind::U32), 1080.0);
-            super::interface(b, (5120, 1440));
+            super::interface(b, (5120, 1440), false);
             assert_eq!([0x638, 0x63C, 0x640].map(|at| b.get(at, if at == 0x638 { Kind::Bool } else { Kind::U32 })), [1.0, 7680.0, 2160.0]);
             // As large as the interface's picture: it needs none.
-            let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(""), output: None, changed: Vec::new(), applied_lod: None };
+            let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(""), output: None, layered: false, changed: Vec::new(), applied_lod: None };
             b.put(width_at, Kind::U32, 3840.0);
             b.put(height_at, Kind::U32, 2160.0);
             assert!(applying(&mut s, b).unwrap().ends_with("the picture is 3840x2160"));
             assert_eq!(b.get(0x638, Kind::Bool), 0.0);
+            // Unless Frame Warp was on at the start: turned on later it waits for the next, as the engine has made its pictures.
+            opt(&mut s.opts, "frame_warp").pick = Some(1);
+            applying(&mut s, b);
+            assert_eq!(b.get(0x638, Kind::Bool), 0.0);
+            s.layered = true;
+            applying(&mut s, b);
+            assert_eq!([0x638, 0x63C, 0x640].map(|at| b.get(at, if at == 0x638 { Kind::Bool } else { Kind::U32 })), [1.0, 3840.0, 2160.0]);
         }
         // One the player chose stays; another shape and a larger picture come out of the options together.
         let of = |text: &str| chosen(&opts(text)).map(|(shape, _)| (shape.output, shape.smaller));
@@ -1425,7 +1450,7 @@ mod tests {
             ("taa = 1\nupscaler = dlss\n", 1.0),
             ("upscaler = off\n", 2.0),
         ] {
-            let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(text), output: None, changed: Vec::new(), applied_lod: None };
+            let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(text), output: None, layered: false, changed: Vec::new(), applied_lod: None };
             opt(&mut s.opts, "upscaler").env = None;
             // SAFETY: a block of this test's.
             unsafe {
@@ -1461,7 +1486,7 @@ mod tests {
         put("frame_rate", 30.0);
         put("object_detail_distance", 1.0);
         put("small_cull_threshold", 1.0);
-        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("frame_rate = 60\n"), output: Some((2560, 1440)), changed: Vec::new(), applied_lod: None };
+        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("frame_rate = 60\n"), output: Some((2560, 1440)), layered: false, changed: Vec::new(), applied_lod: None };
         // SAFETY: as above.
         let turn = |s: &mut State| unsafe { changing(s, block) };
         // (What the engine had by itself is known from its first settings.)
@@ -1587,8 +1612,13 @@ mod tests {
         let something = ["dark_edges", "reflex", "hdr", "ray_reconstruction", "neural_rendering", "neural_rendering_scale", "frame_generation", "frame_generator", "sync_interval", "scaling_mode", "pace"];
         assert!(something.iter().all(|key| !hidden.contains(key)), "{hidden:?}");
         assert!(choose("no such thing", None).is_err());
-        assert!(in_vain(Target::HudPlacement, (2560, 1440)) && !in_vain(Target::HudPlacement, (3440, 1440)));
-        assert!(in_vain(Target::HudScale, (3840, 2160)) && !in_vain(Target::HudScale, (2560, 1440)));
+        assert!(in_vain(Target::HudPlacement, (2560, 1440), false) && !in_vain(Target::HudPlacement, (3440, 1440), false));
+        assert!(in_vain(Target::HudScale, (3840, 2160), false) && !in_vain(Target::HudScale, (2560, 1440), false));
+        assert!(!in_vain(Target::HudScale, (3840, 2160), true));
+        // Turned on after the start, at the one size where that matters.
+        assert!(warp_is_late(Some((3840, 2160)), false, true));
+        assert!(!warp_is_late(Some((3840, 2160)), true, true) && !warp_is_late(Some((3840, 2160)), false, false));
+        assert!(!warp_is_late(Some((2560, 1440)), false, true) && !warp_is_late(None, false, true));
     }
 
     #[test]
@@ -1600,7 +1630,7 @@ mod tests {
         unsafe { block.takes(lod_target, 1.0) };
 
         // 1. Default draw_distance leaves world_lod untouched.
-        let mut s_def = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("draw_distance = default\n"), output: None, changed: Vec::new(), applied_lod: None };
+        let mut s_def = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("draw_distance = default\n"), output: None, layered: false, changed: Vec::new(), applied_lod: None };
         // SAFETY: as above.
         unsafe { applying(&mut s_def, block) };
         let mut world = 1.0f32;
@@ -1610,7 +1640,7 @@ mod tests {
         // 2. Saved draw_distance = 60% restores world_lod when reset to 1.0 by world LOD init.
         // SAFETY: as above.
         unsafe { block.takes(lod_target, 1.0) };
-        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("draw_distance = 60%\n"), output: None, changed: Vec::new(), applied_lod: None };
+        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("draw_distance = 60%\n"), output: None, layered: false, changed: Vec::new(), applied_lod: None };
         // SAFETY: as above.
         unsafe { applying(&mut s, block) };
         assert_eq!(s.applied_lod, Some(0.6));
