@@ -116,23 +116,48 @@ pub(super) fn over_with(all: &[Lies], now: u32) -> Vec<bool> {
     all.iter().map(|l| (now.saturating_sub(l.last) >= OLD_PICTURE && picture(l)) || (is_old(l.last, now) && over(l))).collect()
 }
 
-/// How large a picture that counts most may be.
-const SMALL: u64 = 16 << 20;
+/// What comes before all the rest when the card has not enough (`DARNER_KEEP_ON_CARD`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Keeps {
+    Nothing,
+    /// Pictures of up to 16 MiB that the card writes.
+    Small,
+    /// Those of up to 64 MiB, and the memory of the engine's buffers: what is drawn lies there.
+    More,
+}
 
-/// Whether a texture of so many bytes with these flags comes before all the rest when the card has not enough: small, and the card writes it. Windows
-/// ranks what is drawn into by its size, so the small ones are the first of them to go, and reading them over the bus costs as much.
+fn keeps(said: Option<&str>) -> Keeps {
+    match said.map(str::trim) {
+        Some("1") => Keeps::Small,
+        Some("2") => Keeps::More,
+        _ => Keeps::Nothing,
+    }
+}
+
+fn asked() -> Keeps {
+    static ASKED: OnceLock<Keeps> = OnceLock::new();
+    *ASKED.get_or_init(|| keeps(std::env::var("DARNER_KEEP_ON_CARD").ok().as_deref()))
+}
+
+/// Whether a texture of so many bytes with these flags comes before all the rest: the card writes it, and it is not large. Windows ranks what is drawn
+/// into by its size, so the small ones are the first of them to go, and reading them over the bus costs as much.
 pub(super) fn goes_last(bytes: u64, flags: u32) -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| on_trial(std::env::var("DARNER_SMALL_PICTURES_STAY").ok().as_deref())) && small_and_written(bytes, flags)
+    comes_first(asked(), bytes, flags)
 }
 
-fn on_trial(said: Option<&str>) -> bool {
-    said.is_some_and(|v| v.trim() == "1")
+/// Whether the memory of the engine's buffers comes before all the rest, too.
+pub(super) fn buffers_go_last() -> bool {
+    asked() == Keeps::More
 }
 
-fn small_and_written(bytes: u64, flags: u32) -> bool {
+fn comes_first(keeps: Keeps, bytes: u64, flags: u32) -> bool {
     const WRITTEN: i32 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
-    flags & WRITTEN as u32 != 0 && bytes <= SMALL
+    let most = match keeps {
+        Keeps::Nothing => return false,
+        Keeps::Small => 16 << 20,
+        Keeps::More => 64 << 20,
+    };
+    flags & WRITTEN as u32 != 0 && bytes <= most
 }
 
 /// These count most.
@@ -171,14 +196,18 @@ mod tests {
     }
 
     #[test]
-    fn small_pictures_the_card_writes_come_first_on_trial() {
-        assert!(!on_trial(None) && !on_trial(Some("0")) && on_trial(Some(" 1 ")));
+    fn pictures_the_card_writes_come_first_on_trial() {
+        assert_eq!([None, Some("0"), Some(" 1 "), Some("2"), Some("3")].map(keeps), [Keeps::Nothing, Keeps::Nothing, Keeps::Small, Keeps::More, Keeps::Nothing]);
+        const MIB: u64 = 1 << 20;
         let [target, depth, unordered] = [1, 2, 4];
         for flags in [target, depth, unordered, target | unordered] {
-            assert!(small_and_written(64 << 10, flags) && small_and_written(SMALL, flags) && !small_and_written(SMALL + 1, flags));
+            let first = |keeps| [MIB / 16, 16 * MIB, 17 * MIB, 64 * MIB, 65 * MIB].map(|bytes| comes_first(keeps, bytes, flags));
+            assert_eq!(first(Keeps::Nothing), [false; 5]);
+            assert_eq!(first(Keeps::Small), [true, true, false, false, false]);
+            assert_eq!(first(Keeps::More), [true, true, true, true, false]);
         }
         // What is only read (8: no shader reads it).
-        assert!(!small_and_written(64 << 10, 0) && !small_and_written(64 << 10, 8));
+        assert!(!comes_first(Keeps::More, MIB, 0) && !comes_first(Keeps::More, MIB, 8));
     }
 
     #[test]

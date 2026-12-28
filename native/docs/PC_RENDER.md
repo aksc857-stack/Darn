@@ -438,10 +438,13 @@ hour with 10.3 of 11.2 GB in use, up to 2.2 GB of that by textures nobody showed
 (an eighth of a smaller card), and take one such step back after ten minutes without any. The log says so each time. Textures that are shown stay as they
 are. `DARNER_MAKE_ROOM=0` turns it off. Seen in logs only so far, not measured in the game.
 
-Which memory is outside counts for more than how much. A player's card of 4 GB was some 430 MiB over what Windows gives in fast runs and in slow ones. In the
-slow ones three programs of the sky and clouds took five times as long (`a64f464c`: 0.3 ms, then 1.5 to 2.3), and so did some that gather light. Windows ranks what is drawn into by its size, so small
-pictures are the first of them to go. `DARNER_SMALL_PICTURES_STAY=1` puts those of up to 16 MiB before all the rest. On trial: that these pictures were
-outside is a guess, and it is not measured.
+Which memory is outside counts for more than how much. A player's card of 4 GB was some 430 MiB over what Windows gives in fast runs and in slow ones. A card of
+16 GB ran at a steady 30 frames a second for 23 minutes with up to 2.1 GB outside; in the next session 320 to 608 MiB outside took it from 36 to 23 for 12 minutes, until
+the player went to another place. In both players' slow times the same kinds of programs took five times as long and more: the clouds' (`a64f464c`: 0.3 ms, then 1.2 to 2.3), some that gather light
+(`776d835d`: 0.3 ms, then 3.5 to 10.3), and with the larger card also draws into a depth buffer alone (0.4 ms, then 2.3 to 6.8), which read little but the buffers.
+
+Windows ranks what is drawn into by its size, so small pictures are the first of them to go. `DARNER_KEEP_ON_CARD=1` puts those of up to 16 MiB before all the rest, `2` those of up to 64 MiB
+and the memory of the engine's buffers. On trial: that these were outside is a guess, and it is not measured.
 
 Graphics inside a processor has no memory but the PC's, and all of it would pass for moved out: nothing of this runs there.
 
