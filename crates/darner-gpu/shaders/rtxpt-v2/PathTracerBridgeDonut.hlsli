@@ -87,12 +87,16 @@ float3 Bridge::computeSkyMotionVector(const uint2 pixelPos)
 {
     SimpleViewConstants view = g_Const.view;
     SimpleViewConstants prevView = g_Const.previousView;
-    float4 clipPos = float4((float2(pixelPos) + 0.5f.xx) / view.clipToWindowScale + float2(-1.0f, 1.0f), 1e-7f, 1.0f);
-    float4 worldPos = mul(clipPos, view.matClipToWorldNoOffset);
-    worldPos /= worldPos.w;
-    float4 prevClipPos = mul(worldPos, prevView.matWorldToClipNoOffset);
-    prevClipPos.xyz /= prevClipPos.w;
-    return float3((prevClipPos.xy - clipPos.xy) * view.clipToWindowScale, 0.0f);
+    // Direction-only projection at infinite distance (`w = 0`, matching Stock `rr_motion.hlsl:31`):
+    // zero camera-translation parallax on moving cars and zero finite-far-plane `1e-7` distortion!
+    Ray skyRay = Bridge::computeCameraRay(pixelPos);
+    float4 curClip = mul(float4(skyRay.dir, 0.0f), view.matWorldToClipNoOffset);
+    float4 prevClip = mul(float4(skyRay.dir, 0.0f), prevView.matWorldToClipNoOffset);
+    if (abs(curClip.w) < 1e-6f || abs(prevClip.w) < 1e-6f)
+        return float3(0.0f, 0.0f, 0.0f);
+    float2 curNdc = curClip.xy / curClip.w;
+    float2 prevNdc = prevClip.xy / prevClip.w;
+    return float3((prevNdc - curNdc) * view.clipToWindowScale, 0.0f);
 }
 
 #if DARNER_RTXDI_PASS
@@ -392,8 +396,11 @@ inline bool RageRayCrossesMloPortal(float3 a, float3 b, out bool blockedOpaque)
     pr.Origin = a;
     pr.Direction = delta / dist;
     // BUG-14: 1 mm TMin removes the 2 cm doorway deadzone when `camera.PosW` is right at a `0x1000` portal.
+    // BUG-10: Stop `TMax` 28 cm before `b` so a `0x1000` doorway portal quad mounted inside a doorframe
+    // jamb (5-25 cm in front of a CLOSED dynamic door panel!) never misclassifies the closed door as
+    // outdoors and lets frustum-culled-backwall sunlight project tree shadows across the closed door!
     pr.TMin = 0.001f;
-    pr.TMax = max(dist - 0.04f, 0.005f);
+    pr.TMax = max(dist - 0.28f, 0.005f);
 #if DARNER_DXR12_OMM
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> pq;
 #else
@@ -451,7 +458,7 @@ inline bool RageReadPrimaryInMloRoom(
         {
             // BUG-14 safety guard: even if a doorway lacked a `0x1000` portal quad, distant
             // unmarked outdoor terrain/buildings (>18m away with `interiorW < 0.05`) must verify
-            // an overhead MLO canopy instead of blindly inheriting `inMlo = true`!
+            // a sealed MLO canopy instead of blindly inheriting `inMlo = true`!
             if (interiorW < 0.05f && toCamLen > 18.0f)
                 return RagePointInSealedMloCanopy(probeP);
             return true;
@@ -639,22 +646,19 @@ inline float3 RageEvalLightClipAtten(
         }
     }
 
-    // 2. GTA VI clip planes (0..4 planes): `atten *= saturate(dot(rel, plane.xyz) + plane.w)^2`, optional invert.
-    uint clipCount = min(cd.meta.x & 7u, 4u);
+    // 2. GTA VI clip planes (0..11 retail planes, BUG-15): `atten *= saturate(dot(rel, plane.xyz) + plane.w)^2`, optional invert.
+    uint clipCount = min(cd.meta.x & 15u, 11u);
     if (clipCount > 0u)
     {
         float clipAtten = 1.0f;
-        [unroll]
-        for (uint k = 0u; k < 4u; ++k)
+        [loop]
+        for (uint k = 0u; k < clipCount; ++k)
         {
-            if (k < clipCount)
-            {
-                float4 pl = cd.clipPlanes[k];
-                float d = saturate(dot(rel, pl.xyz) + pl.w);
-                clipAtten *= d * d;
-            }
+            float4 pl = cd.clipPlanes[k];
+            float d = saturate(dot(rel, pl.xyz) + pl.w);
+            clipAtten *= d * d;
         }
-        if (((cd.meta.x >> 3u) & 1u) != 0u)
+        if (((cd.meta.x >> 4u) & 1u) != 0u)
             clipAtten = 1.0f - clipAtten;
         atten *= clipAtten;
         if (atten <= 0.0f)
@@ -778,7 +782,7 @@ inline float3 RageEvalLightClipAtten(
         float3 dir = cd.dirFade.xyz;
         float3 axisA = cd.axisAHw.xyz;
         float3 axisC = cd.axisCHh.xyz;
-        float areaMipCnt = float((cd.meta.x >> 4u) & 0xFu);
+        float areaMipCnt = float((cd.meta.x >> 8u) & 0xFu);
         float2 uvScale = float2(f16tof32(cd.areaMeta.y & 0xFFFFu), f16tof32(cd.areaMeta.y >> 16u));
         float2 uvBias = float2(f16tof32(cd.areaMeta.z & 0xFFFFu), f16tof32(cd.areaMeta.z >> 16u));
         float2 projMipScale = float2(f16tof32(cd.areaMeta.w & 0xFFFFu), f16tof32(cd.areaMeta.w >> 16u));
@@ -2358,10 +2362,17 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
     bool scatterExitedExterior = (!isPrimary && g_DarnerPathInMloRoom && lastPortalT >= 0.0f)
         ? RagePortalExitsExterior(ray.Origin, ray.Direction, lastPortalT)
         : (lastPortalT >= 0.0f);
+    bool outdoorFarBlocked = (!isPrimary
+        && rayQuery.CommittedStatus() != COMMITTED_TRIANGLE_HIT
+        && !g_DarnerPathInMloRoom
+        && ray.Direction.z > -0.15f
+        && ray.Direction.z < 0.35f
+        && RageFarTlasOccludesRay(ray.Origin, ray.Direction, 100.0f, 10000.0f));
     g_DarnerScatterBlockedInteriorSky = (!isPrimary
         && rayQuery.CommittedStatus() != COMMITTED_TRIANGLE_HIT
-        && g_DarnerPathInMloRoom
-        && (!scatterExitedExterior || RageFarTlasOccludesRay(ray.Origin, ray.Direction, 100.0f, 10000.0f)));
+        && ((g_DarnerPathInMloRoom
+             && (!scatterExitedExterior || RageFarTlasOccludesRay(ray.Origin, ray.Direction, 100.0f, 10000.0f)))
+            || outdoorFarBlocked));
     g_DarnerLastScatterCrossedPortal = (!isPrimary && scatterExitedExterior);
     // Keep `RayGen`'s per-path `g_DarnerPathInMloRoom` synchronized across Bounce 2+ portal exits
     // (e.g. floor reflection exiting a window portal to an outdoor tree) and camera-outside-looking-in
@@ -2395,6 +2406,38 @@ inline float3 RageEvalSkyModifiers(float3 originRelW, float interiorWeight)
     float s48Scale = lerp(nearScale, 1.0f, distT) * intTintGlobal.w;
     float3 intTint = lerp(float3(1.0f, 1.0f, 1.0f), intTintGlobal.rgb, saturate(interiorWeight));
     return s48Scale * intTint;
+}
+
+// BUG-13: Physically sanitize `t_RageSkyA` cubemap radiance for BOTH BSDF scatter misses and
+// `kEnvironmentQuad` sky NEE (100% unbiased MIS!):
+// 1. `sky_face5_nz` (`worldDir.z < 0`) bakes a 207 cd/m^2 sunlit tan ground proxy for Stock IBL;
+//    in a path tracer, real ground bounce comes from BVH geometry — downward sky misses beyond the
+//    Near TLAS represent distant shaded terrain (`0.06x`), never a luminous underside emitter
+//    (eliminates 3.6x-10x PorchSoffit / balcony underside washout!).
+// 2. `sky_face0_px` bakes a 4,250 cd/m^2 HDR solar Mie peak around `sunDir`, which double-counts
+//    our separate 94,000-lux analytic Direct Sun (`kDirectional`); smoothly cap solar-corona excess
+//    above `2.0 * zenithLum` when Direct Sun is active!
+inline float3 RageSanitizeSkyRadiance(float3 rad, float3 worldDir, float3 zenithRad)
+{
+    float hemiAtten = lerp(0.06f, 1.0f, smoothstep(-0.08f, 0.04f, worldDir.z));
+    rad *= hemiAtten;
+    float3 sunDir = t_CloudShadowParams[4].xyz;
+    float3 sunIrr = t_CloudShadowParams[5].xyz;
+    float sunLen2 = dot(sunDir, sunDir);
+    if (sunLen2 > 0.25f && any(sunIrr > 0.0f))
+    {
+        float cosSun = dot(worldDir, sunDir * rsqrt(sunLen2));
+        float coronaW = smoothstep(0.55f, 0.92f, cosSun);
+        if (coronaW > 0.0f)
+        {
+            float zenLum = max(dot(zenithRad, float3(0.2126f, 0.7152f, 0.0722f)), 1e-4f);
+            float radLum = dot(rad, float3(0.2126f, 0.7152f, 0.0722f));
+            float capLum = zenLum * 2.0f;
+            if (radLum > capLum)
+                rad *= lerp(1.0f, capLum / radLum, coronaW);
+        }
+    }
+    return rad;
 }
 
 inline EnvMapSceneParams RageEffectiveEnvMapParams()

@@ -77,7 +77,7 @@ struct PolymorphicLightInfoEx
 
 struct RageLightClipData
 {
-    float4 clipPlanes[4];
+    float4 clipPlanes[12];
     float4 lightPosInvRmaxSq;
     uint4  meta;
     float4 axisAHw;
@@ -591,7 +591,9 @@ void V2BuildLocalLightsCS(uint s : SV_DispatchThreadID)
         f16tof32(w5c >> 16u));
     float4 spotBeam = (kind == 1u && all(isfinite(sb))) ? sb : float4(0.0f, 0.0f, 0.0f, 0.0f);
 
-    uint clipCount = ((r18 & (1u << 24u)) != 0u) ? min((w3c >> 24u) & 0xFFu, 4u) : 0u;
+    // BUG-15: Retail GTA VI 512B local lights (`d45b2b89:002ca8..002d60`) support up to 11 clip
+    // planes (`base + 0xA0 + k*32`, e.g. 6 planes for an MLO room/shower AABB box); never truncate at 4!
+    uint clipCount = ((r18 & (1u << 24u)) != 0u) ? min((w3c >> 24u) & 0xFFu, 11u) : 0u;
     uint clipInvert = (r18 >> 27u) & 1u;
 
     uint r54 = t_LiveLightRecs.Load(base + 0x54u);
@@ -819,7 +821,7 @@ void V2BuildLocalLightsCS(uint s : SV_DispatchThreadID)
     // Populate `RageLightClipData` at deterministic `u_LightClipsBuf[clipIdx0]`.
     RageLightClipData cd;
     [unroll]
-    for (uint cp = 0u; cp < 4u; ++cp)
+    for (uint cp = 0u; cp < 12u; ++cp)
     {
         if (cp < clipCount)
         {
@@ -847,7 +849,7 @@ void V2BuildLocalLightsCS(uint s : SV_DispatchThreadID)
         : asuint(hsLo * hsLo);
 
     cd.meta = uint4(
-        clipCount | (clipInvert << 3u) | ((goboMaxMip & 0xFu) << 4u),
+        clipCount | (clipInvert << 4u) | ((goboMaxMip & 0xFu) << 8u),
         rectFadePacked,
         kind | (r18Hi16 << 16u),
         (hasBarn ? 1u : 0u)

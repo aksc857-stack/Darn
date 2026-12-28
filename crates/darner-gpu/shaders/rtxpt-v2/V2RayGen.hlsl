@@ -66,11 +66,18 @@ struct DarnerPolymorphicLight
             float expScaleRatio = (bakedScale > 1e-6f)
                 ? clamp(g_Const.envMapSceneParams.ColorMultiplier.x / bakedScale, 0.05f, 20.0f)
                 : 1.0f;
-            pls.Radiance *= expScaleRatio * RageEvalSkyModifiers(surfacePos, g_DarnerPathInteriorWeight);
-            if (g_DarnerPathInMloRoom && any(pls.Radiance > 0.0f) && dist2 > 1e-6f
-                && RageIsInteriorDistantLightBlocked(surfacePos, toLight * rsqrt(dist2), true))
+            float3 skyMod = expScaleRatio * RageEvalSkyModifiers(surfacePos, g_DarnerPathInteriorWeight);
+            pls.Radiance *= skyMod;
+            if (any(pls.Radiance > 0.0f) && dist2 > 1e-6f)
             {
-                pls.Radiance = float3(0.0f, 0.0f, 0.0f);
+                float3 skyDir = toLight * rsqrt(dist2);
+                float3 zenRad = t_EnvironmentMap.SampleLevel(s_EnvironmentMapSampler, float3(0.0f, 0.0f, 1.0f), 4.0f).rgb
+                    * (g_Const.envMapSceneParams.ColorMultiplier.rgb * RageEvalSkyModifiers(surfacePos, g_DarnerPathInteriorWeight));
+                pls.Radiance = RageSanitizeSkyRadiance(pls.Radiance, skyDir, zenRad);
+                if (g_DarnerPathInMloRoom && RageIsInteriorDistantLightBlocked(surfacePos, skyDir, true))
+                {
+                    pls.Radiance = float3(0.0f, 0.0f, 0.0f);
+                }
             }
         }
         else
@@ -141,11 +148,14 @@ struct DarnerMissEnvMap
     float3 ToLocal(float3 dir) { return Base.ToLocal(dir); }
     float3 EvalLocal(float3 localDir, float lod = 0.0f)
     {
+        float3 worldDir = Base.ToWorld(localDir);
 #if !RTXPT_SHARC_TRAIN
         if (g_DarnerLastScatterOceanMiss && localDir.z < -1e-4f)
-            return RageEvalAnalyticWaterMissRadiance(Base, g_DarnerLastScatterOrigin, Base.ToWorld(localDir), lod);
+            return RageEvalAnalyticWaterMissRadiance(Base, g_DarnerLastScatterOrigin, worldDir, lod);
 #endif
-        return Base.EvalLocal(localDir, lod);
+        float3 rad = Base.EvalLocal(localDir, lod);
+        float3 zenRad = Base.Eval(float3(0.0f, 0.0f, 1.0f), 4.0f);
+        return RageSanitizeSkyRadiance(rad, worldDir, zenRad);
     }
     float3 Eval(float3 worldDir, float lod = 0.0f)
     {

@@ -793,9 +793,9 @@ fn make_rage_light_clip(
         clip_planes: pl.clip_plane_data,
         light_pos_inv_rmax_sq: [pos_unshifted[0], pos_unshifted[1], pos_unshifted[2], inv_rmax_sq],
         meta: [
-            u32::from(pl.clip_planes.min(4))
-                | (u32::from(pl.clip_invert) << 3)
-                | (u32::from(pl.gobo_max_mip & 0xF) << 4),
+            u32::from(pl.clip_planes.min(11))
+                | (u32::from(pl.clip_invert) << 4)
+                | (u32::from(pl.gobo_max_mip & 0xF) << 8),
             rect_fade_packed,
             u32::from(pl.kind) | (r18_hi16 << 16),
             u32::from(has_barn)
@@ -1557,7 +1557,7 @@ fn build_analytic_lights_into(
             });
             let (mut l, mut lx) = make_sphere_light(pos_rel, r_proxy, rad, spot);
             let inv_rmax_sq = 1.0 / (ll.range * ll.range).max(0.25);
-            let mut clip_planes = [[0.0f32; 4]; 4];
+            let mut clip_planes = [[0.0f32; 4]; 12];
             let clip_cnt = if ll.has_clip_plane {
                 clip_planes[0] = ll.clip_plane;
                 1u32
@@ -7844,7 +7844,7 @@ mod tests {
             spot_beam: [0.0; 4],
             clip_planes: 0,
             clip_invert: false,
-            clip_plane_data: [[0.0; 4]; 4],
+            clip_plane_data: [[0.0; 4]; 12],
             shadow_idx: 511,
             shadow_strength: 255,
             owner_key52: 0,
@@ -7876,7 +7876,7 @@ mod tests {
             spot_beam: [0.0; 4],
             clip_planes: 0,
             clip_invert: false,
-            clip_plane_data: [[0.0; 4]; 4],
+            clip_plane_data: [[0.0; 4]; 12],
             shadow_idx: 511,
             shadow_strength: 255,
             owner_key52: 0,
@@ -7935,7 +7935,7 @@ mod tests {
                 spot_beam: [0.0; 4],
                 clip_planes: 0,
                 clip_invert: false,
-                clip_plane_data: [[0.0; 4]; 4],
+                clip_plane_data: [[0.0; 4]; 12],
                 shadow_idx: 511,
                 shadow_strength: 255,
                 owner_key52: 0,

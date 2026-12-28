@@ -53,7 +53,13 @@ struct DarnerPolymorphicLight
         {
             g_DarnerVisLightClipIdx = 0u;
             RageSetHairNeeParams(true, 1.0f, 0u, 600.0f);
-            pls.Radiance *= RageEvalCloudShadowCached(surfacePos);
+            // BUG-13: Retail GTA VI (`75aa1158:0034cc..003bc4` / `a6478bc7:00473c..004c38`) scales
+            // secondary-bounce (`pathVertexIndex >= 2`) Direct Sun by `s48[+0x710] * (s61[+0xB4]/s61[+0x54]) * 0.81`
+            // while keeping primary Direct Sun (`V2RayGen`) at 1.00x!
+            float rtSunScale = g_Const.ptConsts.camera._padding1;
+            if (!(rtSunScale > 0.01f && rtSunScale <= 4.0f))
+                rtSunScale = 1.0f;
+            pls.Radiance *= RageEvalCloudShadowCached(surfacePos) * rtSunScale;
             if (g_DarnerPathInMloRoom && any(pls.Radiance > 0.0f) && dist2 > 1e-6f
                 && RageIsInteriorDistantLightBlocked(surfacePos, toLight * rsqrt(dist2), false))
             {
@@ -68,11 +74,18 @@ struct DarnerPolymorphicLight
             float expScaleRatio = (bakedScale > 1e-6f)
                 ? clamp(g_Const.envMapSceneParams.ColorMultiplier.x / bakedScale, 0.05f, 20.0f)
                 : 1.0f;
-            pls.Radiance *= expScaleRatio * RageEvalSkyModifiers(surfacePos, g_DarnerPathInteriorWeight);
-            if (g_DarnerPathInMloRoom && any(pls.Radiance > 0.0f) && dist2 > 1e-6f
-                && RageIsInteriorDistantLightBlocked(surfacePos, toLight * rsqrt(dist2), true))
+            float3 skyMod = expScaleRatio * RageEvalSkyModifiers(surfacePos, g_DarnerPathInteriorWeight);
+            pls.Radiance *= skyMod;
+            if (any(pls.Radiance > 0.0f) && dist2 > 1e-6f)
             {
-                pls.Radiance = float3(0.0f, 0.0f, 0.0f);
+                float3 skyDir = toLight * rsqrt(dist2);
+                float3 zenRad = t_EnvironmentMap.SampleLevel(s_EnvironmentMapSampler, float3(0.0f, 0.0f, 1.0f), 4.0f).rgb
+                    * (g_Const.envMapSceneParams.ColorMultiplier.rgb * RageEvalSkyModifiers(surfacePos, g_DarnerPathInteriorWeight));
+                pls.Radiance = RageSanitizeSkyRadiance(pls.Radiance, skyDir, zenRad);
+                if (g_DarnerPathInMloRoom && RageIsInteriorDistantLightBlocked(surfacePos, skyDir, true))
+                {
+                    pls.Radiance = float3(0.0f, 0.0f, 0.0f);
+                }
             }
         }
         else

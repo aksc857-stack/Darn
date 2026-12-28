@@ -499,7 +499,7 @@ pub struct RageLocalLight {
     pub spot_beam: [f32; 4],
     pub clip_planes: u8,
     pub clip_invert: bool,
-    pub clip_plane_data: [[f32; 4]; 4],
+    pub clip_plane_data: [[f32; 4]; 12],
     pub shadow_idx: u16,
     pub raster_shadow_idx: u16,
     pub shadow_strength: u8,
@@ -729,12 +729,12 @@ pub fn parse_rage_512b_lights(recs: &[u8], cols: &[u8]) -> Vec<RageLocalLight> {
         // Exact clip-plane count (`2561af9577c47289.compute.hlsl:5751-5776`):
         // bit 24 of `r18` enables clip planes; count lives in upper byte of `0x3C`, planes at `0xA0 + k*32`.
         let clip_planes = if (r18 & (1 << 24)) != 0 {
-            ((w3c >> 24) & 0xFF).min(4) as u8
+            ((w3c >> 24) & 0xFF).min(11) as u8
         } else {
             0
         };
         let clip_invert = ((r18 >> 27) & 1) != 0;
-        let mut clip_plane_data = [[0.0f32; 4]; 4];
+        let mut clip_plane_data = [[0.0f32; 4]; 12];
         for k in 0..usize::from(clip_planes) {
             let base = 0xA0 + k * 32;
             clip_plane_data[k] = [rf(rec, base), rf(rec, base + 4), rf(rec, base + 8), rf(rec, base + 12)];

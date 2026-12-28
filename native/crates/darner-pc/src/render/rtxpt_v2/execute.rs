@@ -103,7 +103,13 @@ struct Stage3CarryState {
     frame_idx: u32,
     ring: usize,
     render: [u32; 2],
+    #[allow(dead_code)]
+    jitter: [f32; 2],
+    #[allow(dead_code)]
+    depth_title: usize,
+    #[allow(dead_code)]
     cb_gpu: u64,
+    sample_cb: Box<SampleConstants>,
     view: rr::View,
     eye_world: [f32; 3],
     inv_pre_exp: f32,
@@ -539,6 +545,8 @@ struct Engine {
     prev_view: Option<SimpleViewConstants>,
     prev_cam_data: Option<PathTracerCameraData>,
     prev_rr_view: Option<rr::View>,
+    prev_finalize_view: Option<SimpleViewConstants>,
+    prev_finalize_eye: [f32; 3],
     prev_camera_pos: [f32; 3],
     prev_delta_cam: [f32; 3],
     sharc_origin: Option<[f32; 3]>,
@@ -825,9 +833,9 @@ fn make_rage_light_clip(
         clip_planes: pl.clip_plane_data,
         light_pos_inv_rmax_sq: [pos_unshifted[0], pos_unshifted[1], pos_unshifted[2], inv_rmax_sq],
         meta: [
-            u32::from(pl.clip_planes.min(4))
-                | (u32::from(pl.clip_invert) << 3)
-                | (u32::from(pl.gobo_max_mip & 0xF) << 4),
+            u32::from(pl.clip_planes.min(11))
+                | (u32::from(pl.clip_invert) << 4)
+                | (u32::from(pl.gobo_max_mip & 0xF) << 8),
             rect_fade_packed,
             u32::from(pl.kind) | (r18_hi16 << 16),
             u32::from(has_barn)
@@ -1040,7 +1048,7 @@ fn build_sun_and_lod_lights_into(
             });
             let (mut l, mut lx) = make_sphere_light(pos_rel, r_proxy, rad, spot);
             let inv_rmax_sq = 1.0 / (ll.range * ll.range).max(0.25);
-            let mut clip_planes = [[0.0f32; 4]; 4];
+            let mut clip_planes = [[0.0f32; 4]; 12];
             let clip_cnt = if ll.has_clip_plane {
                 clip_planes[0] = ll.clip_plane;
                 1u32
@@ -1594,7 +1602,7 @@ fn build_analytic_lights_into(
             });
             let (mut l, mut lx) = make_sphere_light(pos_rel, r_proxy, rad, spot);
             let inv_rmax_sq = 1.0 / (ll.range * ll.range).max(0.25);
-            let mut clip_planes = [[0.0f32; 4]; 4];
+            let mut clip_planes = [[0.0f32; 4]; 12];
             let clip_cnt = if ll.has_clip_plane {
                 clip_planes[0] = ll.clip_plane;
                 1u32
@@ -2431,6 +2439,8 @@ fn run_frame_inner(
                 prev_view: None,
                 prev_cam_data: None,
                 prev_rr_view: None,
+                prev_finalize_view: None,
+                prev_finalize_eye: [0.0; 3],
                 prev_camera_pos: [0.0; 3],
                 prev_delta_cam: [0.0; 3],
                 sharc_origin: None,
@@ -2824,7 +2834,21 @@ fn run_frame_inner(
     } else {
         super::restir_mode()
     };
-    let (cur_view, cam_data, eye_world) = build_view_and_camera(&view, render);
+    let (cur_view, mut cam_data, eye_world) = build_view_and_camera(&view, render);
+    // BUG-13: Pass live retail GTA VI secondary-bounce RTGI direct-sun & emissive scales
+    // (`75aa1158:0034cc..003bc4`: `s48[+0x710] * (s61[+0xB4]/s61[+0x54]) * 0.81`) to `V2ClosestHit`
+    // (`pathVertexIndex >= 2`) via unused `PathTracerCameraData._padding1/_padding2` (primary vertex 1
+    // in `V2RayGen` stays 1.00x untouched!).
+    cam_data._padding1 = if snap.has_rt_sun_bounce_scale {
+        snap.rt_sun_bounce_scale
+    } else {
+        1.0
+    };
+    cam_data._padding2 = if snap.has_rt_emissive_scale {
+        snap.rt_emissive_scale
+    } else {
+        1.0
+    };
     frame_inputs::note_frame_eye(super::bridge::presented_frame() + 1, eye_world);
     // Exact GTA VI HDR working-space pre-exposure (`1.0 / inv_pre_exposure` from `93cbd0fbe56c13e3`).
     // Scales sun, sky cubemap, and local lights 1:1 into GTA VI's `stock_color` HDR units!
@@ -2892,6 +2916,7 @@ fn run_frame_inner(
         engine.prev_output_pre_exp = 0.0;
         engine.prev_view = None;
         engine.prev_cam_data = None;
+        engine.prev_finalize_view = None;
         engine.glass_trans_hist_valid = false;
         engine.water_seabed_hist_valid = false;
         engine.glass_refl_hist_valid = false;
@@ -3739,9 +3764,12 @@ fn run_frame_inner(
             camera_position_prev: sharc_cam_prev,
             entries_num: SHARC_CAPACITY as i32,
             downscale_factor: 6,
-            scene_scale: 64.0,
+            // BUG-13: Tighter SHaRC spatial resolution (`96.0` vs `64.0`) & higher terminate threshold
+            // (`5.0` vs `3.5`) prevent sunlit roof-top & curb voxels from leaking across 15 cm porch
+            // overhangs onto downward-facing soffits (`PorchSoffit`) and under-chair contact creases!
+            scene_scale: 96.0,
             min_roughness_override: 0.4,
-            terminate_threshold: 3.5,
+            terminate_threshold: 5.0,
             accumulation_frame_num: if sharc_reanchor {
                 1
             } else if engine.light_scratch.moving_lights_active {
@@ -3781,7 +3809,15 @@ fn run_frame_inner(
         dlss_rr_brightness_clamp_k: 65000.0,
         generic_ts_line_stride: fr.line_stride,
         generic_ts_plane_stride: fr.plane_stride,
-        active_denoising_layer_count: preset_cfg.active_denoising_layers.min(DENOISING_LAYER_COUNT),
+        // BUG-16: Under Arch 2A (`is_stage3`), forward glass is traced separately in Stage 7
+        // (`V2GlassReflCS`), so Stage 3 opaque path tracing needs only Layer 0 (`active_denoising_layer_count = 1`).
+        // Keeping `active_denoising_layer_count = 3` let Layer-1 delta split poison smooth chrome
+        // `u_RRNormalsAndRoughness.w` to `0.63-0.70`, wiping `u_SpecularHitT` & `SpecMV`!
+        active_denoising_layer_count: if is_stage3 {
+            1
+        } else {
+            preset_cfg.active_denoising_layers.min(DENOISING_LAYER_COUNT)
+        },
         max_denoising_layer_vertex_depth: 3,
         // Under Arch 2A (`is_stage3`), DLSS-RR receives GTA VI's primary surface `primary_motion`,
         // so disable PSR (`allow_psr = false`) to keep `u_Depth`, `u_RRNormalsAndRoughness`, and
@@ -5323,7 +5359,10 @@ fn run_frame_inner(
             frame_idx,
             ring,
             render,
+            jitter,
+            depth_title,
             cb_gpu,
+            sample_cb: Box::new(cb),
             view,
             eye_world,
             inv_pre_exp,
@@ -5427,18 +5466,79 @@ pub(crate) fn finalize_rr_guides(
     if reset {
         engine.prev_view = None;
         engine.prev_rr_view = None;
+        engine.prev_finalize_view = None;
         engine.water_refl_prev_view = None;
         engine.water_refl_hist_valid = false;
         engine.glass_refl_prev_view = None;
         engine.glass_refl_hist_valid = false;
     }
-    let carry = engine.stage3_carry.pop_front()?;
+    // BUG-16 / BUG-14: `stage3_carry` is a pipelined FIFO queue (`[Frame N, Frame N+1]` when
+    // Stage-3 runs 1 frame ahead of `dlss.rs`). Match by exact pixel jitter first (`.position` +
+    // `.remove(idx)` so we NEVER discard pipelined `Frame N+1`!), otherwise pop oldest matching
+    // `render` entry FIFO (never steal `back()` which starves `Frame N+1` into `arch2a=false`!).
+    let match_idx = engine
+        .stage3_carry
+        .iter()
+        .position(|c| c.render == render && c.view.matches_pixel_jitter(jitter, render))
+        .or_else(|| engine.stage3_carry.iter().position(|c| c.render == render));
+    let carry = if let Some(idx) = match_idx {
+        engine.stage3_carry.remove(idx)?
+    } else {
+        tracing::warn!(
+            ?render,
+            carry_len = engine.stage3_carry.len(),
+            "RTXPT v2 Arch 2A: stage3_carry empty/mismatched in finalize_rr_guides"
+        );
+        return None;
+    };
     if engine.stage3_carry.is_empty() {
         STAGE3_PENDING.store(false, Ordering::Release);
     }
     if carry.render != render {
         return None;
     }
+
+    // BUG-16: Resolve the exact Frame-N camera at `dlss.rs` time (`rr::latest_camera_for_v2`,
+    // matching `primary_motion`'s exact frame via pixel `jitter`!), and track `prev_finalize_view`
+    // strictly inside `finalize_rr_guides` (never Stage-3's parallel-thread `prev_view`!).
+    let fin_view = if carry.view.matches_pixel_jitter(jitter, render) {
+        carry.view
+    } else {
+        super::super::rr::latest_camera_for_v2(
+            depth_title as u32,
+            render,
+            jitter,
+            super::bridge::presented_frame() + 1,
+        )
+        .unwrap_or(carry.view)
+    };
+    let (fin_cur_view, fin_cam_data, fin_eye_world) = build_view_and_camera(&fin_view, render);
+    let mut fin_prev_view = if let Some(mut pv) = engine.prev_finalize_view {
+        let dcam = [
+            fin_eye_world[0] - engine.prev_finalize_eye[0],
+            fin_eye_world[1] - engine.prev_finalize_eye[1],
+            fin_eye_world[2] - engine.prev_finalize_eye[2],
+        ];
+        pv.mat_world_to_view = shift_world_to_view(&pv.mat_world_to_view, dcam);
+        pv.mat_world_to_clip = mat_mul(&pv.mat_world_to_view, &pv.mat_view_to_clip);
+        let mut prev_proj_no_jit = pv.mat_view_to_clip;
+        prev_proj_no_jit[2][0] = 0.0;
+        prev_proj_no_jit[2][1] = 0.0;
+        pv.mat_world_to_clip_no_offset = mat_mul(&pv.mat_world_to_view, &prev_proj_no_jit);
+        pv
+    } else {
+        fin_cur_view
+    };
+    if reset {
+        fin_prev_view = fin_cur_view;
+    }
+    engine.prev_finalize_view = Some(fin_cur_view);
+    engine.prev_finalize_eye = fin_eye_world;
+    let mut fin_cb = *carry.sample_cb;
+    fin_cb.view = fin_cur_view;
+    fin_cb.previous_view = fin_prev_view;
+    fin_cb.pt_consts.camera = fin_cam_data;
+    let fin_cb_gpu = engine.persistent.write_finalize_cb(carry.ring, &fin_cb);
 
     let (view_heap_ptr, view_heap_val) = (list.views().seen_heap().as_raw() as usize, super::bridge::V2Heap::new(list.views()));
     let view_heap = &view_heap_val;
@@ -5478,14 +5578,14 @@ pub(crate) fn finalize_rr_guides(
         render,
         primary_depth,
         primary_motion,
-        &carry.view,
+        &fin_view,
         engine.prev_rr_view.as_ref(),
         glass_pixel_scale,
         [1.0, 1.0],
         &mut smudge_held,
         6,
     );
-    engine.prev_rr_view = Some(carry.view);
+    engine.prev_rr_view = Some(fin_view);
 
     let color_before_transparency = rr::color_guides::prepare_cbt_for_rtxpt_v2(
         list,
@@ -5595,7 +5695,7 @@ pub(crate) fn finalize_rr_guides(
         )]);
         list.raw().SetDescriptorHeaps(&[Some(view_heap.raw().clone())]);
         list.raw().SetComputeRootSignature(&engine.pipelines.global_rs);
-        list.raw().SetComputeRootConstantBufferView(RP_SAMPLE_CBV, carry.cb_gpu);
+        list.raw().SetComputeRootConstantBufferView(RP_SAMPLE_CBV, fin_cb_gpu);
         list.raw().SetComputeRoot32BitConstants(RP_MINI_CONSTS, 16, fin_mini.as_ptr().cast(), 0);
         list.raw().SetComputeRootDescriptorTable(RP_SRV_TABLE, view_heap.gpu_handle(base_slot + FIN_SRV_OFF));
         list.raw().SetComputeRootDescriptorTable(RP_UAV_OUT, view_heap.gpu_handle(base_slot + FIN_UAV_OUT_OFF));
@@ -5731,7 +5831,7 @@ pub(crate) fn finalize_rr_guides(
             transparency_mvecs: glass_smudge.transparency_mvecs,
             reflector_depth: None,
             hit_owners: None,
-            view: carry.view,
+            view: fin_view,
             packed: true,
             _held: smudge_held,
         },
@@ -5781,6 +5881,8 @@ pub(crate) fn record_water_reflections(
                 prev_view: None,
                 prev_cam_data: None,
                 prev_rr_view: None,
+                prev_finalize_view: None,
+                prev_finalize_eye: [0.0; 3],
                 prev_camera_pos: [0.0; 3],
                 prev_delta_cam: [0.0; 3],
                 sharc_origin: None,
@@ -5901,7 +6003,21 @@ pub(crate) fn record_water_reflections(
     engine.water_frame_index = engine.water_frame_index.wrapping_add(1);
     let ring = (water_idx as usize) % RING_SLOTS;
     let base_slot = engine.water_ring_base_slots[ring];
-    let (cur_view, cam_data, eye_world) = build_view_and_camera(&view, render);
+    let (cur_view, mut cam_data, eye_world) = build_view_and_camera(&view, render);
+    // BUG-13: Pass live retail GTA VI secondary-bounce RTGI direct-sun & emissive scales
+    // (`75aa1158:0034cc..003bc4`: `s48[+0x710] * (s61[+0xB4]/s61[+0x54]) * 0.81`) to `V2ClosestHit`
+    // (`pathVertexIndex >= 2`) via unused `PathTracerCameraData._padding1/_padding2` (primary vertex 1
+    // in `V2RayGen` stays 1.00x untouched!).
+    cam_data._padding1 = if snap.has_rt_sun_bounce_scale {
+        snap.rt_sun_bounce_scale
+    } else {
+        1.0
+    };
+    cam_data._padding2 = if snap.has_rt_emissive_scale {
+        snap.rt_emissive_scale
+    } else {
+        1.0
+    };
 
     let inv_pre_exp = if snap.inv_pre_exposure_val > 1e-4 {
         snap.inv_pre_exposure_val
@@ -6623,7 +6739,21 @@ pub(crate) fn record_glass_reflections(
     engine.glass_frame_index = engine.glass_frame_index.wrapping_add(1);
     let ring = (glass_idx as usize) % RING_SLOTS;
     let base_slot = engine.glass_ring_base_slots[ring];
-    let (cur_view, cam_data, eye_world) = build_view_and_camera(&view, render);
+    let (cur_view, mut cam_data, eye_world) = build_view_and_camera(&view, render);
+    // BUG-13: Pass live retail GTA VI secondary-bounce RTGI direct-sun & emissive scales
+    // (`75aa1158:0034cc..003bc4`: `s48[+0x710] * (s61[+0xB4]/s61[+0x54]) * 0.81`) to `V2ClosestHit`
+    // (`pathVertexIndex >= 2`) via unused `PathTracerCameraData._padding1/_padding2` (primary vertex 1
+    // in `V2RayGen` stays 1.00x untouched!).
+    cam_data._padding1 = if snap.has_rt_sun_bounce_scale {
+        snap.rt_sun_bounce_scale
+    } else {
+        1.0
+    };
+    cam_data._padding2 = if snap.has_rt_emissive_scale {
+        snap.rt_emissive_scale
+    } else {
+        1.0
+    };
 
     let inv_pre_exp = if snap.inv_pre_exposure_val > 1e-4 { snap.inv_pre_exposure_val } else { 1.0 };
     let pre_exp = 1.0 / inv_pre_exp;
@@ -6722,11 +6852,12 @@ pub(crate) fn record_glass_reflections(
     }
     let (cloud_params_off, cloud_params_count) = engine.persistent.write_glass_cloud_params(ring, gparams);
 
-    let carry_sharc = engine.stage3_carry.front().map(|c| c.sharc);
-    let carry_ff = engine.stage3_carry.front().map_or(40.0, |c| c.ff_threshold.max(10.0));
-    let carry_stencil = engine.stage3_carry.front().and_then(|c| c.gbuf_stencil.clone());
-    let carry_int_mask = engine.stage3_carry.front().and_then(|c| c.gbuf_interior_mask.clone());
-    let carry_depth = engine.stage3_carry.front().and_then(|c| c.primary_depth.clone());
+    let carry_sharc = engine.stage3_carry.back().map(|c| c.sharc);
+    let carry_ff = engine.stage3_carry.back().map_or(40.0, |c| c.ff_threshold.max(10.0));
+    let carry_stencil = engine.stage3_carry.back().and_then(|c| c.gbuf_stencil.clone());
+    let carry_int_mask = engine.stage3_carry.back().and_then(|c| c.gbuf_interior_mask.clone());
+    let carry_depth = engine.stage3_carry.back().and_then(|c| c.primary_depth.clone());
+    let carry_frame_key = engine.stage3_carry.back().map_or_else(|| super::bridge::presented_frame(), |c| u64::from(c.frame_idx));
     let has_glass_ssr = carry_depth.is_some()
         && engine.prev_post_stage9_valid
         && engine.prev_post_stage9_pre_exp > 1e-6
@@ -6737,9 +6868,10 @@ pub(crate) fn record_glass_reflections(
         1.0
     };
 
-    // Dedicated ping-pong temporal EMA state for `V2GlassReflCS`: guard flips on `cur_frame`
-    // so GTA VI's dual `[80, 88]` alpha-resolve calls on the same frame share identical history!
-    let cur_frame = super::bridge::presented_frame();
+    // Dedicated ping-pong temporal EMA state for `V2GlassReflCS`: guard flips on `carry.frame_idx`
+    // (unique per recorded frame even when 2 frames record ahead of 1 `present()`, while keeping
+    // GTA VI's dual `[80, 88]` alpha-resolve calls on the same frame sharing identical history!).
+    let cur_frame = carry_frame_key;
     let new_glass_frame = cur_frame != engine.glass_refl_last_frame;
     if new_glass_frame && engine.glass_refl_hist_valid {
         engine.glass_refl_hist_ping = !engine.glass_refl_hist_ping;
@@ -7399,7 +7531,7 @@ pub(crate) fn record_glass_trans_prefilter_mip(
     let mip1_h = (h >> 1).max(1);
     let cur_pre_exp = engine
         .stage3_carry
-        .front()
+        .back()
         .map_or(1.0f32, |c| c.pre_exp)
         .max(1e-6);
     let hist_pair = engine
@@ -7465,7 +7597,7 @@ pub(crate) fn record_glass_trans_prefilter_mip(
 
     let eff_post_exp = engine
         .stage3_carry
-        .front()
+        .back()
         .map_or(1.0f32, |c| {
             let te = if c.snap.title_exp_linear > 1e-6 { c.snap.title_exp_linear } else { 0.05 };
             (te / c.pre_exp.max(1e-6)).clamp(0.02, 20.0)
@@ -7583,7 +7715,7 @@ pub(crate) fn record_glass_trans_blur(
 
     let eff_post_exp = engine
         .stage3_carry
-        .front()
+        .back()
         .map_or(1.0f32, |c| {
             let te = if c.snap.title_exp_linear > 1e-6 { c.snap.title_exp_linear } else { 0.05 };
             (te / c.pre_exp.max(1e-6)).clamp(0.02, 20.0)
@@ -7647,7 +7779,7 @@ pub(crate) fn record_water_seabed_denoise_pass1(
     let mv_tex = fr.motion_vectors.clone();
     let cur_pre_exp = engine
         .stage3_carry
-        .front()
+        .back()
         .map_or(1.0f32, |c| c.pre_exp)
         .max(1e-6);
     let Some((view_heap_ptr, view_heap)) = Some((list.views().seen_heap().as_raw() as usize, super::bridge::V2Heap::new(list.views()))) else {
@@ -7909,7 +8041,7 @@ mod tests {
             spot_beam: [0.0; 4],
             clip_planes: 0,
             clip_invert: false,
-            clip_plane_data: [[0.0; 4]; 4],
+            clip_plane_data: [[0.0; 4]; 12],
             shadow_idx: 511,
             shadow_strength: 255,
             owner_key52: 0,
@@ -7941,7 +8073,7 @@ mod tests {
             spot_beam: [0.0; 4],
             clip_planes: 0,
             clip_invert: false,
-            clip_plane_data: [[0.0; 4]; 4],
+            clip_plane_data: [[0.0; 4]; 12],
             shadow_idx: 511,
             shadow_strength: 255,
             owner_key52: 0,
@@ -8000,7 +8132,7 @@ mod tests {
                 spot_beam: [0.0; 4],
                 clip_planes: 0,
                 clip_invert: false,
-                clip_plane_data: [[0.0; 4]; 4],
+                clip_plane_data: [[0.0; 4]; 12],
                 shadow_idx: 511,
                 shadow_strength: 255,
                 owner_key52: 0,

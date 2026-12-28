@@ -1364,6 +1364,37 @@ impl DecodedView {
     pub(crate) fn eye_position(&self) -> [f32; 3] {
         self.eye
     }
+
+    /// Constructs a `DecodedView` from Stock `rr::View` matrices (already camera-relative
+    /// `world_to_view` / `view_to_world` + unjittered `projection` + NDC `jitter`).
+    pub(crate) fn from_matrices(
+        world_to_view: [[f32; 4]; 4],
+        view_to_world: [[f32; 4]; 4],
+        projection: [[f32; 4]; 4],
+        eye: [f32; 3],
+        jitter: [f32; 2],
+    ) -> Self {
+        let inverse_projection = invert_4x4(&projection);
+        let scale = [projection[0][0], projection[1][1]];
+        Self {
+            view_to_world,
+            world_to_view,
+            projection,
+            inverse_projection,
+            eye,
+            jitter,
+            scale,
+        }
+    }
+
+    /// Exact match to Stock `rr::View::moved`: compares NDC `self.jitter` against pixel-space
+    /// `dlss.rs` `jitter_px` (`[-0.5, +0.5]`) within `0.015 px`.
+    #[inline]
+    pub(crate) fn matches_pixel_jitter(&self, jitter_px: [f32; 2], render: [u32; 2]) -> bool {
+        (0..2).all(|a| {
+            (self.jitter[a] * render[a] as f32 * [-0.5, 0.5][a] - jitter_px[a]).abs() < 0.015
+        })
+    }
 }
 
 fn invert_4x4(m: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {

@@ -569,9 +569,9 @@ impl Default for NeeatControlData {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RageLightClipData {
-    pub clip_planes: [[f32; 4]; 4],
+    pub clip_planes: [[f32; 4]; 12],
     pub light_pos_inv_rmax_sq: [f32; 4], // xyz = camera-relative light center, w = 1 / r_max^2
-    pub meta: [u32; 4],                  // x = clip_count | (clip_invert<<3) | (area_mip_count<<4), y = rect fade / r_bulb^2, z = kind | (r18_hi16 << 16), w = flags | (rect_hair_scale<<16)
+    pub meta: [u32; 4],                  // x = clip_count(0..11) | (clip_invert<<4) | (area_mip_count<<8), y = rect fade / r_bulb^2, z = kind | (r18_hi16 << 16), w = flags | (rect_hair_scale<<16)
     pub axis_a_hw: [f32; 4],             // xyz = tangent_a, w = half_width
     pub axis_c_hh: [f32; 4],             // xyz = axis_c (dir x tangent_a), w = half_height
     pub barn_doors: [f32; 4],            // [a_scale, a_bias, c_scale, c_bias]
@@ -765,7 +765,7 @@ mod tests {
         assert_eq!(size_of::<PolymorphicLightInfoEx>(), 16);
         assert_eq!(size_of::<NeeatControlData>(), 576);
         assert_eq!(size_of::<PatchLocalLightMeta>(), 32);
-        assert_eq!(size_of::<RageLightClipData>(), 240);
+        assert_eq!(size_of::<RageLightClipData>(), 368);
     }
 
     #[test]

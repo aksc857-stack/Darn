@@ -1624,6 +1624,10 @@ inline void RageDecodeSecondarySurface(
                     // Exact RAGE 9 SpecularTex PRM layout: `.r` = metallic, `.g` = roughness, `.b` = AO.
                     mat.metallic = saturate(specS.r);
                     mat.roughness = clamp(saturate(specS.g), 0.05f, 0.96f);
+                    // BUG-13: Apply RAGE 9 PRM baked AO (`.b`) on secondary architectural diffuse bounces
+                    // so recessed concrete/stucco/masonry crevices don't over-bounce flat GI energy!
+                    if (!usedVehPaint && specS.b < 0.99f)
+                        mat.diffuse *= lerp(0.35f, 1.0f, saturate(specS.b));
                     if (usedVehPaint)
                     {
                         if (typeId == 402u)
@@ -1649,6 +1653,21 @@ inline void RageDecodeSecondarySurface(
                         }
                     }
                 }
+            }
+        }
+        else if (!resolvedStudio && !resolvedVehGpu && !isPedHair && sidecar.specSrv >= 16u && sidecar.specSrv < heapLim)
+        {
+            // BUG-13: Diffuse GI bounce rays have wide ray cones (`wantDetail == false`), which previously
+            // skipped `specTex` entirely! Sample at a cheap high mip (`max(mipLevel, 2.0)`) so secondary
+            // architectural/ground diffuse bounces still apply RAGE 9 PRM baked AO (`.b`) & roughness (`.g`).
+            Texture2D<float4> specTex = ResourceDescriptorHeap[NonUniformResourceIndex(sidecar.specSrv)];
+            float4 specS = specTex.SampleLevel(s_MaterialSampler, uv, max(mipLevel, 2.0f));
+            if (all(isfinite(specS.rgb)))
+            {
+                mat.metallic = saturate(specS.r);
+                mat.roughness = clamp(saturate(specS.g), 0.05f, 0.96f);
+                if (specS.b < 0.99f)
+                    mat.diffuse *= lerp(0.35f, 1.0f, saturate(specS.b));
             }
         }
         // Live per-entity emissive evaluation (`t_EntityEmissive` `t54` via `t_RageAttributes[+20]` ->

@@ -221,6 +221,22 @@ pub struct FrameSnapshot {
     pub sky_fade_dist: f32,
     pub sky_global_scale: f32,
     pub has_sky_s48: bool,
+    /// Exact retail RTGI secondary-bounce multipliers (`75aa1158` / `a6478bc7` / `280ca1bc`):
+    /// - `s61[+0xB4]` (`rt_sun_lux`, secondary bounce direct sun intensity vs primary `s61[+0x54]`)
+    /// - `s48[+0x710]` (`rt_sun_s48_scale`, secondary bounce sun scale)
+    /// - `s48[+0x724]` (`rt_emissive_scale`, secondary bounce emissive scale)
+    /// - `s48[+0x7A8..+0x7C0]` (`fg_gi_scale_a`, `fg_gi_scale_b`, `CS_FinalGather` diffuse GI RGB scales)
+    pub rt_sun_lux: f32,
+    pub has_rt_sun_lux: bool,
+    pub rt_sun_s48_scale: f32,
+    pub has_rt_sun_s48: bool,
+    pub rt_emissive_scale: f32,
+    pub has_rt_emissive_scale: bool,
+    pub fg_gi_scale_a: [f32; 3],
+    pub fg_gi_scale_b: [f32; 3],
+    pub has_fg_gi_scale: bool,
+    pub rt_sun_bounce_scale: f32,
+    pub has_rt_sun_bounce_scale: bool,
     pub title_exp_linear: f32,
     pub inv_pre_exposure_val: f32,
     /// Exact live `g_LuxCompressionInfo[0].z` (`+0x08`, `CBV[+0x50]` in `SetLuxCompressionInfo`)
@@ -2306,9 +2322,25 @@ pub(crate) fn capture_lighting_buffers(
                 .unwrap_or_else(|e| e.into_inner())
                 .copy_from(list, &cs_sub, 8);
         }
-        if s48.size >= 1836 {
-            // Retail `b48d48f8:0x2504..0x2574` / `06bb6e72:0x0cf0`: live sky nearScale (+0x71C),
-            // fadeDist (+0x720), and globalScale (+0x728).
+        if s48.size >= 1984 {
+            // Retail `75aa1158` / `b48d48f8` / `280ca1bc`: copy `s48[+0x710..+0x7C0]` (176 B):
+            //   +0x710 (off 0):   RT sun bounce scale (`75aa1158:0034cc`)
+            //   +0x71C (off 12):  sky nearScale
+            //   +0x720 (off 16):  sky fadeDist
+            //   +0x724 (off 20):  RT emissive bounce scale (`75aa1158:006b38`)
+            //   +0x728 (off 24):  sky globalScale
+            //   +0x7A8 (off 152): CS_FinalGather diffuse GI RGB scale A (`280ca1bc:000320`)
+            //   +0x7B4 (off 164): CS_FinalGather diffuse GI RGB scale B (`280ca1bc:000404`)
+            let sky_sub = BufferSlice {
+                resource: s48.resource.clone(),
+                offset: s48.offset + 1808,
+                size: 176,
+            };
+            RING_SKY_S48
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .copy_from(list, &sky_sub, 176);
+        } else if s48.size >= 1836 {
             let sky_sub = BufferSlice {
                 resource: s48.resource.clone(),
                 offset: s48.offset + 1820,
@@ -2323,15 +2355,18 @@ pub(crate) fn capture_lighting_buffers(
     if let Some(s61) = sun_s61
         && s61.size >= 88
     {
+        // Copy both primary `s61[+0x54]` (`sun_lux`) and secondary RTGI `s61[+0xB4]` (`rt_sun_lux`,
+        // `75aa1158:0038ec` / `a6478bc7:004bd8`) in a single 100 B readback when available!
+        let copy_len = if s61.size >= 184 { 100u64 } else { 4u64 };
         let sub = BufferSlice {
             resource: s61.resource.clone(),
             offset: s61.offset + 84,
-            size: 4,
+            size: copy_len,
         };
         RING_SUN_S61
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .copy_from(list, &sub, 4);
+            .copy_from(list, &sub, copy_len);
     }
     if cloud_s15.is_some_and(|b| b.size >= 576) || cloud_s15_cpu.is_some() {
         let frame = super::bridge::presented_frame() + 1;
@@ -2675,20 +2710,32 @@ pub fn poll_readbacks() {
                 let sky48_buf = sky48_ready.and_then(|(s, f)| {
                     rsky48.last_polled_frame = f;
                     let sl = rsky48.slot_slice(s);
-                    (sl.len() >= 16).then(|| {
-                        let mut a = [0u8; 16];
-                        a.copy_from_slice(&sl[..16]);
-                        a
-                    })
+                    if sl.len() >= 176 {
+                        let mut a = [0u8; 176];
+                        a.copy_from_slice(&sl[..176]);
+                        Some((a, true))
+                    } else if sl.len() >= 16 {
+                        let mut a = [0u8; 176];
+                        a[12..28].copy_from_slice(&sl[..16]);
+                        Some((a, false))
+                    } else {
+                        None
+                    }
                 });
                 let s61_buf = s61_ready.and_then(|(s, f)| {
                     r61.last_polled_frame = f;
                     let sl = r61.slot_slice(s);
-                    (sl.len() >= 4).then(|| {
-                        let mut a = [0u8; 4];
-                        a.copy_from_slice(&sl[..4]);
-                        a
-                    })
+                    if sl.len() >= 100 {
+                        let mut a = [0u8; 100];
+                        a.copy_from_slice(&sl[..100]);
+                        Some((a, true))
+                    } else if sl.len() >= 4 {
+                        let mut a = [0u8; 100];
+                        a[..4].copy_from_slice(&sl[..4]);
+                        Some((a, false))
+                    } else {
+                        None
+                    }
                 });
                 let cone_buf = cone_ready.and_then(|(s, f)| {
                     rcone.rb.last_polled_frame = f;
@@ -3094,10 +3141,10 @@ pub fn poll_readbacks() {
                     snap.has_interior_sky_tint = true;
                 }
             }
-            if let Some(ref sk) = sky48_bytes {
-                let near_scale = rf(sk, 0);
-                let fade_dist = rf(sk, 4);
-                let global_scale = rf(sk, 12);
+            if let Some((ref sk, full_176)) = sky48_bytes {
+                let near_scale = rf(sk, 12);
+                let fade_dist = rf(sk, 16);
+                let global_scale = rf(sk, 24);
                 if near_scale.is_finite() && near_scale >= 0.0 && near_scale <= 16.0 {
                     snap.sky_near_scale = near_scale;
                     snap.has_sky_s48 = true;
@@ -3109,6 +3156,33 @@ pub fn poll_readbacks() {
                     snap.sky_global_scale = global_scale;
                     snap.has_sky_s48 = true;
                 }
+                if full_176 {
+                    let rt_sun = rf(sk, 0);
+                    let rt_emis = rf(sk, 20);
+                    let fg_a = [rf(sk, 152), rf(sk, 156), rf(sk, 160)];
+                    let fg_b = [rf(sk, 164), rf(sk, 168), rf(sk, 172)];
+                    if rt_sun.is_finite() && rt_sun >= 0.0 && rt_sun <= 16.0 {
+                        snap.rt_sun_s48_scale = rt_sun;
+                        snap.has_rt_sun_s48 = true;
+                    }
+                    if rt_emis.is_finite() && rt_emis >= 0.0 && rt_emis <= 16.0 {
+                        snap.rt_emissive_scale = rt_emis;
+                        snap.has_rt_emissive_scale = true;
+                    }
+                    if fg_a.iter().all(|v| v.is_finite()) && fg_b.iter().all(|v| v.is_finite()) {
+                        snap.fg_gi_scale_a = fg_a;
+                        snap.fg_gi_scale_b = fg_b;
+                        snap.has_fg_gi_scale = true;
+                    }
+                }
+            }
+            let rt_sun_lux_opt = s61_bytes
+                .as_ref()
+                .and_then(|(x, full_100)| full_100.then(|| rf(x, 96)))
+                .filter(|v| v.is_finite() && *v >= 0.0 && *v < 500_000.0);
+            if let Some(rtl) = rt_sun_lux_opt {
+                snap.rt_sun_lux = rtl;
+                snap.has_rt_sun_lux = true;
             }
             static ONCE_SKY_S48: std::sync::Once = std::sync::Once::new();
             if sky48_bytes.is_some() {
@@ -3117,7 +3191,13 @@ pub fn poll_readbacks() {
                         sky_near_scale = snap.sky_near_scale,
                         sky_fade_dist = snap.sky_fade_dist,
                         sky_global_scale = snap.sky_global_scale,
-                        "RTXPT v2 live retail s48 sky modifiers (+0x71C..+0x728)"
+                        rt_sun_s48_scale = snap.rt_sun_s48_scale,
+                        rt_emissive_scale = snap.rt_emissive_scale,
+                        rt_sun_lux = snap.rt_sun_lux,
+                        has_rt_sun_lux = snap.has_rt_sun_lux,
+                        fg_gi_scale_a = ?snap.fg_gi_scale_a,
+                        fg_gi_scale_b = ?snap.fg_gi_scale_b,
+                        "RTXPT v2 live retail s48/s61 sky & RTGI bounce modifiers (+0x710..+0x7C0, s61+0xB4)"
                     );
                 });
             }
@@ -3136,7 +3216,7 @@ pub fn poll_readbacks() {
             let dir_z = if dlen > 0.5 { -neg_dir[2] / dlen } else { 0.0 };
             let sun_lux = s61_bytes
                 .as_ref()
-                .map(|x| rf(x, 0))
+                .map(|(x, _)| rf(x, 0))
                 .filter(|v| v.is_finite() && *v >= 0.0 && *v < 500_000.0)
                 .unwrap_or_else(|| {
                     if dir_z > 0.02 && base_rgb[0].max(base_rgb[1]).max(base_rgb[2]) > 1e-4 {
@@ -3145,6 +3225,21 @@ pub fn poll_readbacks() {
                         0.0
                     }
                 });
+            if snap.has_rt_sun_lux || snap.has_rt_sun_s48 {
+                let sun_ratio = if snap.has_rt_sun_lux && sun_lux > 1.0 {
+                    (snap.rt_sun_lux / sun_lux).clamp(0.05, 1.5)
+                } else {
+                    1.0
+                };
+                let s48_mul = if snap.has_rt_sun_s48 {
+                    snap.rt_sun_s48_scale.clamp(0.05, 2.0)
+                } else {
+                    1.0
+                };
+                // Retail `75aa1158:0034cc..003bc4`: `s48[+0x710] * (s61[+0xB4] / s61[+0x54]) * 0.81`.
+                snap.rt_sun_bounce_scale = (sun_ratio * s48_mul * 0.81).clamp(0.05, 1.5);
+                snap.has_rt_sun_bounce_scale = true;
+            }
             let s48_raw_ang = s48_bytes
                 .as_ref()
                 .map(|x| rf(x, 0).atan2(rf(x, 4)))

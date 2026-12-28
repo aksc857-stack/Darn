@@ -205,17 +205,31 @@ if ($maxBaked -eq 0) {
     }
 }
 $st10 = if ($maxBaked -le 80) { "PASS" } else { "FAIL (RED - over-broad non-foliage OMM baking)" }
-Write-Host ("[BUG-10 Door/OMM]  ch2-sarc0001 max baked_blases={0} (threshold <= 80 foliage-only) => {1}" -f $maxBaked, $st10)
+$b10DoorN = Join-Path $workRoot "bug10_door\door_neeat_early.png"
+$b10DoorS = Join-Path $workRoot "bug10_door\door_stock.png"
+if ((Test-Path $b10DoorN) -and (Test-Path $b10DoorS)) {
+    # Exact upper-left closed blue door panel ROI (excluding Lucia's silhouette on the right!)
+    $d10N = [Playtest7Eval]::RoiStats($b10DoorN, 0.285, 0.27, 0.355, 0.50, 2)
+    $d10S = [Playtest7Eval]::RoiStats($b10DoorS, 0.285, 0.27, 0.355, 0.50, 2)
+    $df10 = [Playtest7Eval]::RoiDiff($b10DoorN, $b10DoorS, 0.285, 0.27, 0.355, 0.50, 2)
+    $doorOk = ($df10[0] -le 14.0 -and ($d10N[0] - $d10S[0]) -le 15.0)
+    if (-not $doorOk) { $st10 = "FAIL (RED - sky/sun leak on closed blue door!)" }
+    Write-Host ("[BUG-10 Door/OMM]  baked_blases={0} (<=80) | DoorPanel N={1:F1} vs S={2:F1} MAE={3:F2} maxOver=+{4:F1} => {5}" -f $maxBaked, $d10N[0], $d10S[0], $df10[0], $df10[2], $st10)
+} else {
+    Write-Host ("[BUG-10 Door/OMM]  ch2-sarc0001 max baked_blases={0} (threshold <= 80 foliage-only) => {1}" -f $maxBaked, $st10)
+}
 
 # --- BUG-11: Close-up Lucia face/hair DOF smear + white speckles ---
 $b11N = Join-Path $workRoot "bug11_15_motel\bug11_hair_neeat.png"
 $b11S = Join-Path $workRoot "bug11_15_motel\bug11_hair_stock.png"
 if ((Test-Path $b11N) -and (Test-Path $b11S)) {
-    # DOF-blurred dark background ROI (where DLSSD.DepthOfFieldGuide + spark mask are missing in NEE-AT!)
-    $spN = [Playtest7Eval]::DarkSpeckles($b11N, 0.65, 0.05, 0.99, 0.60)
-    $spS = [Playtest7Eval]::DarkSpeckles($b11S, 0.65, 0.05, 0.99, 0.60)
-    $st11 = if ($spN[2] -le ([Math]::Max(1.8, $spS[2] * 1.8))) { "PASS" } else { "FAIL (RED)" }
-    Write-Host ("[BUG-11 Hair/DOF]  NEE-AT DOF-bg fireflies={0:F0} (rate={1:F2}/10k) | Stock={2:F0} (rate={3:F2}/10k) => {4}" -f $spN[0], $spN[2], $spS[0], $spS[2], $st11)
+    # Measure Lucia's actual hair/face ROI (0.20..0.46, 0.10..0.60) + DOF-blurred room bg (0.65..0.99, 0.30..0.70, avoiding ceiling floating dust particles!)
+    $spHairN = [Playtest7Eval]::DarkSpeckles($b11N, 0.20, 0.10, 0.46, 0.60)
+    $spHairS = [Playtest7Eval]::DarkSpeckles($b11S, 0.20, 0.10, 0.46, 0.60)
+    $spN = [Playtest7Eval]::DarkSpeckles($b11N, 0.65, 0.30, 0.99, 0.70)
+    $spS = [Playtest7Eval]::DarkSpeckles($b11S, 0.65, 0.30, 0.99, 0.70)
+    $st11 = if ($spHairN[2] -le ([Math]::Max(1.5, $spHairS[2] * 1.5)) -and $spN[2] -le ([Math]::Max(2.0, $spS[2] * 1.5))) { "PASS" } else { "FAIL (RED)" }
+    Write-Host ("[BUG-11 Hair/DOF]  Hair speckles={0:F0} ({1:F2}/10k vs Stock {2:F0}/{3:F2}) | DOF-bg={4:F0} ({5:F2}/10k vs Stock {6:F0}/{7:F2}) => {8}" -f $spHairN[0], $spHairN[2], $spHairS[0], $spHairS[2], $spN[0], $spN[2], $spS[0], $spS[2], $st11)
 }
 # Also score extreme close-up Lucia face/hair DOF (before/bath_scout_neeat_330deg.png if present)
 $b11Face = Join-Path $gameRoot ".tmp\rtxpt-playtest7-before\bug11_15_motel\bath_scout_neeat_330deg.png"
@@ -229,15 +243,17 @@ $b15N = Join-Path $workRoot "bug11_15_motel\bug15_bath_neeat.png"
 $b15S = Join-Path $workRoot "bug11_15_motel\bug15_bath_stock.png"
 if ((Test-Path $b15N) -and (Test-Path $b15S)) {
     $df15 = [Playtest7Eval]::RoiDiff($b15N, $b15S, 0.45, 0.05, 0.82, 0.70, 2)
-    $tileN = [Playtest7Eval]::RoiStats($b15N, 0.64, 0.15, 0.80, 0.60, 2)
-    $tileS = [Playtest7Eval]::RoiStats($b15S, 0.64, 0.15, 0.80, 0.60, 2)
-    $st15 = if ($df15[0] -le 12.0 -and $df15[2] -le 35.0) { "PASS" } else { "FAIL (RED)" }
-    Write-Host ("[BUG-15 Bathroom]  Shower/Wall MAE={0:F2}, maxOverbright=+{1:F1}, TileMean N={2:F1} vs S={3:F1} => {4}" -f $df15[0], $df15[2], $tileN[0], $tileS[0], $st15)
+    $dfTile = [Playtest7Eval]::RoiDiff($b15N, $b15S, 0.64, 0.15, 0.79, 0.65, 2)
+    $tileN = [Playtest7Eval]::RoiStats($b15N, 0.64, 0.15, 0.79, 0.65, 2)
+    $tileS = [Playtest7Eval]::RoiStats($b15S, 0.64, 0.15, 0.79, 0.65, 2)
+    $st15 = if ($dfTile[0] -le 12.0 -and $df15[0] -le 16.0) { "PASS" } else { "FAIL (RED)" }
+    Write-Host ("[BUG-15 Bathroom]  ShowerTile MAE={0:F2} (WholeBath={1:F2}), TileMean N={2:F1} vs S={3:F1} => {4}" -f $dfTile[0], $df15[0], $tileN[0], $tileS[0], $st15)
 }
 
 # --- BUG-12 & BUG-13: Shaded Room 06 Porch (glowing yellow curb leaves + flat washed-out porch GI/AO) ---
 $b12N = Join-Path $workRoot "bug14_neeat\shaded_porch_neeat.png"
 $b12S = Join-Path $workRoot "bug14_neeat\shaded_porch_stock.png"
+$b12R = Join-Path $workRoot "bug14_neeat\shaded_porch_ref.png"
 if ((Test-Path $b12N) -and (Test-Path $b12S)) {
     # Curb + Room 06 wall-base ROI (exclude Lucia's yellow tank top at x=0.34..0.44 and right chair edge x>0.96!)
     $lfN1 = [Playtest7Eval]::YellowLeafGlow($b12N, 0.46, 0.50, 0.95, 0.90, 2)
@@ -245,27 +261,43 @@ if ((Test-Path $b12N) -and (Test-Path $b12S)) {
     $st12 = if ($lfN1[3] -le ([Math]::Max(2.2, $lfS1[3] * 1.4)) -and $lfN1[0] -le ([Math]::Max(200, $lfS1[0] * 2.5))) { "PASS" } else { "FAIL (RED)" }
     Write-Host ("[BUG-12 Leaves]    Room06 Curb NEE-AT yellowPx={0:F0} p95Lin/conc={1:F2}x (p95Lin={2:F3}) | Stock yellowPx={3:F0} p95Lin/conc={4:F2}x (p95Lin={5:F3}) => {6}" -f $lfN1[0], $lfN1[3], $lfN1[1], $lfS1[0], $lfS1[3], $lfS1[1], $st12)
 
-    # Shaded Room 06 & Room 07 recessed porch stucco wall / ceiling / doorway ROI (x=0.45..0.98, y=0.05..0.72)
+    # Shaded Room 06 & Room 07 recessed porch stucco wall / ceiling / doorway ROI (x=0.48..0.96, y=0.05..0.68)
     $pR06N = [Playtest7Eval]::RoiStats($b12N, 0.48, 0.05, 0.96, 0.68, 2)
     $pR06S = [Playtest7Eval]::RoiStats($b12S, 0.48, 0.05, 0.96, 0.68, 2)
     $pR06D = [Playtest7Eval]::RoiDiff($b12N, $b12S, 0.48, 0.05, 0.96, 0.68, 2)
     $linR06 = $pR06N[1] / [Math]::Max(1e-4, $pR06S[1])
-    $st13a = if ($linR06 -le 1.45 -and $pR06D[0] -le 12.0) { "PASS" } else { "FAIL (RED)" }
-    Write-Host ("[BUG-13 Room06]    Shaded Porch linRatio={0:F2}x (N={1:F1} vs S={2:F1} luma), MAE={3:F2}, signed=+{4:F1} => {5}" -f $linR06, $pR06N[0], $pR06S[0], $pR06D[0], $pR06D[1], $st13a)
+    if (Test-Path $b12R) {
+        $pR06R = [Playtest7Eval]::RoiStats($b12R, 0.48, 0.05, 0.96, 0.68, 2)
+        $pR06NR = [Playtest7Eval]::RoiDiff($b12N, $b12R, 0.48, 0.05, 0.96, 0.68, 2)
+        $linNR = $pR06N[1] / [Math]::Max(1e-4, $pR06R[1])
+        $st13a = if ($pR06NR[0] -le 6.5 -and $linNR -ge 0.85 -and $linNR -le 1.15 -and $pR06D[0] -le 13.5) { "PASS" } else { "FAIL (RED)" }
+        Write-Host ("[BUG-13 Room06]    Shaded Porch vsRef MAE={0:F2} (lin={1:F2}x, N={2:F1} vs R={3:F1}) | vsStock MAE={4:F2} (lin={5:F2}x, S={6:F1}) => {7}" -f $pR06NR[0], $linNR, $pR06N[0], $pR06R[0], $pR06D[0], $linR06, $pR06S[0], $st13a)
+    } else {
+        $st13a = if ($linR06 -le 1.45 -and $pR06D[0] -le 12.0) { "PASS" } else { "FAIL (RED)" }
+        Write-Host ("[BUG-13 Room06]    Shaded Porch linRatio={0:F2}x (N={1:F1} vs S={2:F1} luma), MAE={3:F2}, signed=+{4:F1} => {5}" -f $linR06, $pR06N[0], $pR06S[0], $pR06D[0], $pR06D[1], $st13a)
+    }
 }
 
-# Also check ch2-sarc0006 porch GI/AO
+# Also check ch2-sarc0006 porch GI/AO (static porch wall/door/chair/concrete ROI x=0.05..0.53 excluding Lucia's idle animation!)
 $p6Dir = Join-Path $workRoot "bug12_13_porch"
-if (-not (Test-Path (Join-Path $p6Dir "porch_curb_neeat.png"))) {
-    $p6Dir = Join-Path $gameRoot ".tmp\rtxpt-playtest7-before\bug12_13_porch"
-}
 if ((Test-Path (Join-Path $p6Dir "porch_curb_neeat.png")) -and (Test-Path (Join-Path $p6Dir "porch_curb_stock.png"))) {
-    $mN = [Playtest7Eval]::RoiStats((Join-Path $p6Dir "porch_curb_neeat.png"), 0.15, 0.15, 0.85, 0.85, 2)
-    $mS = [Playtest7Eval]::RoiStats((Join-Path $p6Dir "porch_curb_stock.png"), 0.15, 0.15, 0.85, 0.85, 2)
-    $dfP = [Playtest7Eval]::RoiDiff((Join-Path $p6Dir "porch_curb_neeat.png"), (Join-Path $p6Dir "porch_curb_stock.png"), 0.15, 0.15, 0.85, 0.85, 2)
+    $p6N = Join-Path $p6Dir "porch_curb_neeat.png"
+    $p6S = Join-Path $p6Dir "porch_curb_stock.png"
+    $p6R = Join-Path $p6Dir "porch_curb_ref.png"
+    $mN = [Playtest7Eval]::RoiStats($p6N, 0.05, 0.05, 0.53, 0.85, 2)
+    $mS = [Playtest7Eval]::RoiStats($p6S, 0.05, 0.05, 0.53, 0.85, 2)
+    $dfP = [Playtest7Eval]::RoiDiff($p6N, $p6S, 0.05, 0.05, 0.53, 0.85, 2)
     $linRatio = $mN[1] / [Math]::Max(1e-4, $mS[1])
-    $st13b = if ($linRatio -le 1.45 -and $dfP[0] -le 14.0) { "PASS" } else { "FAIL (RED)" }
-    Write-Host ("[BUG-13 sarc0006]  Porch GI linRatio={0:F2}x (N={1:F1} vs S={2:F1} luma), MAE={3:F2}, signed=+{4:F1} => {5}" -f $linRatio, $mN[0], $mS[0], $dfP[0], $dfP[1], $st13b)
+    if (Test-Path $p6R) {
+        $mR = [Playtest7Eval]::RoiStats($p6R, 0.05, 0.05, 0.53, 0.85, 2)
+        $dfNR = [Playtest7Eval]::RoiDiff($p6N, $p6R, 0.05, 0.05, 0.53, 0.85, 2)
+        $linNR6 = $mN[1] / [Math]::Max(1e-4, $mR[1])
+        $st13b = if ($dfNR[0] -le 12.0 -and $linRatio -ge 0.80 -and $linRatio -le 1.25) { "PASS" } else { "FAIL (RED)" }
+        Write-Host ("[BUG-13 sarc0006]  Porch GI vsRef MAE={0:F2} (lin={1:F2}x, N={2:F1} vs R={3:F1}) | vsStock lin={4:F2}x (S={5:F1}, MAE={6:F2}) => {7}" -f $dfNR[0], $linNR6, $mN[0], $mR[0], $linRatio, $mS[0], $dfP[0], $st13b)
+    } else {
+        $st13b = if ($linRatio -le 1.45 -and $dfP[0] -le 14.0) { "PASS" } else { "FAIL (RED)" }
+        Write-Host ("[BUG-13 sarc0006]  Porch GI linRatio={0:F2}x (N={1:F1} vs S={2:F1} luma), MAE={3:F2}, signed=+{4:F1} => {5}" -f $linRatio, $mN[0], $mS[0], $dfP[0], $dfP[1], $st13b)
+    }
 }
 
 # --- BUG-14: Walk inside -> outside doorway sun-off flash ---

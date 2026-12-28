@@ -754,6 +754,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                             color: v2_color,
                             depth: v2_depth,
                             motion_vectors: v2_mv,
+                            color_is_title_srv,
                             mv_scale_override,
                             guides,
                             ..
@@ -763,8 +764,16 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                                     asked.rays = Some(feature(ngx, asked.flags, list.as_raw(), most, output, auto_exposure, true)?);
                                 }
                                 let f = asked.rays.as_ref().ok_or("it is not made")?;
+                                // BUG-11: Run Stock's exact `rr::light` lone-spark suppression &
+                                // `DLSS.Input.Bias.Current.Color.Mask` on Arch 2A `color` (matches
+                                // Stock `dlss.rs:895-897` 1:1 to suppress 1-px hair & DOF fireflies!).
+                                let clean = if color_is_title_srv && hdr && rr::raw() {
+                                    rr::light(&renderer.device, list, &color, masks[0].as_deref(), render)
+                                } else {
+                                    None
+                                };
                                 let map = Map(f.params as *mut Params);
-                                map.resource(c"Color", v2_color.as_raw());
+                                map.resource(c"Color", clean.as_ref().map_or(v2_color.as_raw(), |c| c[0].as_raw()));
                                 map.resource(c"Output", between.as_ref().unwrap_or(&out.resource).as_raw());
                                 map.resource(c"Depth", v2_depth.as_raw());
                                 map.resource(c"MotionVectors", v2_mv.as_raw());
@@ -776,8 +785,10 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                                 map.resource(c"DLSSD.SpecularHitDistance", std::ptr::null_mut());
                                 map.resource(c"GBuffer.SpecularMvec", guides.specular_motion.as_ref().map_or(std::ptr::null_mut(), |m| m.as_raw()));
                                 map.resource(c"DLSSD.ScreenSpaceSubsurfaceScatteringGuide", guides.sss_guide.as_ref().map_or(std::ptr::null_mut(), |s| s.as_raw()));
-                                map.resource(c"DLSS.Input.Color.Before.Transparency", guides.color_before_transparency.as_ref().map_or(std::ptr::null_mut(), |c| c.as_raw()));
-                                map.resource(c"DLSS.Input.Bias.Current.Color.Mask", std::ptr::null_mut());
+                                // BUG-11: Bind exact NGX keys `DLSSD.ColorBeforeTransparency` & `DLSSD.DepthOfFieldGuide`.
+                                map.resource(c"DLSSD.ColorBeforeTransparency", guides.color_before_transparency.as_ref().map_or(std::ptr::null_mut(), |c| c.as_raw()));
+                                map.resource(c"DLSSD.DepthOfFieldGuide", guides.dof_guide.as_ref().map_or(std::ptr::null_mut(), |d| d.as_raw()));
+                                map.resource(c"DLSS.Input.Bias.Current.Color.Mask", clean.as_ref().map_or(std::ptr::null_mut(), |c| c[1].as_raw()));
                                 let w2v = guides.view.world_to_view;
                                 let mut of_world = w2v;
                                 for (axis, to) in of_world[3][..3].iter_mut().enumerate() {

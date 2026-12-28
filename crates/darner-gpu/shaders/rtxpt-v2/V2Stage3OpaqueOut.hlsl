@@ -319,7 +319,9 @@ void V2Stage3OpaqueOutCS(
         //    lighting field cleanly and preserves razor-sharp 4K vertical hair strands instead of blurring flat!
         if (opMatId == 6u)
         {
-            u_SpecularHitT[px] = 0.0f;
+            // Negative sentinel tells `V2FinalizeRrGuidesCS` to keep exact skinned hair MV and
+            // skip the 5x5 `u_SpecularHitT` filter so hair silhouettes never inherit background hitT.
+            u_SpecularHitT[px] = -1.0f;
             u_RRSpecMotionVectors[px] = u_MotionVectors[px].xy;
             uint g8 = (uint)round(saturate(t_RageExtra4[px].g) * 255.0f);
             float hairAO = (float)(g8 & 15u) * (1.0f / 15.0f);
@@ -330,8 +332,11 @@ void V2Stage3OpaqueOutCS(
             float specRoughM = lerp(0.65f * aRaw + 0.55f, 0.16f * aRaw + 1.4f, aRaw);
             float specAO = (1.40f * s + 0.30f) * specRoughM;
             float diffAO = 0.91f * s + 0.195f;
-            dAlb = saturate(dAlb * diffAO);
-            sAlb = saturate(sAlb * specAO);
+            // BUG-11: Re-floor modulated dark hair RR albedo guides (`>= 0.035 / 0.025`) so DLSS-RR
+            // demodulation never divides hair radiance by ~0.002 and amplifies 1-px highlights into
+            // sharp white firefly speckles inside DOF-blurred dark hair!
+            dAlb = max(saturate(dAlb * diffAO), 0.035f.xxx);
+            sAlb = max(saturate(sAlb * specAO), 0.025f.xxx);
             u_RRDiffuseAlbedo[px] = float4(dAlb, 1.0f);
             u_RRSpecAlbedo[px] = float4(sAlb, 1.0f);
         }
@@ -396,7 +401,9 @@ void V2Stage3OpaqueOutCS(
             }
             if (coatWOut > 0.02f && (flags & 16u) == 0u)
             {
-                u_RRNormalsAndRoughness[px] = float4(curNR.xyz, coatRoughOut);
+                // BUG-16: Write flat water/coat normal `specTraceN` on `WETCOAT` puddles so
+                // DLSS-RR specular guides match the flat mirror reflection normal instead of bumpy asphalt!
+                u_RRNormalsAndRoughness[px] = float4(specTraceN, coatRoughOut);
                 sAlb = saturate(max(sAlb, sAlb * (1.0f - coatF0Add) + coatF0Add.xxx));
                 u_RRSpecAlbedo[px] = float4(sAlb, 1.0f);
             }
@@ -439,8 +446,9 @@ void V2Stage3OpaqueOutCS(
                         float3 R = reflect(bcCamRay.dir, N);
                         float specOcc = Stage3EvalBentConeSpecOcc(B, lenSq, bcAo, N, R, bcRough, t_CloudShadowParams[509]);
 
-                        float specShare = max(sLum / max(dLum + sLum, 1e-4f), bcCoatW * 0.55f);
-                        specMul = lerp(1.0f, specOcc, saturate(specShare));
+                        // Exact retail `1cd9bc63`/`d45b2b89` contract: `t_RageBentCones` modulates specular only.
+                        float specShare = saturate(max(sLum / max(dLum + sLum, 1e-4f), bcCoatW * 0.55f));
+                        specMul = lerp(1.0f, specOcc, specShare);
                     }
                 }
                 // Note: recessed POM cavity occlusion (`disp0 > 0.005 m`) is applied physically to

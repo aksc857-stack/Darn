@@ -2415,6 +2415,9 @@ inline bool CamProbePointInSealedMloCanopy(float3 posW, out bool outHitCeil)
         }
         else
         {
+            // Inside an MLO room (e.g. `ch2-sarc0001`), the wall behind the camera can be
+            // frustum-culled in `SceneBVH`, leaving 3/4 canopy rays hitting the MLO shell/portals.
+            // Keep `hits >= 3u` so indoor dynamic props (closed blue door, TV) stay sealed indoors!
             if (hit)
             {
                 hits++;

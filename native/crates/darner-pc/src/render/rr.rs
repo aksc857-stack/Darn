@@ -403,6 +403,45 @@ pub(super) fn latest_glass_for_v2(max_age: u64, now_frame: u64, render: [u32; 2]
     Some(layer)
 }
 
+/// Exposes Native's exact Frame-N camera (`TOLD.cameras`) matched by pixel `jitter` (`View::moved`)
+/// to RTXPT v2's `finalize_rr_guides` (`dlss.rs`), guaranteeing 0-frame `SpecMV` sync with
+/// `primary_motion` even when Stage-3 and Stage-9 record on parallel threads or a frame stalls!
+pub(super) fn latest_camera_for_v2(
+    depth_id: u32,
+    render: [u32; 2],
+    jitter_px: [f32; 2],
+    now_frame: u64,
+) -> Option<super::rtxpt_v2::bridge::DecodedView> {
+    let told = held(&TOLD);
+    let fits = |c: &&Camera| {
+        c.size == render
+            && (depth_id == 0 || c.depth == depth_id)
+            && (now_frame == 0 || now_frame.abs_diff(c.frame) <= FRESH)
+    };
+    let of = |ok: &dyn Fn(&&Camera) -> bool| {
+        told.cameras.iter().rev().filter(fits).find(ok).map(|c| c.view)
+    };
+    let moved = |c: &&Camera| c.view.moved(jitter_px, render);
+    let v = of(&|c| c.drawn && moved(c))
+        .or_else(|| of(&moved))
+        .or_else(|| {
+            // Also check cameras with any matching size when depth_id aliases between passes.
+            told.cameras
+                .iter()
+                .rev()
+                .filter(|c| c.size == render && (now_frame == 0 || now_frame.abs_diff(c.frame) <= FRESH))
+                .find(|c| c.view.moved(jitter_px, render))
+                .map(|c| c.view)
+        })?;
+    Some(super::rtxpt_v2::bridge::DecodedView::from_matrices(
+        v.turned,
+        v.back,
+        v.projection,
+        v.eye,
+        v.jitter,
+    ))
+}
+
 /// The draw that writes how everything moved: its programs.
 const MOVED: [u64; 2] = [0x4adc_feaa_24ae_6450, 0x9ab9_6b7a_002d_6ac8];
 /// Dispatches that trace what is mirrored.

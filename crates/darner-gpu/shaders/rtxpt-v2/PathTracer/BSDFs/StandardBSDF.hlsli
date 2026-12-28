@@ -997,7 +997,9 @@ struct DarnerFalcorBSDF
             if (!(pdf > 1e-5f))
                 return false;
             float3 fVal = evalHairIndirect(wi, wo).rgb;
-            weight = min(fVal / pdf, float3(8.0f, 8.0f, 8.0f));
+            // BUG-11: Cap hair indirect throughput weight (`2.5` vs `8.0`) so anisotropic/isotropic
+            // PDF mismatches never inject 1-px white firefly speckles into DOF-blurred dark hair.
+            weight = min(fVal / pdf, float3(2.5f, 2.5f, 2.5f));
             return all(isfinite(weight));
         }
 

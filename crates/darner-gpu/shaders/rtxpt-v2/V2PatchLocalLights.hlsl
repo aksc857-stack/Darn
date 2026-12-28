@@ -55,7 +55,7 @@ struct PolymorphicLightInfoEx
 
 struct RageLightClipData
 {
-    float4 clipPlanes[4];
+    float4 clipPlanes[12];
     float4 lightPosInvRmaxSq;
     uint4 meta;
     float4 axisAHw;
@@ -457,10 +457,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
             liveR74_78.y,
             liveR50);
 
-        uint liveClipCnt = ((r18 & (1u << 24u)) != 0u) ? min((w3cLive >> 24u) & 0xFFu, 4u) : 0u;
+        uint liveClipCnt = ((r18 & (1u << 24u)) != 0u) ? min((w3cLive >> 24u) & 0xFFu, 11u) : 0u;
         uint liveClipInv = (r18 >> 27u) & 1u;
         uint liveAreaMipCnt = (r10 >> 18u) & 0xFu;
-        cd.meta.x = liveClipCnt | (liveClipInv << 3u) | (liveAreaMipCnt << 4u);
+        cd.meta.x = liveClipCnt | (liveClipInv << 4u) | (liveAreaMipCnt << 8u);
         // Clip planes in GTA VI (`+0xA0 + k*32`) are in LIGHT-RELATIVE space (`dot(p - lightPos, pl.xyz) + pl.w`),
         // so `pl.w` is invariant to camera-eye deltas — NEVER shift `pl.w` by `eyeDelta` (which corrupts
         // `10,000`-scaled clip planes by `+-500` during camera pans and turns lamps off)!

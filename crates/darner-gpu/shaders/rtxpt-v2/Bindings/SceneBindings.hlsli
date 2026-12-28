@@ -56,9 +56,9 @@ Texture2D<float>                t_RageWaterDepth    : register(t32);
 // to `abi.rs::RageLightClipData`).
 struct RageLightClipData
 {
-    float4 clipPlanes[4];
+    float4 clipPlanes[12];
     float4 lightPosInvRmaxSq; // xyz = unshifted camera-relative light center, w = 1 / r_max^2
-    uint4  meta;              // x = clipCount(0..4) | (clipInvert<<3) | (areaMipCount<<4), y = kind==3 ? f16(fadeSlope)|(f16(fadeBias)<<16) : rBulbSq, z = kind | (r18_hi16<<16), w = barn/beam/cap | (f16(rectHairScale)<<16)
+    uint4  meta;              // x = clipCount(0..11) | (clipInvert<<4) | (areaMipCount<<8), y = kind==3 ? f16(fadeSlope)|(f16(fadeBias)<<16) : rBulbSq, z = kind | (r18_hi16<<16), w = barn/beam/cap | (f16(rectHairScale)<<16)
     float4 axisAHw;           // xyz = tangent_a, w = halfWidth
     float4 axisCHh;           // xyz = axis_c = cross(dir, tangent_a), w = halfHeight
     float4 barnDoors;         // [aScale, aBias, cScale, cBias]

@@ -430,7 +430,7 @@ impl PersistentResources {
         )?;
         super::bridge::set_res_name(&light_clips_gpu, || "rtxpt_v2.light_clips_gpu".to_owned());
         let (water_sample_cb, water_sample_cb_ptr) =
-            upload_buffer(device, cb_total * 2, "rtxpt_v2.water_sample_cb")?;
+            upload_buffer(device, cb_total * 3, "rtxpt_v2.water_sample_cb")?;
         let (water_cloud_params_buf, water_cloud_params_ptr) =
             upload_buffer(device, 8192 * (RING_SLOTS * 2) as u64, "rtxpt_v2.water_cloud_params")?;
 
@@ -694,7 +694,20 @@ impl PersistentResources {
 
     pub(crate) fn write_glass_cb(&self, ring: usize, cb: &SampleConstants) -> u64 {
         let off = ((ring % RING_SLOTS) + RING_SLOTS) as u64 * CB_SLOT_STRIDE;
-        // SAFETY: `water_sample_cb_ptr` is permanently mapped for `2 * RING_SLOTS * CB_SLOT_STRIDE` bytes.
+        // SAFETY: `water_sample_cb_ptr` is permanently mapped for `3 * RING_SLOTS * CB_SLOT_STRIDE` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (cb as *const SampleConstants).cast::<u8>(),
+                self.water_sample_cb_ptr.add(off as usize),
+                std::mem::size_of::<SampleConstants>(),
+            );
+            self.water_sample_cb.GetGPUVirtualAddress() + off
+        }
+    }
+
+    pub(crate) fn write_finalize_cb(&self, ring: usize, cb: &SampleConstants) -> u64 {
+        let off = ((ring % RING_SLOTS) + RING_SLOTS * 2) as u64 * CB_SLOT_STRIDE;
+        // SAFETY: `water_sample_cb_ptr` is permanently mapped for `3 * RING_SLOTS * CB_SLOT_STRIDE` bytes.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 (cb as *const SampleConstants).cast::<u8>(),

@@ -147,6 +147,14 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     //     collapse (unsigned `length(Nq - N)/dp` collapsed `4 m` flat-floor reflections to `8 cm`!).
     if (hwDepth > 0.0f && !waterInFront && !glassInFront)
     {
+        // BUG-11: Hair (`matId == 6`) marks `u_SpecularHitT < 0` in `V2Stage3OpaqueOut` so
+        // skinned hair keeps exact surface MV and never pulls adjacent background `hitT` via 5x5.
+        if (u_SpecularHitT[px] < 0.0f)
+        {
+            u_SpecularHitT[px] = 0.0f;
+            u_RRSpecMotionVectors[px] = rawTitleMv;
+            return;
+        }
         float4 nr = u_RRNormalsAndRoughness[px];
         float rough = saturate(nr.w);
         float specWeight = smoothstep(0.65f, 0.45f, rough);
@@ -226,7 +234,12 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         float hitT = hitTSum / float(hitCnt);
         float3 virtualPos = opaqueRay.origin + opaqueRay.dir * (surfDist + hitT);
         float2 virtMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(virtualPos, virtualPos).xy, invMvScale);
-        u_RRSpecMotionVectors[px] = lerp(rawTitleMv, virtMv, specWeight);
+        // BUG-16: Carry moving-reflector object velocity (`rawTitleMv - surfCamMv`) onto near
+        // reflections of moving cars/characters (0 on static world geometry!).
+        float2 surfCamMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(posW, posW).xy, invMvScale);
+        float2 objVel = rawTitleMv - surfCamMv;
+        float objW = saturate(1.0f / (1.0f + hitT * 0.25f));
+        u_RRSpecMotionVectors[px] = lerp(rawTitleMv, virtMv + objVel * objW, specWeight);
         return;
     }
 
