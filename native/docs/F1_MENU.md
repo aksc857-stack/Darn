@@ -519,6 +519,7 @@ and for the RTX 20 and 30 `mods.rs`, which loads the other maker's file only whe
 | Map controller buttons | controls.ini | nobody |
 | Stadia controller | menu `hid_pads` | nobody |
 | Steam Controller haptics | menu `sc_haptics` | works at once (`darner-input/src/dualsense.rs`, `darner-grips`) |
+| Gyro aiming (PlayStation) | menu `ds_gyro` | added here (issue 1336), off by default, at once (`darner-input/src/sony_gyro.rs`); not used in the game yet |
 | Gyro aiming (Steam Controller) | menu `sc_gyro` | works at once (`darner-input/src/dualsense.rs`, `sdl/gyro.rs`) |
 
 ### DualSense

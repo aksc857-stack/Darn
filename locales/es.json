@@ -199,6 +199,8 @@
         "look.section.key_strength": "Key press strength",
         "look.start.building_notice.about": "La pequeña ventana que aparece cuando la imagen espera a los shaders durante el juego. OCULTO: la imagen espera lo mismo, pero sin ventana. La preparación antes de empezar se sigue mostrando. Se aplica al instante.",
         "look.start.building_notice.label": "Aviso de shaders al jugar",
+        "look.start.ds_gyro.about": "DualSense y DualShock 4: a pie, mientras mantienes L2, la cámara gira tanto como giras el mando. Por encima del 100 % gira más. Los sticks funcionan como antes. Desactivado por defecto. Se aplica al momento.",
+        "look.start.ds_gyro.label": "Apuntar con giroscopio (PlayStation)",
         "look.start.game_keyboard.about": "No: el juego no recibe ninguna tecla, para jugar con mando mientras el teclado se usa para otra cosa. F1 y las teclas de Darner siguen funcionando.",
         "look.start.game_keyboard.label": "Teclado en el juego",
         "look.start.lt_strength.about": "How hard the keys and mouse buttons bound to the left trigger press it: aim, brake, aircraft throttle down. 100% is a full press, as before; at 60% holding the key holds the trigger at 60%. Controllers are not changed. Applies at once.",

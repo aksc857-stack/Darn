@@ -197,6 +197,8 @@
         "look.section.key_strength": "Força das teclas (gatilhos)",
         "look.start.building_notice.about": "A pequena janela que aparece quando a imagem espera por shaders durante o jogo. OCULTO: a imagem espera o mesmo tempo, só que sem a janela. A preparação antes do início continua aparecendo. Vale na hora.",
         "look.start.building_notice.label": "Aviso de shaders durante o jogo",
+        "look.start.ds_gyro.about": "DualSense e DualShock 4: a pé, enquanto você segura L2, a câmera gira tanto quanto você gira o controle. Acima de 100% ela gira mais. Os analógicos funcionam como antes. Desligado por padrão. Vale na hora.",
+        "look.start.ds_gyro.label": "Mira por giroscópio (PlayStation)",
         "look.start.game_keyboard.about": "Desligado: o jogo ignora o teclado, útil para jogar no controle enquanto digita em outro app. O F1 e os atalhos do Darner continuam funcionando.",
         "look.start.game_keyboard.label": "Teclado no jogo",
         "look.start.lt_strength.about": "Define com quanta força as teclas e botões do mouse pressionam o gatilho esquerdo (mirar, frear, reduzir potência em aeronaves). 100% aperta até o fundo; 60% segura a 60%. Não afeta controles. Vale na hora.",

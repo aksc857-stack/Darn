@@ -198,6 +198,8 @@
         "look.section.key_strength": "Key press strength",
         "look.start.building_notice.about": "Oyun sırasında görüntü gölgelendiricileri beklerken çıkan küçük pencere. GİZLİ: görüntü aynı süre bekler, yalnızca pencere çıkmaz. Başlangıçtan önceki hazırlık gösterilmeye devam eder. Hemen uygulanır.",
         "look.start.building_notice.label": "Oyundaki gölgelendirici mesajı",
+        "look.start.ds_gyro.about": "DualSense ve DualShock 4: yayayken L2 basılı olduğu sürece kamera, kolu çevirdiğiniz kadar döner. %100 üzerinde daha fazla döner. Çubuklar eskisi gibi çalışır. Varsayılan olarak kapalı. Hemen uygulanır.",
+        "look.start.ds_gyro.label": "Jiroskopla nişan alma (PlayStation)",
         "look.start.game_keyboard.about": "Kapalı: oyun hiçbir tuş almaz; kumandayla oynarken tuşlar başka bir iş için kullanılabilir. F1 ve Darner'ın kendi tuşları çalışmaya devam eder.",
         "look.start.game_keyboard.label": "Oyunda klavye",
         "look.start.lt_strength.about": "How hard the keys and mouse buttons bound to the left trigger press it: aim, brake, aircraft throttle down. 100% is a full press, as before; at 60% holding the key holds the trigger at 60%. Controllers are not changed. Applies at once.",

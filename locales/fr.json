@@ -201,6 +201,8 @@
         "look.section.key_strength": "Key press strength",
         "look.start.building_notice.about": "La petite fenêtre qui apparaît quand l'image attend des shaders pendant le jeu. MASQUÉ : l'image attend aussi longtemps, mais sans fenêtre. La préparation avant le lancement reste affichée. Effet immédiat.",
         "look.start.building_notice.label": "Message des shaders en jeu",
+        "look.start.ds_gyro.about": "DualSense et DualShock 4 : à pied, tant que vous maintenez L2, la caméra tourne autant que vous tournez la manette. Au-delà de 100 %, elle tourne davantage. Les sticks ne changent pas. Désactivé par défaut. Effet immédiat.",
+        "look.start.ds_gyro.label": "Visée gyroscopique (PlayStation)",
         "look.start.game_keyboard.about": "Désactivé : le jeu ne reçoit aucune touche, pour jouer à la manette pendant que le clavier sert à autre chose. F1 et les touches de Darner marchent toujours.",
         "look.start.game_keyboard.label": "Clavier dans le jeu",
         "look.start.lt_strength.about": "How hard the keys and mouse buttons bound to the left trigger press it: aim, brake, aircraft throttle down. 100% is a full press, as before; at 60% holding the key holds the trigger at 60%. Controllers are not changed. Applies at once.",

@@ -201,6 +201,8 @@
         "look.section.key_strength": "按键力度",
         "look.start.building_notice.about": "游戏过程中画面等待着色器时出现的小窗口。隐藏：画面等待的时间不变，只是不显示窗口。启动前的准备进度仍会显示。立即生效。",
         "look.start.building_notice.label": "游戏中的着色器提示",
+        "look.start.ds_gyro.about": "DualSense 和 DualShock 4：步行时按住 L2，手柄转动多少，镜头就转动多少。高于 100% 时转动幅度更大。摇杆照常使用。默认关闭。立即生效。",
+        "look.start.ds_gyro.label": "陀螺仪瞄准（PlayStation）",
         "look.start.game_keyboard.about": "关闭：游戏不会收到任何按键，适合用手柄游玩、键盘另作他用的情况。F1 和 Darner 自己的按键仍然有效。",
         "look.start.game_keyboard.label": "游戏内键盘",
         "look.start.lt_strength.about": "绑定到左扳机（瞄准、刹车、飞行器降油门）的键盘和鼠标按键按压深度。100% 为完全按下；设为 60% 时按住按键即保持在 60%。不影响手柄。立即生效。",

@@ -200,6 +200,8 @@
         "look.section.key_strength": "Key press strength",
         "look.start.building_notice.about": "遊戲過程中畫面等待著色器時出現的小視窗。隱藏：畫面等待的時間不變，只是不顯示視窗。啟動前的準備進度仍會顯示。立即生效。",
         "look.start.building_notice.label": "遊戲中的著色器提示",
+        "look.start.ds_gyro.about": "DualSense 和 DualShock 4：步行時按住 L2，手把轉動多少，鏡頭就轉動多少。高於 100% 時轉動幅度更大。搖桿照常使用。預設關閉。立即生效。",
+        "look.start.ds_gyro.label": "陀螺儀瞄準（PlayStation）",
         "look.start.game_keyboard.about": "關閉：遊戲不會收到任何按鍵，適合用手把遊玩、鍵盤另作他用的情況。F1 和 Darner 自己的按鍵仍然有效。",
         "look.start.game_keyboard.label": "遊戲內鍵盤",
         "look.start.lt_strength.about": "How hard the keys and mouse buttons bound to the left trigger press it: aim, brake, aircraft throttle down. 100% is a full press, as before; at 60% holding the key holds the trigger at 60%. Controllers are not changed. Applies at once.",

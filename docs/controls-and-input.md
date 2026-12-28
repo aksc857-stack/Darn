@@ -235,6 +235,7 @@ Notes:
 On its wireless dongle, read through `SDL3.dll`, with Steam closed. F1 > Controls > Controller, both at once and without an effect on any other pad:
 
 - **Steam Controller haptics** (`sc_haptics`, on): the grips play what a DualSense's actuators would, the two motors of ordinary rumble included, and the touchpads play the vibration of the adaptive triggers (their resistance is nothing a touchpad can do; **Adaptive triggers** off ends it as well). Off: SDL's ordinary rumble. **Vibration strength** and **Game rumble** count here too. (With **DualSense haptics** off at the start, `DARNER_DS_HAPTICS=0`, the engine's haptics are not taken for any pad.) While a DualSense beside it is the controller used last, the grips do not play the engine's haptics.
+- **Gyro aiming on a PlayStation pad** (`ds_gyro`, off): the same for a DualSense or DualShock 4 that Darner reads itself, by cable or Bluetooth (F1 > DualSense).
 - **Gyro aiming** (`sc_gyro`, 100 %): on foot or as a passenger, while the left trigger is held, the camera turns as far as the controller does, sideways and up and down. 25 to 300 %, or off, which also switches the controller's sensors off. The sticks and the mouse work beside it.
 
 By cable or over Bluetooth it is a pad like any other through SDL: neither has been tried there. The log names it (`grips: the Steam Controller's grips play the engine's haptics`, and once a minute how the stream went).
