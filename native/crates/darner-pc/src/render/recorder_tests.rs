@@ -581,6 +581,9 @@ fn reads(name: &str, flags: u32, code: Vec<u8>, copies: bool) -> bool {
     d.bind(0, 8, own_record);
     d.raise(engine::table_bits(0));
     d.arena_words(0x300, &[0, 99]);
+    // SAFETY: as above.
+    unsafe { d.rec.dispatch([1, 1, 1], None) };
+    assert_eq!(d.results(want.len()), want);
 
     // The number of groups by an address of the card's: none is a dispatch of nothing.
     d.write(HIGH + 0x2000, &[0, 1, 1, 1, 1, 1]);
@@ -605,12 +608,20 @@ fn reads(name: &str, flags: u32, code: Vec<u8>, copies: bool) -> bool {
     let ours: Vec<&str> = lines.iter().map(|l| l.split('.').next().unwrap()).collect();
     assert_eq!(ran.split(' ').filter(|n| ours.contains(n)).collect::<Vec<_>>(), ours);
     let bytes = d.r.bytes_at(HIGH + 0x2000, 24);
-    assert!(bytes.starts_with("     0: 00000000 00000001 00000001 00000001 | 0.000000e0 1.4") && bytes.lines().count() == 2, "{bytes}");
+    // (With copies the bytes are looked for where the engine wrote them, and these are at an address of the test's alone.)
+    let there = bytes.starts_with("     0: 00000000 00000001 00000001 00000001 | 0.000000e0 1.4") && bytes.lines().count() == 2;
+    assert!(there || copies && bytes == "  no memory\n", "{bytes}");
     for (line, end) in lines.iter().zip([format!("dispatch at {:#x}", HIGH + 0x2000), format!("dispatch at {:#x}", HIGH + 0x200c)]) {
         assert!(line.contains(" cs=") && line.contains(&end), "{line}");
     }
     assert!(lines[0].ends_with(" ARGS [0, 1, 1]") && lines[1].ends_with(" ARGS [1, 1, 1]"), "{list}");
     println!("{list}");
+    if copies {
+        // (What follows is copied from where the engine wrote it, and there is no memory at these addresses of the test's.)
+        d.rec.end();
+        d.quiet();
+        return true;
+    }
     // Constants that begin between two multiples of 256, as in the game's files: read by their address, and from one copy both as a root
     // view and through a slot, for as long as nobody writes them.
     let between = HIGH + 0x1250;
