@@ -287,7 +287,8 @@ pub fn load(path: PathBuf) {
     // (Under Wine the record has nothing in it, and each draw takes four times as long.)
     if watched_start(&path) && !crate::panels::on_wine() {
         crate::render::watch_the_card();
-        tracing::info!("the card was lost lately: this start alone writes down what it is at, and the card needs about a fifth longer for a frame; the next one is as fast as ever (DARNER_D3D12_DRED=0: not)");
+        let _ = IS_WATCHED.set(watch(&path));
+        tracing::info!("the card was lost lately: this start writes down what it is at, and the card needs about a fifth longer for a frame; once the world was there, the next one is as fast as ever (DARNER_D3D12_DRED=0: not)");
     }
     let set = opts.iter().filter(|o| o.value().is_some());
     let (later, now): (Vec<_>, Vec<_>) = set.partition(|o| idle(o.def));
@@ -343,19 +344,39 @@ fn watch(path: &Path) -> PathBuf {
 ///
 /// One start alone: the card needs about a fifth more for a frame with it (four players' runs with it and without: 8 to 50 % more, 21 in the middle). It
 /// was three, and who had lost the card once had a slower game for as long, whatever was tried. A card that is lost again has the next one, too.
+/// A start that never comes to the world does not count, or somebody who only looks at the menu has used it up: [`TRIED`] of them at the most.
 pub(crate) fn watch_next_start() {
     let Some(path) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| watch(&s.path))) else { return };
-    if let Err(e) = std::fs::write(&path, "1") {
+    if let Err(e) = std::fs::write(&path, TRIED.to_string()) {
         tracing::warn!("settings: the next start does not know that the card was lost: {e}");
     }
 }
 
-/// Whether this start is that one. (Versions before wrote how many were to come: that counts as one, too.)
+/// So many starts may be that one and never come to the world.
+const TRIED: u32 = 3;
+/// Where it says that this start is that one.
+static IS_WATCHED: OnceLock<PathBuf> = OnceLock::new();
+
+/// The world is there for the first time: the next start is not watched, unless the card is lost again.
+pub(crate) fn world_came() {
+    if let Some(path) = IS_WATCHED.get()
+        && let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!("settings: the next start will write down what the card is at, too: {e}");
+    }
+}
+
+/// Whether this start is that one. (What is written is how many may still be, if none comes to the world.)
 fn watched_start(path: &Path) -> bool {
     let path = watch(path);
     let Some(left) = std::fs::read_to_string(&path).ok().and_then(|text| text.trim().parse::<u32>().ok()) else { return false };
-    // (If it can't go, no start is one: it would never end.)
-    std::fs::remove_file(&path).is_ok() && left > 0
+    // (If it can't change, no start is one: it would never end.)
+    let less = match left.min(TRIED) {
+        0 | 1 => std::fs::remove_file(&path),
+        left => std::fs::write(&path, (left - 1).to_string()),
+    };
+    less.is_ok() && left > 0
 }
 
 /// Turns off what the last run lost the card with, in the file too: which, and what to say of it.
@@ -1544,11 +1565,19 @@ mod tests {
         std::fs::create_dir_all(&at).unwrap();
         let path = at.join("settings.ini");
         assert!(!watched_start(&path));
-        for left in ["1", "3"] {
+        // Without the world it is three starts at the most, whatever is written there.
+        for (left, starts) in [("0", 0), ("1", 1), ("3", 3), ("99", 3)] {
             std::fs::write(watch(&path), left).unwrap();
-            assert_eq!([(); 3].map(|_| watched_start(&path)), [true, false, false]);
+            assert_eq!([(); 5].map(|_| watched_start(&path)), std::array::from_fn(|n| n < starts), "{left}");
             assert!(!watch(&path).exists());
         }
+        // The first that comes to it is the last.
+        std::fs::write(watch(&path), TRIED.to_string()).unwrap();
+        assert!(watched_start(&path) && watch(&path).exists());
+        IS_WATCHED.set(watch(&path)).unwrap();
+        world_came();
+        assert!(!watch(&path).exists() && !watched_start(&path));
+        world_came();
         std::fs::write(watch(&path), "what").unwrap();
         assert!(!watched_start(&path));
         std::fs::remove_dir_all(&at).unwrap();
