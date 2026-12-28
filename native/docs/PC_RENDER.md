@@ -858,6 +858,10 @@ size or format, a camera that is none) leaves the engine's picture as it is, and
   on with is changed, not the one it keeps for the next frame. The program is found by its hash: `db967f7b25eba39a` and `e1a4af1d3785a7ab` for the
   whole picture, `982f3cccd5c04294` for tiles, which runs behind `d9978c76c746d809` (the tiles where something hides part of the fog). For tiles all
   textures are one entry further in the table.
+  On cards of the RX 9000 series one point of each block of 8 by 4 that the engine traces comes out too bright and blue: a grid of dots over the fog,
+  the same place of the block on every such card seen. The cause is not known. There the first run holds each point to the least and the most of the
+  eight that lie three points around it, which takes such dots out and leaves beams. It hides the fault, it does not mend it, and has not been tried on
+  such a card yet (`DARNER_PC_RENDER_FOG_DOTS`).
 * **What water mirrors** (`smooth/water.rs`, `water_gather.hlsl`). The engine sends one ray for each four points of water and blends the frames before over
   them (`9a33a94e28209a2f`). Ours takes for each point the rays around it that fit the slope of its own wave, and its own light of the frames before from
   where that wave was, held to what the rays around it say. The camera of the frame before stands in the engine's constants (at 0x1a0). Two pictures of 8
@@ -1149,6 +1153,7 @@ was lost, so the log can still name them then.
 | `DARNER_WATER_FILTER=1` | what water mirrors is gathered from its rays (`smooth/water.rs`) |
 | `DARNER_WHAT_LIMITS_FPS=1` | the panel that says what limits the frames (F2) is there from the start |
 | `DARNER_PC_RENDER_DRAIN=<programs>[:n]` | mesh draws of these programs (16 digits each, commas between them, or `all`) go one after another, or `n` at once: for a card that hangs in a long run of them (`drain.rs`) |
+| `DARNER_PC_RENDER_FOG_DOTS=1`, `=0` | with the fog and smoke filter on: lone dots in the fog are taken out on every card, or on none. Without it: on cards of the RX 9000 series only |
 | `DARNER_PC_RENDER_RAW_KEEPS=screen,earlier,bright` | with raw reflections: which of these stay as the engine has them, one or more, to find where a fault comes from: rays of screen space, earlier frames, and samples as they are, without our work on how bright they are (`rr/filters.rs`, `rr/energy.rs`) |
 | `DARNER_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more. It does not stop the driver's own threads: on an RTX 2070 Super they worked as much as before (`driver.rs`) |
 | `DARNER_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |

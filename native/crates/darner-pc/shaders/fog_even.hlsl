@@ -12,6 +12,8 @@
 cbuffer Constants : register(b0) {
     int2 along;
     float strict;
+    // Not nought: a point is no brighter or darker than all those so far around it, for dots that one card makes.
+    int around;
 };
 Texture2D<uint> light : register(t0);
 Texture2D<float4> clear : register(t1);
@@ -39,6 +41,28 @@ uint packed(float3 c) {
     return m.r | (m.g << 9) | (m.b << 18) | ((bias << 4) + 0x10000000u);
 }
 
+// What is at a point, held to those around it if that is asked for.
+void at(int2 p, int2 last, out float3 lit, out float3 through) {
+    lit = unpacked(light[p]);
+    through = clear[p].rgb;
+    if (around == 0) return;
+    float3 least = 65504.0, most = 0.0, thinnest = 1.0, clearest = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            int2 q = p + int2(x, y) * around;
+            // (Not the nearest at the edge instead: that may be the dot itself.)
+            if ((x == 0 && y == 0) || any(q < 0) || any(q > last)) continue;
+            float3 l = unpacked(light[q]), c = clear[q].rgb;
+            least = min(least, l);
+            most = max(most, l);
+            thinnest = min(thinnest, c);
+            clearest = max(clearest, c);
+        }
+    }
+    lit = clamp(lit, least, most);
+    through = clamp(through, thinnest, clearest);
+}
+
 [numthreads(8, 8, 1)]
 void main(uint2 id : SV_DispatchThreadID) {
     uint2 size;
@@ -62,8 +86,10 @@ void main(uint2 id : SV_DispatchThreadID) {
             weight = 1.0 - x * x;
         }
         float share = SHARES[i + 2] * weight;
-        lit += share * unpacked(light[p]);
-        through += share * clear[p].rgb;
+        float3 l, c;
+        at(p, last, l, c);
+        lit += share * l;
+        through += share * c;
         total += share;
     }
     light_out[q] = packed(lit / total);
