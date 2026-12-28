@@ -544,7 +544,7 @@ fn look(told: &Told, w: &Wanted, now: u64, used: bool) -> Result<Found, String> 
         return Err("how far mirrored light went is not found".into());
     }
     // (Neither costs the picture: it is made as if there was none.)
-    let glass = if mirrored.is_some() { glass::look(told, w.render, now).unwrap_or_else(|why| lacks("glass", &why)) } else { None };
+    let glass = if mirrored.is_some() && glass::wanted() { glass::look(told, w.render, now).unwrap_or_else(|why| lacks("glass", &why)) } else { None };
     let water = if mirrored.is_some() { water::look(told, w.render, now).unwrap_or_else(|why| lacks("water", &why)) } else { None };
     let exact = view.moved(w.jitter, w.render);
     Ok(Found { view, surfaces: textures, mirrored, glass, water, depth: w.depth.clone(), vectors: w.vectors.clone(), exact, hits: 0, raw: false })

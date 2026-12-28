@@ -58,6 +58,22 @@ impl Recorder {
     }
 }
 
+/// Whether glass has guides of its own: not with `DARNER_RR_GLASS_GUIDES=0`, which shows whether something seen in a pane comes from them.
+pub(super) fn wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = guides_for(std::env::var("DARNER_RR_GLASS_GUIDES").ok().as_deref());
+        if !on {
+            tracing::info!("Ray Reconstruction: glass has no guides of its own (DARNER_RR_GLASS_GUIDES)");
+        }
+        on
+    })
+}
+
+pub(super) fn guides_for(said: Option<&str>) -> bool {
+    !said.is_some_and(|v| ["0", "off", "false", "no"].contains(&v.trim().to_ascii_lowercase().as_str()))
+}
+
 /// What there is of glass for a picture of this size; an error is of what was told and does not fit.
 pub(super) fn look(told: &Told, render: [u32; 2], now: u64) -> Result<Option<Pane>, String> {
     let Some(g) = told.glass.as_ref().filter(|g| now.abs_diff(g.frame) <= FRESH) else { return Ok(None) };

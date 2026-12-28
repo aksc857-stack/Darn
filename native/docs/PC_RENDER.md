@@ -1174,7 +1174,10 @@ What the model gets besides, each found by a program of the engine's and each by
   model sees it. Right behind them each point with a ray gets its own sample. Only with the engine's filters off. The log: `glass and water mirror by each
   point's own ray`, or `stays blurred` and why.
 * **Glass** (`rr/glass.rs`, `rr_glass.hlsl`): where the engine lays glass over the picture, the guides say how the glass mirrors, how it is turned, how rough it
-  is and how far its mirrored light went, in place of what lies behind it. The log: `knows of glass`.
+  is and how far its mirrored light went, in place of what lies behind it. The log: `knows of glass`. `DARNER_RR_GLASS_GUIDES=0` leaves them out.
+  Open: ribbed glass flickers at the edges of its ribs with Ray Reconstruction. In a player's clip with the camera still 2.3 % of a door's panes change by more
+  than two steps of 255 a picture, against 0.02 % without it; raw reflections make no difference. That these guides do it, as the way ribs face changes from
+  point to point, is a guess: the switch is there to find out.
 * **How far mirrored light went** (`guides.hlsl`): with a ray for each pixel, one that left the scene counts as far away, and a point the engine left out for its
   budget takes the distance of a neighbour on the same surface. Without that both would move as the mirror itself does, and be smeared as the camera turns.
 * **How mirrored light moves** (`rr/motion.rs`, `rr_motion.hlsl`): where the mirrored thing was in the picture before, from how far the light went and both
