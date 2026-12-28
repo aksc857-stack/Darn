@@ -30,7 +30,7 @@ use crate::d3d::err;
 
 /// Steps in which memory is dealt out: to textures whose finest level is small, and to all others.
 const STEP: [u64; 2] = [4 << 10, 64 << 10];
-/// Bytes of a heap for either. (A larger texture gets one of its own size.)
+/// Bytes of a heap for either, unless [`larger`] says otherwise. (A larger texture gets one of its own size.)
 const HEAP: [u64; 2] = [4 << 20, 32 << 20];
 /// A heap with nothing in it stays so long.
 const KEPT: Duration = Duration::from_secs(5);
@@ -191,6 +191,26 @@ struct Heap {
     born: Instant,
 }
 
+/// Bytes of a heap for the larger textures: `DARNER_PC_RENDER_TEXTURE_HEAP=8` or `16` (MiB), or [`HEAP`]. Windows looks for one piece of the card's memory
+/// for a heap, and where it finds none the heap lies in the PC's, whatever is free in all: on an RTX 2070 Super heaps of 32 MiB did from 6,272 MiB on, of 16
+/// from 6,720 and of 8 from 6,952.
+fn larger() -> u64 {
+    static BYTES: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        let bytes = said(std::env::var("DARNER_PC_RENDER_TEXTURE_HEAP").ok().as_deref());
+        tracing::info!("PC renderer: the files' larger textures lie in heaps of {} MiB", bytes >> 20);
+        bytes
+    });
+    *BYTES
+}
+
+fn said(mib: Option<&str>) -> u64 {
+    match mib.map(str::trim) {
+        Some("8") => 8 << 20,
+        Some("16") => 16 << 20,
+        _ => HEAP[1],
+    }
+}
+
 /// How far the textures are with new heaps for those Windows moved out ([`Card::fetch_back`]).
 #[derive(Clone, Copy, Default)]
 enum Back {
@@ -227,21 +247,27 @@ impl Heap {
 /// Whether the other heaps have a stretch for each texture of heap `n`, dealt out as [`Card::take`] does. That much is free in all of them together says
 /// little: a texture of 5 MiB does not go into holes of one. It went into a heap made for it then, which was the emptiest from there on, and the next to
 /// become empty: in the log of a PC with 8 GB four heaps a second, for as long as it was played on.
-fn finds_room(heaps: &[Option<Heap>], n: usize) -> bool {
+///
+/// `promised`: what is left of the others' free stretches once those are in them that were chosen before. If there is room, that of `n` is taken as well.
+fn finds_room(heaps: &[Option<Heap>], n: usize, promised: &mut BTreeMap<usize, Stretches>) -> bool {
     let Some(Some(from)) = heaps.get(n) else { return false };
     let mut all: Vec<u64> = from.of.values().map(|&(_, bytes)| bytes).collect();
     all.sort_unstable_by(|a, b| b.cmp(a));
     // (What is free is only copied where something would go.)
-    let mut others: Vec<(&Stretches, Option<Stretches>)> =
-        heaps.iter().enumerate().filter(|&(o, _)| o != n).filter_map(|(_, h)| h.as_ref()).filter(|h| h.open()).map(|h| (&h.stretches, None)).collect();
-    all.into_iter().all(|bytes| {
-        others.iter_mut().any(|(is, then)| {
-            if then.as_ref().unwrap_or(is).longest() < bytes {
-                return false;
+    let mut then: BTreeMap<usize, Stretches> = BTreeMap::new();
+    let room = all.into_iter().all(|bytes| {
+        heaps.iter().enumerate().filter(|&(o, _)| o != n).filter_map(|(o, h)| Some((o, h.as_ref().filter(|h| h.open())?))).any(|(o, h)| {
+            if let Some(is) = then.get_mut(&o) {
+                return is.take(bytes).is_some();
             }
-            then.get_or_insert_with(|| is.clone()).take(bytes).is_some()
+            let is = promised.get(&o).unwrap_or(&h.stretches);
+            is.longest() >= bytes && then.entry(o).or_insert(is.clone()).take(bytes).is_some()
         })
-    })
+    });
+    if room {
+        promised.append(&mut then);
+    }
+    room
 }
 
 /// Why a texture gets another place than it has.
@@ -394,7 +420,7 @@ impl Tex {
             // SAFETY: a plain query.
             (unsafe { device.GetResourceAllocationInfo2(0, 1, &desc, None) }, desc)
         };
-        let small = (self.finest <= STEP[1]).then(|| ask(STEP[0])).filter(|(i, _)| i.Alignment == STEP[0] && i.SizeInBytes < HEAP[0]);
+        let small = (self.finest <= STEP[1]).then(|| ask(STEP[0])).filter(|(i, _)| i.Alignment == STEP[0] && i.SizeInBytes < self.card.size[0]);
         let kind = usize::from(small.is_none());
         let (info, desc) = small.unwrap_or_else(|| ask(0));
         if info.SizeInBytes == u64::MAX {
@@ -679,10 +705,12 @@ pub(super) struct Counts {
     stubborn: AtomicU64,
     /// Heaps that were not to become empty, because the others have no stretch for something in them.
     no_room: AtomicU64,
-    /// Heaps made, how long that took in all, and the longest (microseconds): on a full card Windows puts something away for each.
+    /// Heaps made, how long that took in all, and the longest (microseconds): on a full card Windows puts something away for each. And the most of the larger
+    /// ones there were at once.
     heaps: AtomicU64,
     heaps_took: AtomicU64,
     heaps_most: AtomicU64,
+    heaps_at_once: AtomicU64,
 }
 
 /// See the module.
@@ -694,6 +722,8 @@ pub(super) struct Card {
     sent: Mutex<u64>,
     /// Textures in blocks may begin with a level that ends within one.
     broken_blocks: bool,
+    /// Bytes of a heap of either kind.
+    size: [u64; 2],
     heaps: Mutex<[Vec<Option<Heap>>; 2]>,
     graves: Mutex<Vec<(ID3D12Resource, Place)>>,
     /// Textures that are to lie elsewhere.
@@ -737,6 +767,10 @@ impl Drop for Card {
 
 impl Card {
     pub(super) fn new(device: &ID3D12Device) -> Result<Arc<Card>, String> {
+        Card::with_heaps(device, [HEAP[0], larger()])
+    }
+
+    fn with_heaps(device: &ID3D12Device, size: [u64; 2]) -> Result<Arc<Card>, String> {
         // SAFETY: plain creations and queries.
         unsafe {
             let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() };
@@ -749,6 +783,7 @@ impl Card {
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("the files' fence"))?,
                 sent: Mutex::new(0),
                 broken_blocks: asked.is_ok() && o.UnalignedBlockTexturesSupported.as_bool(),
+                size,
                 heaps: Mutex::default(),
                 graves: Mutex::default(),
                 moves: Mutex::default(),
@@ -795,7 +830,7 @@ impl Card {
     /// with others.
     fn take(&self, kind: usize, bytes: u64, of: &Weak<Tex>, moves: Option<Moves>) -> Result<Option<(ID3D12Heap, Place)>, String> {
         let bytes = bytes.max(1).next_multiple_of(STEP[kind]);
-        let size = HEAP[kind].max(bytes);
+        let size = self.size[kind].max(bytes);
         let since = if let Some(Moves::Away(since)) = moves { since } else { None };
         let mut heaps = lock(&self.heaps);
         // (What is free on the card costs nothing more. What is beside it is for when no more is to be had there.)
@@ -859,6 +894,7 @@ impl Card {
                 heaps[kind].len() - 1
             }
         };
+        self.counts.heaps_at_once.fetch_max(heaps[1].iter().flatten().count() as u64, Relaxed);
         Ok(Some((heap, Place { kind, heap: n, at, bytes })))
     }
 
@@ -905,49 +941,68 @@ impl Card {
                     h.reopen();
                     self.counts.stubborn.fetch_add(1, Relaxed);
                 }
-                closing += usize::from(h.closing.is_some());
+                closing += if h.closing.is_some() { h.bytes } else { 0 };
                 if !h.beside {
                     all += h.bytes;
                     free += h.bytes - h.used;
                 }
             }
             let rested = |h: &Heap| h.closing.is_none() && h.used > 0 && h.rests.is_none_or(|r| r.elapsed() >= REST);
+            // (The amounts are those of heaps of the usual size: of smaller ones as many go at a time as are one of those.)
+            let usual = HEAP[kind];
             if let Some(since) = since {
-                if closing == 0
-                    && let Some(h) = heaps.iter_mut().flatten().filter(|h| !h.beside && h.born < since && rested(h)).min_by_key(|h| h.born)
+                while let Some(h) = heaps
+                    .iter_mut()
+                    .flatten()
+                    .filter(|h| !h.beside && h.born < since && rested(h) && (closing == 0 || closing + h.bytes <= usual))
+                    .min_by_key(|h| h.born)
                 {
-                    closing = 1;
+                    closing += h.bytes;
                     moves.extend(h.close().into_iter().map(|t| (t, Moves::Away(Some(since)))));
                 }
                 busy |= closing > 0;
                 continue;
             }
-            if closing == 0
-                && let Some(from) = turns(limit::beside(), self.left.load(Relaxed), HEAP[kind])
-                && (from || limit::ordinary_has(HEAP[kind]))
-                && let Some(h) = heaps.iter_mut().flatten().filter(|h| h.beside == from && rested(h) && h.bytes == HEAP[kind]).min_by_key(|h| h.used)
+            let mut turned = false;
+            while let Some(from) = turns(limit::beside(), self.left.load(Relaxed), usual)
+                && (from || limit::ordinary_has(usual))
+                && let Some(h) = heaps.iter_mut().flatten().filter(|h| h.beside == from && rested(h) && closing + h.bytes <= usual).min_by_key(|h| h.used)
             {
+                (closing, turned) = (closing + h.bytes, true);
                 moves.extend(h.close().into_iter().map(|t| (t, Moves::Away(None))));
+            }
+            if turned {
                 continue;
             }
-            if closing >= if short { 3 } else { 1 } || free < (2 * HEAP[kind]).max(all / if short { 16 } else { 8 }) {
-                continue;
-            }
-            // (Some is lost where the others have it in short stretches.)
-            let fits = |h: &Heap| h.used <= h.bytes / 4 * 3 && h.used + h.used / 4 <= free - (h.bytes - h.used);
-            let may = |h: &&Heap| !h.beside && fits(h) && rested(h) && h.no_room.is_none_or(|r| r.elapsed() >= REST);
+            let most = if short { 3 } else { 1 } * usual;
+            let least = (2 * usual).max(all / if short { 16 } else { 8 });
+            // (What is in the ones that are chosen here takes the others' free stretches, one after the other.)
+            let (mut chosen, mut promised) = (0, BTreeMap::new());
+            let may = |h: &&Heap| !h.beside && rested(h) && h.no_room.is_none_or(|r| r.elapsed() >= REST);
             let mut may: Vec<_> = heaps.iter().enumerate().filter_map(|(n, h)| h.as_ref().filter(may).map(|h| (h.used, n))).collect();
             may.sort_unstable();
-            for (_, n) in may.into_iter().take(TRIES) {
-                let room = finds_room(heaps, n);
+            let mut tries = TRIES;
+            for (_, n) in may {
+                let Some(h) = &heaps[n] else { continue };
+                // (Some is lost where the others have it in short stretches.)
+                let fits = free >= least && h.used <= h.bytes / 4 * 3 && h.used + h.used / 4 <= free.saturating_sub(h.bytes - h.used);
+                if !fits || promised.contains_key(&n) {
+                    continue;
+                }
+                if tries == 0 || closing + h.bytes > most || chosen > 0 && chosen + h.bytes > usual {
+                    break;
+                }
+                let room = finds_room(heaps, n, &mut promised);
                 let Some(h) = &mut heaps[n] else { continue };
                 if room {
+                    (closing, chosen, free) = (closing + h.bytes, chosen + h.bytes, free - h.bytes);
                     moves.extend(h.close().into_iter().map(|t| (t, Moves::Together)));
-                    break;
+                    continue;
                 }
                 // (Not looked at again and again: what is free elsewhere does not change that fast.)
                 h.no_room = Some(Instant::now());
                 self.counts.no_room.fetch_add(1, Relaxed);
+                tries -= 1;
             }
         }
         lock(&self.moves).extend(moves);
@@ -1483,16 +1538,17 @@ impl Card {
         let n = |v: &AtomicU64| v.load(Relaxed);
         let (all, free) = self.memory();
         let (beside, _) = self.memory_beside();
-        let (heaps, small) = {
+        let (heaps, small, own) = {
             let h = lock(&self.heaps);
-            (h[1].iter().flatten().count(), h[0].iter().flatten().count())
+            (h[1].iter().flatten().count(), h[0].iter().flatten().count(), h[1].iter().flatten().filter(|h| h.bytes != self.size[1]).count())
         };
         let room = lock(&self.room).all.len();
         let (snapshot_bytes, snapshot_used) = self.snapshot_stats();
         format!(
             "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free); {} made in {:.0} ms ({} failed); {} lists copied {} MiB in {} parts and {} \
              from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not, {} left as they are for want of room elsewhere; \
-             {} heaps made in {:.0} ms, the longest {:.1}; {} MiB of heaps beside the card, {} MiB moved out by Windows; \
+             {} heaps made in {:.0} ms, the longest {:.1}; the larger ones have {} MiB, {own} a size of their own, {} at once at the most; {} MiB of heaps beside the card, \
+             {} MiB moved out by Windows; \
              GPU-visible snapshots {} MiB ({} MiB used)",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
@@ -1515,6 +1571,8 @@ impl Card {
             n(&c.heaps),
             n(&c.heaps_took) as f64 / 1000.0,
             n(&c.heaps_most) as f64 / 1000.0,
+            self.size[1] >> 20,
+            n(&c.heaps_at_once),
             beside >> 20,
             super::strayed::bytes() >> 20,
             snapshot_bytes >> 20,
@@ -2333,7 +2391,12 @@ mod tests {
     #[test]
     fn what_the_card_has_no_room_for_lies_beside_it() {
         let Some(gpu) = Gpu::get() else { return };
-        let card = Card::new(&gpu.device).expect("a card");
+        // (In heaps of one MiB each of them has one of its own size.)
+        [32, 8, 1].into_iter().for_each(|mib| what_has_no_room_lies_beside(&gpu, [HEAP[0], mib << 20]));
+    }
+
+    fn what_has_no_room_lies_beside(gpu: &Gpu, size: [u64; 2]) {
+        let card = Card::with_heaps(&gpu.device, size).expect("a card");
         card.keep_heaps.store(false, Relaxed);
         let mut worker = Worker::default();
         let k = described(3, 1024, 1024, 1, 11, 98);
@@ -2351,12 +2414,13 @@ mod tests {
         limit::set_beside(true);
         card.left.store(i64::MAX, Relaxed);
         fill(&mut worker, 0);
-        assert_eq!((card.memory().0, card.memory_beside().0), (HEAP[1], 0));
+        let first = card.memory().0;
+        assert!(first >= card.size[1] && card.memory_beside().0 == 0, "{}", card.line());
         // (What is free of a heap on the card is taken first.)
         card.left.store(0, Relaxed);
         (1..40).for_each(|n| fill(&mut worker, n));
-        assert_eq!(card.memory().0, HEAP[1]);
-        assert!(card.memory_beside().0 >= HEAP[1], "{}", card.line());
+        assert_eq!(card.memory().0, first);
+        assert!(card.memory_beside().0 >= first, "{}", card.line());
         // More than the card is to have: what is left there goes as well.
         card.left.store(-1, Relaxed);
         let mut until = |so: &dyn Fn() -> bool| {
@@ -2381,11 +2445,20 @@ mod tests {
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0), "{:?}", lock(&card.failures));
     }
 
+    #[test]
+    fn the_larger_heaps_are_as_large_as_somebody_says() {
+        assert_eq!([None, Some(""), Some("32"), Some("7"), Some("0"), Some(" 8 "), Some("16")].map(said), [32, 32, 32, 32, 32, 8, 16].map(|mib| mib << 20));
+    }
+
     /// Many textures, most of which go again: those that are left move together, are the same as before, and the memory goes back.
     #[test]
     fn what_is_left_in_many_heaps_moves_into_few() {
         let Some(gpu) = Gpu::get() else { return };
-        let card = Card::new(&gpu.device).expect("a card");
+        [HEAP, [HEAP[0], 8 << 20]].into_iter().for_each(|size| those_left_move_into_few(&gpu, size));
+    }
+
+    fn those_left_move_into_few(gpu: &Gpu, size: [u64; 2]) {
+        let card = Card::with_heaps(&gpu.device, size).expect("a card");
         card.keep_heaps.store(false, Relaxed);
         let mut worker = Worker::default();
         let kinds = [described(3, 1024, 1024, 1, 11, 98), described(3, 128, 128, 1, 8, 28)];
@@ -2522,7 +2595,8 @@ mod tests {
     #[test]
     fn a_heap_stays_when_the_others_have_no_stretch_for_what_is_in_it() {
         let Some(gpu) = Gpu::get() else { return };
-        let card = Card::new(&gpu.device).expect("a card");
+        // (The holes are laid out for heaps of the usual size.)
+        let card = Card::with_heaps(&gpu.device, HEAP).expect("a card");
         card.keep_heaps.store(false, Relaxed);
         card.short.store(true, Relaxed);
         let mut worker = Worker::default();
