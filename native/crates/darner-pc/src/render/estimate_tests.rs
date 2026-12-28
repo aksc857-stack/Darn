@@ -112,10 +112,12 @@ impl Room {
 
         let scene = d.layout(127, &[(4, 80), (4, 125), (6, 0), (8, 1), (10, 2)], &[], &[]);
         let written = d.layout(23, &[], &[(2, 22), (4, 2), (6, 13), (8, 4), (10, 3)], &[]);
+        // (What resolves the light has the camera beside it.)
+        let lit = d.layout(28, &[], &[(2, 22)], &[(4, 27)]);
         let programs = (1..=count)
             .map(|object| {
                 let p = d.m.take(0x130);
-                put(p + 0xe8, [scene, written]);
+                put(p + 0xe8, [scene, if object == 2 { lit } else { written }]);
                 put(p + 0x108, [SCENE, WRITTEN, 0xff, 0xff]);
                 put(p + 0x112, [4u8, 1]);
                 put(p + 0x120, object);
@@ -128,6 +130,8 @@ impl Room {
         for (slot, record) in [(2, 41), (4, 43), (6, 45), (8, 47), (10, 60)] {
             d.bind(1, slot, d.record(record));
         }
+        d.write(CAMERA, &camera_words());
+        d.constants(4, CAMERA, 480);
         d.set(Pipe::Compute.values().3, RESULTS);
         // All of the picture at one depth: 0.02 of it, five metres away.
         let tracker = d.m.take(0x200);
@@ -233,6 +237,18 @@ fn mirrored(room: &mut Room, colour: u32) -> Vec<u32> {
     room.run(5, 0);
     let all = room.d.results(64 * 16);
     (0..8).map(|x| std::array::from_fn::<_, 4, _>(|c| ((f32::from_bits(all[16 * (3 * 8 + x) + 4 + c]) * 255.0).round() as u32) << (8 * c)).iter().sum()).collect()
+}
+
+/// The engine's constants of a camera at the world's middle that looks along -z.
+const CAMERA: u64 = HIGH + 0x400;
+fn camera_words() -> [u32; 120] {
+    let mut words = [0f32; 120];
+    for at in [0, 32] {
+        (0..4).for_each(|i| words[at + 5 * i] = 1.0);
+    }
+    // (Its near plane at 0.1, and depths that begin at 1 there.)
+    (words[16], words[21], words[27], words[30]) = (1.0, 1.0, -1.0, 0.1);
+    words.map(f32::to_bits)
 }
 
 /// The light in R9G9B9E5.
