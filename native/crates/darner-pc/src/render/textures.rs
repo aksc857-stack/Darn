@@ -8,7 +8,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{
-    AtomicU8, AtomicU32, AtomicU64,
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed},
 };
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -44,6 +44,9 @@ const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 const CASTS: [(u32, u32); 1] = [(42, 67)];
 /// Formats some cards do not both render to and let shaders write, and what stands in.
 const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
+
+/// How often something was done with one whose place another had taken already: what was written then is lost.
+static LATE: AtomicU64 = AtomicU64::new(0);
 
 /// The title's description of a texture, read out of `D3D12_RESOURCE_DESC`'s words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,6 +165,12 @@ pub(crate) struct Tex {
     /// How the title lays it out in its memory (`D3D12_TEXTURE_LAYOUT`, its own numbers and all).
     pub(crate) laid: u32,
     pub(super) used: stale::Used,
+    /// It lies in the PC's own memory ([`Textures::moves`]).
+    pub(crate) beside: bool,
+    /// How often it came back from there.
+    back: u32,
+    /// Another one has its place.
+    left: AtomicBool,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -183,6 +192,9 @@ impl Tex {
     #[inline]
     pub(super) fn touch(&self) {
         if self.used.again() {
+            if self.left.load(Relaxed) {
+                LATE.fetch_add(1, Relaxed);
+            }
             if stale::goes_last(self.bytes, self.flags) {
                 stale::count_most(&self.memory());
             } else {
@@ -192,7 +204,7 @@ impl Tex {
     }
 
     /// All that has memory of its own.
-    fn memory(&self) -> Vec<&ID3D12Resource> {
+    pub(super) fn memory(&self) -> Vec<&ID3D12Resource> {
         std::iter::once(&self.resource).chain(self.twins.iter().flatten()).collect()
     }
 
@@ -467,6 +479,8 @@ pub(crate) struct Textures {
     born: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
     /// Is told the bytes of the title's memory that were shown for a texture ([`InPlace::show`]) when it is given up.
     left: OnceLock<Box<dyn Fn(u64, u64) + Send + Sync>>,
+    /// Some may lie beside the card.
+    beside: AtomicBool,
 }
 
 #[derive(Default)]
@@ -485,6 +499,9 @@ pub(crate) struct Counts {
     pub(crate) row_bytes: AtomicU64,
     /// Copies put off to the next frame's end, because the card had memory of its own there.
     pub(crate) rows_later: AtomicU64,
+    /// Textures that came back to the card, and that went beside it; the bytes of both.
+    moved: [AtomicU64; 2],
+    moved_bytes: AtomicU64,
     /// Bytes given up so far.
     given_up: AtomicU64,
     /// Bytes made and given up until the frame before.
@@ -517,6 +534,7 @@ impl Textures {
             frame: AtomicU64::new(0),
             born: OnceLock::new(),
             left: OnceLock::new(),
+            beside: AtomicBool::new(false),
         })
     }
 
@@ -566,6 +584,11 @@ impl Textures {
 
     /// Makes a texture for a description.
     pub(crate) fn make(&self, title: Shape) -> Result<Tex, String> {
+        self.make_there(title, false)
+    }
+
+    /// The same in the card's memory, or `beside` it in the PC's own.
+    fn make_there(&self, title: Shape, beside: bool) -> Result<Tex, String> {
         let (format, mut casts, flags) = self.plan(&title);
         let desc = |format: u32, flags: u32| D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION(title.dimension as i32),
@@ -585,7 +608,7 @@ impl Textures {
             // SAFETY: a plain creation; the descriptions and the list live for the call.
             unsafe {
                 self.cards.device.CreateCommittedResource3(
-                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    &if beside { super::limit::ordinary() } else { D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() } },
                     D3D12_HEAP_FLAG_NONE,
                     &desc(format, flags),
                     D3D12_BARRIER_LAYOUT_COMMON,
@@ -641,7 +664,56 @@ impl Textures {
                 let _ = unsafe { r.SetName(&name) };
             }
         }
-        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all, in_place: None, laid: 0, used: stale::Used::now() })
+        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all, in_place: None, laid: 0, used: stale::Used::now(), beside, back: 0, left: AtomicBool::new(false) })
+    }
+
+    /// Which are to lie elsewhere from this frame's end on, and their objects: those beside the card that something was done with since they lie there,
+    /// and if the card is `full` (in that frame) some of those on it that nobody wrote for long ([`stale::go_beside`]).
+    pub(super) fn moves(&self, full: Option<u32>) -> Vec<(usize, Arc<Tex>)> {
+        let mut these = Vec::new();
+        if self.beside.load(Relaxed) {
+            let all = self.by_object.read().unwrap_or_else(|e| e.into_inner());
+            self.beside.store(all.values().any(|t| t.beside), Relaxed);
+            these.extend(all.iter().filter(|(_, t)| t.beside && !t.used.is_least()).map(|(&o, t)| (o, t.clone())));
+        }
+        if let Some(now) = full {
+            // (What the title's processor reads in place is written for it; one with samples is no picture that waits for anybody.)
+            let all: Vec<_> = self.all().into_iter().filter(|(_, t)| !t.beside && t.in_place.is_none() && t.title.samples == 1).collect();
+            let idle: Vec<_> = all.iter().map(|(_, t)| stale::Idle { bytes: t.bytes, last: t.used.last(), back: t.back }).collect();
+            let go = stale::go_beside(&idle, now);
+            if super::limit::ordinary_has(go.iter().map(|&i| idle[i].bytes).sum()) {
+                these.extend(go.into_iter().map(|i| all[i].clone()));
+            }
+        }
+        these
+    }
+
+    /// One like `t` for its place, beside the card if that lies on it, and on the card if not. (Nothing is in it yet.)
+    pub(super) fn elsewhere(&self, t: &Tex) -> Result<Arc<Tex>, String> {
+        let beside = !t.beside;
+        let new = self.make_there(t.title, beside)?;
+        Ok(Arc::new(Tex { laid: t.laid, used: stale::Used::of_another(t.used.last(), beside), back: t.back + u32::from(t.beside), ..new }))
+    }
+
+    /// `new` has everything that is in `old`, the texture of `object`, when the open list has run: it takes its place. `false`: the object has
+    /// another one by now, or none. (Whichever goes, goes with the frames.)
+    pub(super) fn takes_place(&self, object: usize, old: &Arc<Tex>, new: &Arc<Tex>) -> bool {
+        let took = match self.by_object.write().unwrap_or_else(|e| e.into_inner()).get_mut(&object) {
+            Some(t) if t.id == old.id => {
+                *t = new.clone();
+                true
+            }
+            _ => false,
+        };
+        if took {
+            self.beside.fetch_or(new.beside, Relaxed);
+            old.left.store(true, Relaxed);
+            old.used.goes_first();
+            self.counts.moved[usize::from(new.beside)].fetch_add(1, Relaxed);
+            self.counts.moved_bytes.fetch_add(new.bytes, Relaxed);
+        }
+        self.retire(if took { old } else { new }.clone());
+        took
     }
 
     /// Whether the title's processor reads the texture in place, and where: the title lays those out in plain rows (which begin on 256 bytes, as a
@@ -911,8 +983,12 @@ impl Textures {
         let now = all.iter().map(|(_, t)| t.used.last()).max().unwrap_or(0);
         let over_with = stale::over_with(&lies(&all), now);
         let mut kinds: Vec<([u64; 4], u64, u64)> = Vec::new();
-        let (mut old, mut over, mut least) = ([0; 2], [0; 2], 0);
+        let (mut old, mut over, mut least, mut beside) = ([0; 2], [0; 2], 0, [0; 2]);
         for ((_, t), over_with) in all.iter().zip(over_with) {
+            if t.beside {
+                beside = [beside[0] + 1, beside[1] + t.bytes];
+                continue;
+            }
             if over_with {
                 over = [over[0] + 1, over[1] + t.bytes];
             }
@@ -931,7 +1007,11 @@ impl Textures {
         }
         kinds.sort_by_key(|&(_, _, bytes)| std::cmp::Reverse(bytes));
         let most: Vec<String> = kinds.iter().take(8).map(|([w, h, d, f], n, bytes)| format!("{n}x {w}x{h}x{d} f{f} {}", bytes >> 20)).collect();
-        format!("; {} with {} MiB nobody wrote for {} frames ({}); {} with {} MiB are surely over with, {} MiB go first when the card is full", old[0], old[1] >> 20, stale::OLD, most.join(", "), over[0], over[1] >> 20, least >> 20)
+        let moved = [&self.counts.moved[1], &self.counts.moved[0], &self.counts.moved_bytes, &LATE].map(|n| n.load(Relaxed));
+        format!(
+            "; {} with {} MiB nobody wrote for {} frames ({}); {} with {} MiB are surely over with, {} MiB go first when the card is full; {} with {} MiB lie beside the card ({} went there, {} came back, {} MiB in all, {} written too late)",
+            old[0], old[1] >> 20, stale::OLD, most.join(", "), over[0], over[1] >> 20, least >> 20, beside[0], beside[1] >> 20, moved[0], moved[1], moved[2] >> 20, moved[3]
+        )
     }
 
     /// The log hears of a frame in which the game made its pictures anew (after some of its settings changed): both the old and the new ones take
