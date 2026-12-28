@@ -129,9 +129,15 @@ struct Heap {
     cpu: usize,
 }
 
-/// How large the heaps are whose granules are dealt out.
-fn dealt_from(wine: bool) -> u64 {
-    if wine { HEAP_ON_WINE } else { HEAP }
+/// How large the heaps are whose granules are dealt out: `DARNER_PC_RENDER_BUFFER_HEAP=1` or `4` (MiB), or what fits the system. (Mandy, 27f063eb: on
+/// one card under Windows 10.8 fps with 1 MiB and 25 with 4.)
+fn dealt_from(wine: bool, said: Option<&str>) -> u64 {
+    match said.map(str::trim) {
+        Some("1") => 1 << 20,
+        Some("4") => 4 << 20,
+        _ if wine => HEAP_ON_WINE,
+        _ => HEAP,
+    }
 }
 
 /// Empty heaps of `each` bytes above the reserve, regardless of their age.
@@ -681,7 +687,7 @@ impl Space {
             mapper: if copies { Mapper::with_copies(device) } else { Mapper::new(device) }?,
             copies,
             frames_by_copies: copies || cvv::buffers_alone(),
-            dealt: dealt_from(crate::panels::on_wine()),
+            dealt: dealt_from(crate::panels::on_wine(), std::env::var("DARNER_PC_RENDER_BUFFER_HEAP").ok().as_deref()),
             worker: AtomicBool::new(false),
             called: Condvar::new(),
             frame: AtomicU64::new(0),
@@ -2575,8 +2581,9 @@ mod tests {
     /// ... and the reserve is as large with either.
     #[test]
     fn heaps_are_larger_under_wine() {
-        assert_eq!([false, true].map(dealt_from), [1 << 20, 4 << 20]);
-        assert_eq!([false, true].map(|wine| excess_heaps(50, dealt_from(wine))), [2, 38]);
+        assert_eq!([false, true].map(|wine| dealt_from(wine, None)), [1 << 20, 4 << 20]);
+        assert_eq!([(false, "4"), (true, "1"), (false, "x")].map(|(wine, said)| dealt_from(wine, Some(said))), [4 << 20, 1 << 20, 1 << 20]);
+        assert_eq!([false, true].map(|wine| excess_heaps(50, dealt_from(wine, None))), [2, 38]);
     }
 
     #[test]
