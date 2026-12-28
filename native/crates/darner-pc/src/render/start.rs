@@ -121,7 +121,9 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let most = std::env::var("DARNER_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
     let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most).without(broken(&device, folder.as_deref())).guarded(without_it);
     let space = Arc::new(Space::new(&device)?);
-    let textures = Arc::new(Textures::new(&device)?);
+    let near = crate::engine::threads::one_queue() && !std::env::var("DARNER_PC_RENDER_NEAR").is_ok_and(|v| v.trim() == "0");
+    tracing::info!("PC renderer: targets and depth rest in {}", if near { "the graphics queue's own layout" } else { "COMMON" });
+    let textures = Arc::new(Textures::new(&device)?.on_one_queue(near));
     let tables = Arc::new(space.near(TABLES)?);
     let files = Files::new(&device)?;
     let views = Views::new(&device, space.clone(), textures.clone(), tables, files.clone())?;
