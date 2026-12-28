@@ -421,6 +421,8 @@ pub(crate) struct Counts {
     pub(crate) heaps_gone: AtomicU64,
     /// Heaps made ahead, and by whoever needed one at once.
     pub(crate) ahead: AtomicU64,
+    /// Those made ahead while the card was all but full ([`card::short`]): Windows may have put them beside it.
+    pub(crate) when_short: AtomicU64,
     pub(crate) at_once: AtomicU64,
     pub(crate) mappings: AtomicU64,
     pub(crate) mapping_us: AtomicU64,
@@ -1437,6 +1439,7 @@ impl Space {
         };
         self.let_heaps_go(gone);
         if more {
+            self.counts.when_short.fetch_add(card::short().into(), Relaxed);
             let heap = self.heap_to_deal()?;
             self.counts.ahead.fetch_add(1, Relaxed);
             self.deal(&mut self.lock(), heap);
@@ -1927,11 +1930,19 @@ impl Space {
     }
 
     fn heap_of(&self, bytes: u64, properties: D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS) -> Result<Heap, String> {
+        self.heap_ranked(bytes, properties, flags, super::stale::buffers_go_last())
+    }
+
+    /// `first`: it comes before all the rest when the card has not enough, and Windows knows that before it looks for a place for it. (A heap has its
+    /// place as soon as it is made. With a full card that is beside the card, and a rank it gets afterwards does not bring it back.)
+    fn heap_ranked(&self, bytes: u64, properties: D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS, first: bool) -> Result<Heap, String> {
+        // (NVIDIA's own call to make one is not asked for that.)
+        let later = first && properties.MemoryPoolPreference != D3D12_MEMORY_POOL_L0 && (properties.Type != D3D12_HEAP_TYPE_GPU_UPLOAD || cvv::by_windows(&self.device));
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: bytes,
             Properties: properties,
             Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | flags,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | flags | if later { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE },
         };
         let mut whole: Option<ID3D12Resource> = None;
         // SAFETY: plain creations; the whole heap as one buffer gives the processor's address of it, mapped for good.
@@ -1944,7 +1955,10 @@ impl Space {
                 heap.ok_or("no heap")?
             };
             if properties.MemoryPoolPreference != D3D12_MEMORY_POOL_L0 {
-                card::stays(&self.device, &heap, super::stale::buffers_go_last());
+                card::stays(&self.device, &heap, first);
+            }
+            if later {
+                self.device.MakeResident(&[Some(heap.cast().map_err(err("a heap that gets its place later"))?)]).map_err(err("a heap's place"))?;
             }
             self.device
                 .CreatePlacedResource(&heap, 0, &buffer_desc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut whole)
@@ -2074,11 +2088,12 @@ impl Space {
             (b.meant.values().filter(|m| m.named.is_some()).count(), heaps)
         };
         format!(
-            "space: {} MiB behind addresses, {} MiB in heaps ({dealt} of them dealt out in pieces: {empty} heaps empty, {half} not half full; {} made ahead, {} \
+            "space: {} MiB behind addresses, {} MiB in heaps ({dealt} of them dealt out in pieces: {empty} heaps empty, {half} not half full; {} made ahead ({} of them with the card all but full), {} \
              when needed at once; at most {}; {} went back; {} mappings, {} ms, {} granules over a seam), {} writes with {} MiB, {} outside; title memory shown in place: {} blocks, {} MiB, {} opened by their address, {} refused; {} granules of it got the card's instead, {} are named by addresses alone, {} buffers of the card's lay there with others",
             (c.backed.load(Relaxed) - c.given_back.load(Relaxed)) >> 20,
             mib(&c.heaps),
             c.ahead.load(Relaxed),
+            c.when_short.load(Relaxed),
             c.at_once.load(Relaxed),
             mib(&c.heaps_most),
             c.heaps_gone.load(Relaxed),
@@ -2606,6 +2621,27 @@ mod tests {
         println!("{}", space.line());
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[test]
+    fn a_heap_that_gets_its_place_after_its_rank_is_a_heap_like_others() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        for (name, properties) in [("the card's alone", UNSEEN), ("in the processor's reach", UPLOAD)] {
+            for first in [false, true] {
+                let began = std::time::Instant::now();
+                let heaps: Vec<Heap> = (0..32).map(|_| space.heap_ranked(HEAP, properties, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, first).expect(name)).collect();
+                println!("{name}, first {first}: {:.0} us each", began.elapsed().as_secs_f64() * 1e6 / 32.0);
+                for (n, heap) in heaps.iter().enumerate().filter(|(_, h)| h.cpu != 0) {
+                    // SAFETY: the heap's mapping, which lives as long as it does.
+                    unsafe {
+                        let last = (heap.cpu as *mut u32).add(HEAP as usize / 4 - 1);
+                        last.write_volatile(n as u32 + 7);
+                        assert_eq!(last.read_volatile(), n as u32 + 7);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

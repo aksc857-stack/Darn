@@ -449,7 +449,10 @@ the player went to another place. In both players' slow times the same kinds of 
 (`776d835d`: 0.3 ms, then 3.5 to 10.3), and with the larger card also draws into a depth buffer alone (0.4 ms, then 2.3 to 6.8), which read little but the buffers.
 
 Windows ranks what is drawn into by its size, so small pictures are the first of them to go. `DARNER_KEEP_ON_CARD=1` puts those of up to 16 MiB before all the rest, `2` those of up to 64 MiB
-and the memory of the engine's buffers. On trial: that these were outside is a guess, and it is not measured.
+and the memory of the engine's buffers, which then gets its rank before it gets its place: heaps of 1 MiB are given back and made anew by the thousand, and one made while the
+card is full may land beside it. On trial, not measured in the game. That the buffers were outside is likely: two players' cards of 16 GB, slow with 256 MiB and more outside, took 2 to 5
+times as long for draws and 2 to 6 times for those into a depth buffer alone, while Ray Reconstruction and the programs that only read pictures hardly changed, and the card
+used a third less power at 98 % busy. The line of the engine's memory says how many heaps were made with the card all but full.
 
 Graphics inside a processor has no memory but the PC's, and all of it would pass for moved out: nothing of this runs there.
 
