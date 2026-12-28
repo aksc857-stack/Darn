@@ -963,7 +963,7 @@
         "look.start.stats_cost.label": "Čas spotřebovaný panelem",
         "look.start.stats_cpu.about": "VYTÍŽENÍ CPU HROU I CELÝM POČÍTAČEM. VOLNÁ RAM A KAPACITA, KTEROU JEŠTĚ LZE PŘIDĚLIT. PROJEVÍ SE IHNED.",
         "look.start.stats_cpu.label": "Vytížení CPU a volná RAM",
-        "look.start.stats_fps.about": "SNÍMKY ZA SEKUNDU, DOBA SNÍMKU A NEJDELŠÍ NEDÁVNÝ SNÍMEK, NA KTERÉM SE PROJEVÍ ZADRHNUTÍ. PROJEVÍ SE IHNED.",
+        "look.start.stats_fps.about": "SNÍMKY ZA SEKUNDU, DOBA SNÍMKU A NEJDELŠÍ NEDÁVNÝ SNÍMEK, NA KTERÉM SE PROJEVÍ ZADRHNUTÍ. PROJEVÍ SE IHNED. JEN PRO VELKÝ PANEL (F3): ŘÁDEK NAHOŘE MÁ VLASTNÍ KLÁVESU, F4.",
         "look.start.stats_fps.label": "FPS a doba snímku",
         "look.start.stats_game.about": "TYP KONZOLE, KTERÝ VIDÍ HRA (SERIES X NEBO S), A SESTAVENÍ DARNERU. PROJEVÍ SE IHNED.",
         "look.start.stats_game.label": "KONZOLE A SESTAVENÍ",
