@@ -174,7 +174,9 @@ fn set_up() -> Result<Option<usize>, String> {
         tracing::warn!("the game runs already, with what is in {}: it is in front now", at.data.display());
         return Ok(None);
     }
-    tracing::info!("the PC: {}", panels::pc());
+    // SAFETY: a plain question.
+    let up = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    tracing::info!("the PC: {}; Windows started {} ago", panels::pc(), days(up));
     at.own = player::begins(&at.data, &at.game);
     render::begins_again(&places);
     render::streamline::remembers_in(&places.pipelines);
@@ -278,9 +280,25 @@ fn crashes(at: &Folders, base: usize) {
     unsafe { signal(ABORT, aborted) };
 }
 
+/// So many milliseconds in days, hours and minutes. (Some lags end with a restart of Windows; "shut down" is none where Windows starts fast.)
+fn days(milliseconds: u64) -> String {
+    let minutes = milliseconds / 60_000;
+    match (minutes / 1440, minutes / 60 % 24, minutes % 60) {
+        (0, 0, m) => format!("{m} min"),
+        (0, h, m) => format!("{h} h {m} min"),
+        (d, h, _) => format!("{d} d {h} h"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn how_long_windows_runs_is_said_in_days() {
+        let of = |d: u64, h: u64, m: u64| days(((d * 24 + h) * 60 + m) * 60_000 + 59_999);
+        assert_eq!([of(0, 0, 0), of(0, 0, 59), of(0, 1, 0), of(0, 23, 5), of(1, 0, 7), of(49, 17, 3)], ["0 min", "59 min", "1 h 0 min", "23 h 5 min", "1 d 0 h", "49 d 17 h"]);
+    }
 
     #[test]
     fn an_error_is_said_with_its_causes() {
