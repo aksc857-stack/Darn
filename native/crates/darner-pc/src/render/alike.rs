@@ -434,7 +434,8 @@ mod tests {
         let (says, other) = answer(&look);
         println!("{says}");
         assert_eq!(other, 0, "{says}");
-        assert!(says.contains("the frames' data: ") && says.contains("its copy on the card: "), "{says}");
+        // (A copy that is made piece by piece is not looked at.)
+        assert!(says.contains("the frames' data: ") && says.contains("its copy on the card: ") != space.goes_by_copies(), "{says}");
         // The card has other memory than the processor thinks: all of it is told of.
         let both = |at: u64, seen: u64| {
             let (resource, at) = space.place(frames + at).map(|(r, at)| (r.clone(), at)).expect("a window");

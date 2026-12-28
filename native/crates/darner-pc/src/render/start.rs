@@ -36,6 +36,8 @@ use crate::system::window;
 
 /// The buffer of the tables' words: one for every persistent view, twice, and what draws of [`super::space`]'s frames in flight need besides.
 const TABLES: u64 = 64 << 20;
+/// The same where the card has it once more in memory of its own, as much of it as is written. (All draws of a frame took 1.4 MiB at the most.)
+const TABLES_APART: u64 = 32 << 20;
 /// Threads that make pipelines.
 const PIPELINE_THREADS: usize = 8;
 /// Threads that lay out textures which came whole with their resource.
@@ -122,7 +124,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most).without(broken(&device, folder.as_deref())).guarded(without_it);
     let space = Arc::new(Space::new(&device)?);
     let textures = Arc::new(Textures::new(&device)?);
-    let tables = Arc::new(space.near(TABLES)?);
+    let tables = Arc::new(space.near_card(TABLES, TABLES_APART)?);
     let files = Files::new(&device)?;
     let views = Views::new(&device, space.clone(), textures.clone(), tables, files.clone())?;
     // A draw waits for its pipeline. What is left out may never come again: the engine fills tables its lighting divides by once, while it

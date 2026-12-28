@@ -150,9 +150,30 @@ six frames after the last one went (frames that count, see below). It is card me
   copies those again.
 * **Without Resizable BAR** (`carry.rs`): the memory behind the engine's buffers is the card's alone, and what the engine writes for it is copied there by a
   queue of our own. Nearly all of it goes through one function (`Space::write`), when the engine says that it is done with a buffer: some 70 writes with
-  10 MiB a frame. Whoever submits lists lets their queue wait for what was written before, and a word the engine's processor says for a queue
-  follows the copies too. What the processor writes all the time (the frames' data, tables of views, constants) lies in ordinary memory that the card
-  reads over the bus. What it reads of a buffer it reads in the engine's own memory, where the copy came from; the log counts writes that came from
+  10 MiB a frame. The bytes wait in pieces of 8 MiB that one batch after the other shares. Two empty ones are kept ahead, and the log says how many
+  were made, and how often and how long a writer stood behind that. Whoever submits lists lets their queue wait for what was written before, and a
+  word the engine's processor says for a queue follows the copies too. What the processor writes all the time (the frames' data, tables of views,
+  constants) lies in ordinary memory that the card reads over the bus, but for the part of the frames' data that the engine says of when it is done
+  with it (`cached.rs`): the card has that in memory of its own (up to 100 MiB, made in pieces of 2 MiB as something comes there, by a copy or by a
+  program that is given a view to write it through, `later.rs`; the `space:` line says how much so far), and the same queue brings it the lines that are new, up to some 17 MiB a
+  frame (`lines.rs`, `carry::Area`).
+  Of the part the engine only writes it never says so. But a list knows what its draws read there: their constants, and views of up to 256 KiB
+  made for one draw. At its end it looks at those bytes, and what is not as the card was sent it goes along (`needed.rs`). They have an address of
+  their own on the card; everything else reads the ordinary memory as before, as do the constants where the card is seen to write itself: where a copy goes, or what
+  a view or an address shows that a program is given to write through. (Such a view alone says nothing: the engine has one of the whole block from the start. Nor does it say where, once a program is
+  given that one, as those that sort trees and props are: they write where the processor dealt out room, in the frame heap that only the card writes and that has no
+  constants. So neither that view nor what lies in that heap counts.) The tables
+  of the draws (what a program's words name) go the same way, up to 32 MiB in place of 64, made in pieces of 2 MiB as well: a draw takes the first piece of the
+  buffer that is free, so what lies behind those a few frames need at once is never touched. While less than 256 MiB of the
+  card's memory are free no more of it is made for constants, and those that have none yet stay where they are. The log's `space:` line has how much was looked at and was new.
+  (Nothing says that the engine writes no constants between a list's end and its way to a queue. One list of 16 is looked at again as it goes out,
+  and as soon as one had others by then, every one is; the log has a warning, and how many bytes changed until the card was through.)
+  One of the frame heaps only the card writes: programs that sort what is to be drawn count and list it there, and other programs and the draws read that. It
+  is memory of the card's own at the engine's addresses, in pieces of 2 MiB as something is written (`alone.rs`, `Space::cards_alone`), up to 16 MiB.
+  In ordinary memory each count went over the bus. That the processor leaves it alone is looked at, 2 MiB with each `space:` line: the line says how
+  many words of its were found there, and a warning says that it wrote where the card does not see it.
+  What still comes over the bus from the frames' data (views of more bytes, vertices, addresses) the `recorded:` line names, with the programs that read it.
+  What it reads of a buffer it reads in the engine's own memory, where the copy came from; the log counts writes that came from
   elsewhere. `DARNER_PC_RENDER_GPU_UPLOAD=0` without `nvapi_cvv` does the same on any card.
 * **Crawling** (`crawl.rs`): on a few PCs the card reads what the processor wrote into its memory in place hundreds of times too slowly: half a frame a second,
   1.9 s of the card's time a frame, nearly all of it in programs that read buffers. By copies the same PC had 54 frames a second. Nothing the card, its
@@ -166,7 +187,9 @@ six frames after the last one went (frames that count, see below). It is card me
   a size from the frames' data that the engine had never written.)
 * **The title's own memory is shown to the card only where somebody needs it** (`Space::show`, `Wants`). Some buffers are the processor's and the
   card's at once, without a word when one of them has written; those lie in the title's own memory, which the card reaches over the bus. So do the rows
-  of a texture that the processor reads in place (`InPlace`), for as long as the engine has the texture. (Where the card has memory of its own from a
+  of a texture that the processor reads in place (`InPlace`), for as long as the engine has the texture. (Without Resizable BAR the graphics queue copies them into
+  memory of the card's, and a queue for copies takes them from there over the bus: `back.rs`. A batch is over when they are there. While less than 256 MiB of what Windows
+  gives are free no more of that memory is made, and rows without any go straight.) (Where the card has memory of its own from a
   buffer that is just gone, the rows wait for a later frame's end, 60 of them at the most: `rows for the processor lie where the card has memory of its
   own` in the log is what never got there.) And so does what is named by an address of
   which nobody said what lies there, or until when: rows for one copy, results of queries and clocks. The piece of 16 MiB around it is opened as a
@@ -1128,6 +1151,10 @@ was lost, so the log can still name them then.
 | `DARNER_CACHED_LASTING_WATCH=0` | the lasting data is copied whole every frame instead of sending only the 4 KiB pages Windows' `MEM_WRITE_WATCH` saw written |
 | `DARNER_CACHED_LASTING_DIFF=1` | the lasting data is sent to the card only where it changed, not whole every frame (to compare) |
 | `DARNER_PC_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
+| `DARNER_PC_RENDER_FRAMES_COPY=0` | without Resizable BAR: the last 100 MiB of the frames' data stay in ordinary memory, and the card reads them over the bus (to compare) |
+| `DARNER_PC_RENDER_ROWS_BY_QUEUE=0` | without Resizable BAR: rows for the title's processor go straight over the bus on the queue that made them (`1`: by a queue of their own with Resizable BAR too, which is not measured) |
+| `DARNER_PC_RENDER_CARDS_HEAP=0` | without Resizable BAR: the frame heap only the card writes stays in ordinary memory |
+| `DARNER_PC_RENDER_LATE_CONSTANTS=1` | without Resizable BAR: every list's constants are looked at again as it goes to a queue, not one list's of 16 (`space:` counts those written so late) |
 | `DARNER_PC_RENDER_LOOK=<hash>+<hash>+rays` | with a `shot`: what these programs were given, word by word, what they wrote, and all that rays can hit |
 | `DARNER_D3D12_DEBUG=1` | the debug layer of Direct3D (very slow) |
 | `DARNER_D3D12_DRED=1` | when the card is lost: which command of which list it was at, by name, and of what size an indirect draw or dispatch was; every instance of a ray list is looked at (slow) |

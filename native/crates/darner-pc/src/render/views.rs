@@ -20,14 +20,15 @@
 //! memory of its own. A texture the game draws or computes is made when it first does ([`Textures::of`]): its slots hold nothing until then
 //! ([`Views::born`]).
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+use super::carry::Area;
 use super::cvv;
 use super::decode::{self, BufferView, Form, Why};
 use super::fast::Map;
@@ -101,6 +102,8 @@ pub(crate) struct Mapped {
     pub(crate) bytes: u64,
     /// Its address in the title's space, below [`super::space::SHORT`] (0: it has none).
     pub(crate) short: u64,
+    /// The processor writes other memory than the card reads ([`super::space::Space::near_card`]): where the card gets the bytes from.
+    pub(super) area: Option<Arc<Area>>,
 }
 
 impl Mapped {
@@ -134,7 +137,7 @@ impl Mapped {
             let resource = r.ok_or("no buffer")?;
             let mut cpu = std::ptr::null_mut();
             resource.Map(0, None, Some(&mut cpu)).map_err(err("its mapping"))?;
-            Ok(Mapped { va: resource.GetGPUVirtualAddress(), cpu: cpu as usize, resource, bytes, short: 0 })
+            Ok(Mapped { va: resource.GetGPUVirtualAddress(), cpu: cpu as usize, resource, bytes, short: 0, area: None })
         }
     }
 
@@ -143,6 +146,15 @@ impl Mapped {
         debug_assert!(u64::from(entry) * 4 < self.bytes);
         // SAFETY: inside the mapping, which lives as long as we do.
         unsafe { (self.cpu as *mut u32).add(entry as usize).write_volatile(word) }
+        self.wrote(u64::from(entry) * 4, 4);
+    }
+
+    /// The processor has written bytes there: lists that are submitted from now on find them.
+    #[inline]
+    pub(crate) fn wrote(&self, at: u64, bytes: u64) {
+        if let Some(area) = &self.area {
+            area.lines.mark(at as usize, bytes as usize);
+        }
     }
 }
 
@@ -224,6 +236,49 @@ impl Blocks {
         ends.push_back(next);
         if ends.len() > RING_FRAMES {
             self.done.store(ends.pop_front().unwrap_or(0), Relaxed);
+        }
+    }
+}
+
+/// The same, but the first that is free: what lies behind those that are ever needed at once is never touched, and needs no memory
+/// ([`super::space::Space::near_card`]).
+pub(crate) struct Lowest {
+    all: Mutex<Taken>,
+    /// Handed out though a list may still read them.
+    pub(crate) over: AtomicU64,
+    pub(crate) most: AtomicU64,
+}
+
+struct Taken {
+    free: BTreeSet<u64>,
+    /// What each of the last frames took, the one at hand at the end.
+    frames: VecDeque<VecDeque<u64>>,
+}
+
+impl Lowest {
+    pub(crate) fn new(count: u64) -> Lowest {
+        Lowest { all: Mutex::new(Taken { free: (0..count).collect(), frames: VecDeque::from([VecDeque::new()]) }), over: AtomicU64::new(0), most: AtomicU64::new(0) }
+    }
+    pub(crate) fn take(&self) -> u64 {
+        let mut all = self.all.lock().unwrap_or_else(|e| e.into_inner());
+        let all = &mut *all;
+        let n = all.free.pop_first().unwrap_or_else(|| {
+            // (The oldest one. The card is through with those of frames before the last [`RING_FRAMES`], which only wait to be sure.)
+            let (behind, frame) = all.frames.iter_mut().rev().enumerate().filter(|(_, f)| !f.is_empty()).last().expect("something was taken, as nothing is free");
+            self.over.fetch_add((behind <= RING_FRAMES).into(), Relaxed);
+            frame.pop_front().expect("a frame that took some")
+        });
+        all.frames.back_mut().expect("the frame at hand").push_back(n);
+        n
+    }
+    pub(crate) fn frame(&self) {
+        let mut all = self.all.lock().unwrap_or_else(|e| e.into_inner());
+        self.most.fetch_max(all.frames.back().map_or(0, |f| f.len() as u64), Relaxed);
+        all.frames.push_back(VecDeque::new());
+        if all.frames.len() as u64 > FRAMES + 1
+            && let Some(old) = all.frames.pop_front()
+        {
+            all.free.extend(old);
         }
     }
 }
@@ -398,6 +453,11 @@ pub(crate) struct Views {
     shift_of: Box<[AtomicU8]>,
     /// The word that stands for the slot's constants by a short address (0: there is none).
     short_of: Box<[AtomicU32]>,
+    /// A bit for each slot through whose view work could write where the frames' constants are, and what it shows. (What a slot showed before may
+    /// still be among the latter: the bit counts.)
+    writes: Box<[AtomicU64]>,
+    writable: Mutex<HashMap<u32, (u64, u64)>>,
+    any_writes: AtomicBool,
     /// The card's address of the first byte of a slot's buffer view or constants (0: it shows none).
     va_of: Box<[AtomicU64]>,
     /// The words tables have for a persistent place, as they were written last: plain, and packed above.
@@ -459,6 +519,9 @@ impl Views {
             strides: Mapped::new(device, u64::from(LISTED) * 4)?,
             tables,
             shift_of: (0..SLOTS).map(|_| AtomicU8::new(0)).collect(),
+            writes: (0..SLOTS.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            writable: Mutex::default(),
+            any_writes: AtomicBool::new(false),
             short_of: (0..SLOTS).map(|_| AtomicU32::new(0)).collect(),
             va_of: (0..SLOTS).map(|_| AtomicU64::new(0)).collect(),
             told: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
@@ -604,6 +667,7 @@ impl Views {
         let at = slot as usize;
         self.va_of[at].store(va, Relaxed);
         self.short_of[at].store(short, Relaxed);
+        self.writes_no_more(slot);
         self.shift_of[at].store((shift / 4) as u8, Release);
         if slot < TITLE {
             self.tell(slot);
@@ -736,6 +800,9 @@ impl Views {
             }
         }
         self.says(slot, self.space.va(v.address) + u64::from(v.shift), 0, v.shift, v.stride);
+        if v.unordered && self.space.asks_who_writes(v.address, v.bytes()) {
+            self.could_write(slot, v.address, v.bytes());
+        }
         true
     }
 
@@ -798,6 +865,45 @@ impl Views {
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: va, SizeInBytes: size.min(65536).next_multiple_of(256) };
         // SAFETY: a view of a buffer of ours that stays, in our own heap.
         unsafe { self.device.CreateConstantBufferView(Some(&desc), self.seen.at(slot)) };
+        self.writes_no_more(slot);
+    }
+
+    /// Through the slot's view work could write where constants are, once it is given it ([`Self::written_through`]).
+    fn could_write(&self, slot: u32, address: u64, bytes: u64) {
+        self.writable.lock().unwrap_or_else(|e| e.into_inner()).insert(slot, (address, bytes));
+        self.writes[slot as usize / 64].fetch_or(1 << (slot % 64), Release);
+        if !self.any_writes.swap(true, Release) {
+            tracing::info!("PC renderer: there is a view to write {bytes} bytes at {address:#x} through, where the frames' data is: constants there stay the card's own until a program is given it");
+        }
+    }
+
+    #[inline]
+    fn writes_no_more(&self, slot: u32) {
+        let (word, bit) = (&self.writes[slot as usize / 64], 1 << (slot % 64));
+        if word.load(Acquire) & bit != 0 {
+            word.fetch_and(!bit, AcqRel);
+        }
+    }
+
+    /// Whether any slot is one of [`Self::written_through`].
+    #[inline]
+    pub(crate) fn any_writes(&self) -> bool {
+        self.any_writes.load(Acquire)
+    }
+
+    /// Work is given the slot's view: the address and number of the bytes it can write through it, if there may be constants among them. (They are none
+    /// of the card's own from then on, so it is said once for a view.)
+    #[inline]
+    pub(crate) fn written_through(&self, slot: u32) -> Option<(u64, u64)> {
+        let word = self.writes.get(slot as usize / 64)?;
+        (word.load(Acquire) & 1 << (slot % 64) != 0).then(|| self.take_written(slot)).flatten()
+    }
+
+    #[cold]
+    fn take_written(&self, slot: u32) -> Option<(u64, u64)> {
+        let mut all = self.writable.lock().unwrap_or_else(|e| e.into_inner());
+        self.writes_no_more(slot);
+        all.remove(&slot)
     }
 
     /// Sees to it that memory stands behind bytes a slot shows: the title's own where nobody says that a buffer lies there.
@@ -1236,7 +1342,8 @@ impl Views {
     pub(crate) fn buffer_ring(&self, slot: u32, v: &BufferView) {
         self.counts.buffers.fetch_add(1, Relaxed);
         let len = v.own_bytes();
-        if !self.space.backed(v.address, len) {
+        // (Its bytes may be elsewhere for the card: [`Space::list_brings`].)
+        if !self.space.backed(v.address, len) && !self.space.is_apart(v.address) {
             if let Err(why) = self.space.show(v.address, len, Wants::Always("a draw's view")) {
                 self.why(&format!("memory that cannot be shown: {}", why.split(" at ").next().unwrap_or(&why)));
             }
@@ -1924,6 +2031,30 @@ mod tests {
         assert_eq!((b.take(), b.over.load(Relaxed), b.most.load(Relaxed)), (1, 2, 5));
         b.frame();
         assert_eq!((b.take(), b.over.load(Relaxed)), (2, 2));
+    }
+
+    #[test]
+    fn the_first_that_is_free_is_taken_and_the_rest_stays_untouched() {
+        let b = Lowest::new(20);
+        // Two a frame: as many as frames wait, and no more ever.
+        let taken: Vec<u64> = (0..50).flat_map(|_| {
+            let two = [b.take(), b.take()];
+            b.frame();
+            two
+        }).collect();
+        assert_eq!((taken.iter().max(), b.over.load(Relaxed), b.most.load(Relaxed)), (Some(&(2 * FRAMES + 1)), 0, 2));
+        // None is given out again before the frames after its own have passed.
+        let of = |frame: usize| &taken[2 * frame..2 * frame + 2];
+        assert!((0..40).all(|f| (1..=FRAMES as usize).all(|n| !of(f).iter().any(|b| of(f + n).contains(b)))));
+        // When there are too few: first those that only wait to be sure, the oldest first, and then it is told of.
+        let b = Lowest::new(4);
+        (0..4).for_each(|n| {
+            assert_eq!(b.take(), n);
+            b.frame();
+        });
+        assert_eq!((b.take(), b.over.load(Relaxed)), (0, 0));
+        assert_eq!((b.take(), b.over.load(Relaxed)), (1, 1));
+        assert_eq!(RING_FRAMES, 3);
     }
 
     #[test]

@@ -155,10 +155,28 @@ pub(super) fn memory_used() -> Option<[u64; 2]> {
 /// So much of what Windows gives us is left free, or the card's memory is short.
 const SHORT: u64 = 768 << 20;
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
+/// With so much free or less of what Windows gives us it is full: what the card can as well read beside it gets none of it. (Textures leave more than
+/// that alone, [`super::limit::left`]: this comes when they are at their least already, or the card fills up faster than they go.) The player's limit is
+/// not asked: a game that is over that for good, with room on the card, would never get what each draw reads. Textures make room for it under the limit.
+const FULL: u64 = 256 << 20;
+static IS_FULL: AtomicBool = AtomicBool::new(false);
 
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
-    IS_SHORT.store(memory_used().is_some_and(|[used, room]| used + SHORT > room), Relaxed);
+    let (short, full) = memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL).map_or((false, false), |m| states(m, super::limit::of));
+    IS_SHORT.store(short, Relaxed);
+    IS_FULL.store(full, Relaxed);
+}
+
+/// Whether the card is short of memory and whether it is full, with `used` bytes of the `room` Windows gives, of which the player lets us have `limit`.
+fn states([used, room]: [u64; 2], limit: impl Fn(u64) -> u64) -> (bool, bool) {
+    (used + SHORT > limit(room), used + FULL > room)
+}
+
+/// Whether the card's memory is full.
+#[inline]
+pub(super) fn full() -> bool {
+    IS_FULL.load(Relaxed)
 }
 
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.
@@ -455,6 +473,15 @@ mod tests {
         assert_eq!(of(&[("large", 16), ("in the processor", 0), ("small", 8), ("large", 16)]), [0, 2]);
         assert_eq!(of(&[("in the processor", 0)]), [0]);
         assert!(of(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_card_over_the_players_limit_alone_is_short_and_not_full() {
+        let limit = |room: u64| room.min(6144 << 20);
+        let states = |used: u64, room: u64| states([used << 20, room << 20], limit);
+        assert_eq!(states(5000, 7300), (false, false));
+        assert_eq!(states(6943, 7300), (true, false));
+        assert_eq!(states(7100, 7300), (true, true));
     }
 
     #[test]
