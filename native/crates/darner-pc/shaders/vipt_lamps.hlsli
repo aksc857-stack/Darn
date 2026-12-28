@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Experimental one-lamp estimate on the first off-screen hit. See
+// VIPT v0.3.4 full_pt/trace.hlsl::lampLight and path.hlsl::onward.
+struct LocalLight {
+    float3 value;
+#ifdef PROOF_TRACE
+    float3 source, direction;
+    float factor, distance;
+    uint number;
+#endif
+};
+
+// Native equivalents of full_pt/trace.hlsl::clipped and lampLight.
+float roomWeight(uint slot, uint flags, float3 offset) {
+    float open = 1;
+    [loop] for (uint j=0; j<((flags>>8)&255); ++j) {
+        float4 plane = asfloat(snapshot.Load4(lampBounds(slot)+16+j*16));
+        float w = saturate(dot(offset,plane.xyz)+plane.w);
+        open *= w*w;
+    }
+    return (flags & 65536) ? 1-open : open;
+}
+
+float spotWeight(uint slot, float3 axis, float3 v, float3 l, float r2, inout float distanceTerm) {
+    uint4 words = snapshot.Load4(lampBounds(slot));
+    float3 lo = f16tof32(words.xyz & 65535), hi = f16tof32(words.xyz >> 16);
+    float3 shifted = v + axis * (words.w / 255.0);
+    distanceTerm = dot(shifted,shifted) + r2;
+    float c = saturate(-dot(l,axis)*lo.x + hi.x);
+    float c2 = c*c;
+    float cone = c*(c2*c2*(3-2*c2)+c-c2);
+    float along = -dot(v,axis);
+    float t = saturate(max(0,along-hi.y)*lo.y);
+    float width = lerp(hi.z,lo.z,t*t*(3-2*t));
+    float x = saturate(width*length(v+axis*along));
+    return cone*(1-x*x*(3-2*x));
+}
+
+float lampFactor(float d2, float distanceTerm, float inv, float r2, float2 fade, float cosine, float travel) {
+    float x = d2*inv;
+    float window = saturate(1 - x*x);
+    float close = min(1.0,0.0064*travel*travel);
+    return window*window * saturate(fade.x+d2*fade.y) * saturate(cosine) * r2 /
+        ((distanceTerm+0.01+close)*3.14159265);
+}
+
+LocalLight directLamp(float3 p, SurfaceHit h) {
+    LocalLight result = (LocalLight)0;
+    uint4 header = snapshot.Load4(LAMP_DATA+32);
+    if (!header.x || header.x > LAMP_COUNT || any(header.zw != uint2(tick, highTick))) return result;
+    float3 delta = asfloat(snapshot.Load3(LAMP_DATA+48)) - asfloat(orderOK.Load3(32));
+    if (!viptSkyFinite(delta) || dot(delta,delta) > 1) return result;
+    float best = 0, distance = 0, factor = 0;
+    float3 dir = 0, energy = 0;
+    uint number = 0;
+    [loop] for (uint i = 0; i < header.x; ++i) {
+        uint at = LAMP_DATA + 64 + i*64;
+        float4 lamp = asfloat(snapshot.Load4(at));
+        float3 centre = lamp.xyz + delta - p;
+        float3 v = centre;
+        // Nearest point on the finite emitter, not the centre of a tube.
+        float4 shape = asfloat(snapshot.Load4(at+48));
+        v += shape.xyz * clamp(-dot(v,shape.xyz),-shape.w,shape.w);
+        float d2 = dot(v,v);
+        if (!(d2>0.0001 && d2*lamp.w<1)) continue;
+        float4 rgb = asfloat(snapshot.Load4(at+16));
+        uint4 params = snapshot.Load4(at+32);
+        float3 l = v * rsqrt(d2);
+        float cosine = dot(h.geometric,l);
+        if (cosine <= 0) continue;
+        float distanceTerm = d2;
+        uint type = params.w & 255;
+        float profile = 1;
+        if (type == 1) profile = spotWeight(params.z,shape.xyz,v,l,rgb.a,distanceTerm);
+        if (profile <= 0) continue;
+        float gain = lampFactor(d2,distanceTerm,lamp.w,rgb.a,asfloat(params.xy),cosine,h.distance);
+        gain *= profile * roomWeight(params.z,params.w,-centre);
+        float score = dot(rgb.rgb*h.reflectance,float3(.2126,.7152,.0722))*gain;
+        if (score > best || (score == best && params.z < (number & 255))) {
+            dir=l;
+            number=params.z | (type<<8);
+            energy=rgb.rgb;
+            distance=sqrt(d2);
+            best=score;
+            factor=gain;
+        }
+    }
+    if (!(best>0 && isfinite(best))) return result;
+#ifdef PROOF_TRACE
+    uint ignored;
+    snapshot.InterlockedAdd(LAMP_STATS+36,1,ignored);
+#endif
+    RayDesc shadow={p + h.geometric*0.012,0.004,dir,max(distance-0.35,0.01)};
+    if (viptSkyBlocked(scene,shadow) || viptSkyBlocked(scene1,shadow)) return result;
+    float3 contribution = h.reflectance * energy * factor;
+    if (!viptSkyFinite(contribution)) return result;
+    result.value = contribution;
+#ifdef PROOF_TRACE
+    result.source = energy;
+    result.direction = dir;
+    result.number = number;
+    result.distance = distance;
+    result.factor = factor;
+#endif
+    return result;
+}

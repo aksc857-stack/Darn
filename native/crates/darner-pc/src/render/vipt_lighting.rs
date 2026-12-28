@@ -222,7 +222,7 @@ impl Lighting {
             return self.stock(7, "frame or allocation changed before recording", frame);
         }
         let sample = if let Some(state) = &self.secondary {
-            let capture = state.lock().unwrap_or_else(|e| e.into_inner()).take(r, frame, scene.addresses, pair);
+            let capture = state.lock().unwrap_or_else(|e| e.into_inner()).take(r, frame, scene.addresses, pair, found.view.eye);
             let Some(s) = capture else {
                 return self.stock(8, "missing or changed secondary inputs", frame);
             };
@@ -439,8 +439,8 @@ mod tests {
         let mirror = texel(FLOAT, &[0x3000u16,0x3000,0x3000,0].map(u16::to_le_bytes).concat());
         let gate = buffer(32);
         gpu.write_buffer(&gate, 0, &1u32.to_le_bytes());
-        // One opaque material, followed by one pair of FP16 RGB samples.
-        let first = secondary::MEASURED as u64 + 16;
+        // The first FP16 comparison pair follows the reserved lighting inputs.
+        let first = secondary::COMPARE_START;
         let counts = 256 + 25 * 32 + 160;
         let data = buffer(first + 16);
         // SAFETY: both resources remain live through the synchronous runs.

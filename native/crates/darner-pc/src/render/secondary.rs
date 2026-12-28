@@ -13,6 +13,9 @@ const ALBEDO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_ALBEDO.dxil
 const SUN: u64 = 0xa53a_7977_fe76_2268;
 const MAX_RECORDS: u32 = 32768;
 const SKY_CAPTURE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SKY_CAPTURE.dxil"));
+const LIGHT_MASK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_LIGHT_MASK.dxil"));
+const LIGHT_COPY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_LIGHT_COPY.dxil"));
+const LAMP_BYTES: u64 = 64 + 248 * (64 + 192);
 const SKY_BYTES: u64 = 16 + 32 * 32 * 16;
 // 64 header words followed by the two colors of the 25 pixels affected
 // by one diffuse ray. Counters and private materials follow on the GPU.
@@ -21,7 +24,8 @@ const PROOF: usize = 256 + 25 * 32;
 // followed by seven counters per material (the last counts lit hit twos).
 const MAX_DEPTH: usize = 8;
 // Matches MAX_COMPARE in vipt_frame.hlsli. The optional list never crosses the fence to the CPU.
-pub(super) const MAX_COMPARE: u32 = 8192;
+pub(super) const MAX_COMPARE: u32 = 262144;
+pub(super) const COMPARE_START: u64 = MEASURED as u64 + MAX_RECORDS as u64 * 16 + SKY_BYTES + LAMP_BYTES;
 const PATH_BYTES: usize = 256;
 const SEGMENT_WORDS: usize = PATH_BYTES / 4;
 const PATH_END: usize = PROOF + (MAX_DEPTH - 1) * PATH_BYTES;
@@ -132,6 +136,7 @@ struct Colors {
 }
 
 struct Slot {
+    lamps: Option<[Kernel; 2]>,
     sky: Option<Kernel>,
     colors: Mutex<Option<Colors>>,
     data: ID3D12Resource,
@@ -161,12 +166,24 @@ impl Slot {
         } else {
             None
         };
-        let tail = if sky.is_some() {
-            u64::from(MAX_COMPARE) * 16 + SKY_BYTES
+        let lamps = if sky.is_some() && gi == 3 {
+            match (Kernel::new(device, LIGHT_MASK), Kernel::new(device, LIGHT_COPY)) {
+                (Ok(mask), Ok(copy)) => Some([mask, copy]),
+                _ => {
+                    tracing::warn!("VIPT local light kernels unavailable");
+                    None
+                }
+            }
         } else {
-            extra
+            None
         };
-        let data = rays::own_buffer(device, MEASURED as u64 + records + tail)?;
+        // The large per-pixel comparison region exists only in witness runs.
+        let bytes = if extra != 0 {
+            COMPARE_START + extra
+        } else {
+            MEASURED as u64 + records + if sky.is_some() { SKY_BYTES } else { 0 } + if lamps.is_some() { LAMP_BYTES } else { 0 }
+        };
+        let data = rays::own_buffer(device, bytes)?;
         let measurement = if let Some(witness) = witness {
             Some(Measurement {
                 witness,
@@ -201,8 +218,27 @@ impl Slot {
             gate: gate.ok_or("no gate")?,
             kernels,
             sky,
+            lamps,
             built: Mutex::default(),
         })
+    }
+
+    // The consumer gets the current trace camera before the queue
+    // writes its separate order header. Neither field is subsequently reused
+    // until the pair retires.
+    fn set_eye(&self, eye: [f32; 3]) -> bool {
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: this slot is claimed once. Only the consumer reads the
+        // upload buffer, and it has not yet been submitted. Bytes 32..44
+        // are disjoint from the submit-time gate and fit its 256 bytes.
+        unsafe {
+            if self.gate.Map(0, Some(&D3D12_RANGE::default()), Some(&mut mapped)).is_err() {
+                return false;
+            }
+            mapped.cast::<u8>().add(32).cast::<[f32; 3]>().write(eye);
+            self.gate.Unmap(0, Some(&D3D12_RANGE { Begin: 32, End: 44 }));
+        }
+        true
     }
 
     fn gate(&self, value: [u32; 8]) -> bool {
@@ -414,7 +450,14 @@ impl Hold {
             if m.witness.gi >= 2 {
                 tracing::info!("VIPT sky frame={} misses/up/added={:?}", self.frame, &metrics[..3]);
             }
-            for (id, counts) in metrics.chunks_exact(7).enumerate().skip(1) {
+            if m.witness.gi == 3 {
+                tracing::info!(
+                    "VIPT lamps frame={} active0..3/share0..3/eligible/facing/lit/special/planes/beam={:?}",
+                    self.frame,
+                    &metrics[7..21]
+                );
+            }
+            for (id, counts) in metrics.chunks_exact(7).enumerate().skip(3) {
                 if counts[0] != 0 || counts[6] != 0 {
                     let _ = write!(rows, " {id}={counts:?}");
                 }
@@ -576,10 +619,10 @@ fn valid_gi(w: &[u32; PROOF / 4], b: &[u32]) -> bool {
     let g = |i: usize| f32::from_bits(b[i]);
     let reached = w[39] & 255;
     if b[31] != w[39] >> 8
-        || !matches!(b[31], 1 | 2)
+        || !matches!(b[31], 1 | 2 | 3)
         || b[39] != 1
         || b[27] > 1
-        || b[0] < 2
+        || b[0] < if b[31] == 3 { 1 } else { 2 }
         || b[0] > reached
         || reached as usize > 1 + b.len() / SEGMENT_WORDS
         || b[7] > 1
@@ -601,7 +644,11 @@ fn valid_gi(w: &[u32; PROOF / 4], b: &[u32]) -> bool {
     } else if !material_ok(b[1], b[2], &b[4..7]) {
         return false;
     }
-    if b[31] == 2 {
+    if b[31] == 3 {
+        if b[0] != 1 || b[3] & 255 >= 248 || b[3] >> 8 > 2 || !(dot > 0.0) {
+            return false;
+        }
+    } else if b[31] == 2 {
         if !(g(38) > 0.0 && dot > 0.0 && g(11) == 1.0 && g(23) == 2000.0) {
             return false;
         }
@@ -633,7 +680,7 @@ fn valid_witness(w: &[u32; PROOF / 4], path: &[u32]) -> bool {
         return false;
     }
     let direct = path.is_empty() || path[27] == 1;
-    if w[7] != 1
+    if (w[7] != 1 && w[39] >> 8 < 2)
         || w[14] < w[15]
         || w[15] < w[16]
         || w[14] > w[55]
@@ -680,6 +727,7 @@ fn valid_witness(w: &[u32; PROOF / 4], path: &[u32]) -> bool {
     }
     if [4, 40]
         .into_iter()
+        .filter(|&offset| offset != 4 || w[7] == 1)
         .any(|offset| ((0..3).map(|i| f(offset + i).powi(2)).sum::<f32>() - 1.0).abs() > 1e-3)
     {
         return false;
@@ -777,6 +825,7 @@ impl State {
         let gi = match (steps, std::env::var("DARNER_VIPT_GI").as_deref()) {
             (1.., Ok("materials")) => 1,
             (1.., Ok("sky")) => 2,
+            (1.., Ok("lights")) => 3,
             _ => 0,
         };
         let witness = std::env::var_os("DARNER_VIPT_WITNESS").filter(|p| !p.is_empty()).map(|file| {
@@ -833,7 +882,7 @@ impl State {
         Ok(slot)
     }
 
-    pub(super) fn take(&mut self, r: &Renderer, frame: u64, near: [u64; 2], pair: usize) -> Option<Sample> {
+    pub(super) fn take(&mut self, r: &Renderer, frame: u64, near: [u64; 2], pair: usize, eye: [f32; 3]) -> Option<Sample> {
         // RR can be recorded before the producer finishes recording Final
         // Gather. Keep the writer reachable for that same list and frame.
         // The direct queue and the GPU header decide whether it may be read.
@@ -864,6 +913,13 @@ impl State {
                 r.rays.pool(),
             ]
         };
+        let mut gi = self.gi;
+        if gi == 3 && (a.slot.lamps.is_none() || !a.slot.set_eye(eye)) {
+            gi = 2;
+        }
+        if a.slot.sky.is_none() {
+            gi = gi.min(1);
+        }
         let verify = self.witness.as_ref().is_some_and(|w| w.sample(frame));
         Some(Sample {
             slot: a.slot.clone(),
@@ -871,12 +927,7 @@ impl State {
                 a.records,
                 end,
                 (frame >> 32) as u32,
-                u32::from(verify)
-                    | if a.wide {
-                        2 | ((self.steps as u32) << 2) | ((if a.slot.sky.is_none() { self.gi.min(1) } else { self.gi }) << 5)
-                    } else {
-                        0
-                    },
+                u32::from(verify) | if a.wide { 2 | ((self.steps as u32) << 2) | (gi << 5) } else { 0 },
             ],
             buffers,
         })
@@ -1027,7 +1078,8 @@ impl Recorder {
                     | (u32::from(state.opaque) << 4)
                     | (u32::from(measure) << 5)
                     | (u32::from(state.gi != 0) << 6)
-                    | (u32::from(slot.sky.is_some()) << 7);
+                    | (u32::from(slot.sky.is_some()) << 7)
+                    | (u32::from(slot.lamps.is_some()) << 8);
                 slot.kernels[0].set(list, &slot, [records, mode, frame as u32, (frame >> 32) as u32]);
                 list.SetComputeRootShaderResourceView(2, from);
                 let lanes = if state.opaque { records } else { records.div_ceil(4) };
@@ -1139,6 +1191,31 @@ impl Recorder {
                 list.SetComputeRootDescriptorTable(6, D3D12_GPU_DESCRIPTOR_HANDLE { ptr });
                 list.Dispatch(1, 1, 1);
                 p.sun = true;
+                if let Some([mask, copy]) = &p.slot.lamps
+                    && let Some((from, a, bytes)) = self.secondary_raw(pipe, stage, 0, 25, 512)
+                    && let Some((colors, b, len)) = self.secondary_raw(pipe, stage, 0, 27, 16)
+                    && let Some((table, offset)) = view(stage, 0, 31, 10)
+                    && let Some(start) = bound(&self.sets[1], table)
+                    && let Some(ii) = pipe.roots(self.ctx).and_then(|roots| roots.table_at(0))
+                    && let cell = self.cell(1, ii, 31)
+                    && cell.record != 0
+                    && cell.slot != NULL
+                    && cell.slot != NONE
+                {
+                    let ptr = start + u64::from(offset) * (r.views.card(1).ptr - r.views.card(0).ptr);
+                    self.mark(0x5649_5054_0000_0006, || "VIPT lamps".into());
+                    mask.set(list, &p.slot, [t, 0, 0, 0]);
+                    list.SetComputeRootShaderResourceView(2, time);
+                    list.SetComputeRootDescriptorTable(3, D3D12_GPU_DESCRIPTOR_HANDLE { ptr });
+                    list.Dispatch(64, 1, 1);
+                    let limits = (bytes / 512).min(248) | ((len / 16).min(512) << 8) | (u32::from(p.slot.measurement.is_some()) << 31);
+                    copy.set(list, &p.slot, [a, b, t, limits]);
+                    list.SetComputeRootShaderResourceView(2, from);
+                    list.SetComputeRootShaderResourceView(3, colors);
+                    list.SetComputeRootShaderResourceView(4, time);
+                    list.SetComputeRootConstantBufferView(5, camera);
+                    list.Dispatch(4, 1, 1);
+                }
                 // Optional, on the very same list. Never invalidate the
                 // sun when the cube or either raw view is unavailable.
                 if let Some(sky) = &p.slot.sky

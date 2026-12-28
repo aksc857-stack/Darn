@@ -148,7 +148,12 @@ void main(uint2 id : SV_DispatchThreadID) {
         return;
     }
     uint3 key = snapshot.Load3(0);
-    if (any(key != uint3(tick, highTick, records)) || !snapshot.Load(28)) {
+    bool ready = snapshot.Load(28) != 0;
+    // A night sky may remain valid after direct sun is gone. Use the
+    // same test with and without local lights for a clean comparison.
+    [branch] if (!ready && (mode >> 5) >= 2)
+        ready = viptSkyCurrent(snapshot.Load4(SKY_DATA),uint2(tick,highTick));
+    if (any(key != uint3(tick, highTick, records)) || !ready) {
         diffuseRay[id] = 0;
         mirrorRay[id] = 0;
         return;
@@ -219,7 +224,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         // guide from this comparison is ever used as an input to RR.
         uint index = (id.x - 8) * 8 + id.y;
         if (index >= min(MAX_COMPARE,snapshot.Load(COMPARE))) return;
-        row = compareRow(snapshot.Load(8),index);
+        row = compareRow(index);
         uint4 data = snapshot.Load4(row);
         id = uint2(data.x & 65535, data.x >> 16);
         terms = data.yzw;

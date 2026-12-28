@@ -19,7 +19,7 @@ RWByteAddressBuffer snapshot : register(u0, space1);
 // differences of at most two FP16 steps from half conversion/rounding.
 void compareDepths(uint index) {
     if (index >= min(MAX_COMPARE,snapshot.Load(COMPARE))) return;
-    uint4 data = snapshot.Load4(compareRow(snapshot.Load(8),index));
+    uint4 data = snapshot.Load4(compareRow(index));
     uint2 pixel = uint2(data.x & 65535, data.x >> 16);
     float3 one = firstRGB(data.yzw), two = secondRGB(data.yzw);
     float3 actual = resultColor[pixel].rgb;

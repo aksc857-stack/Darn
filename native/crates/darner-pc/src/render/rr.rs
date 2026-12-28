@@ -276,7 +276,7 @@ pub(super) struct View {
     /// From the world's axes to the camera's, and back.
     turned: Matrix,
     back: Matrix,
-    eye: [f32; 3],
+    pub(super) eye: [f32; 3],
     /// By how much the picture is moved.
     jitter: [f32; 2],
     /// From the camera to the picture, which is not moved here.

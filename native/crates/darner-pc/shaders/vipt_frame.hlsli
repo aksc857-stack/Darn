@@ -9,13 +9,15 @@ static const uint PATH_BYTES = 256;
 static const uint METRICS = PATH + (MAX_DEPTH - 1) * PATH_BYTES;
 static const uint MATERIAL_IDS = METRICS + 512 * 28;
 
-// Diagnostic only. One row per pixel gaining off-screen energy after
-// hit one. The list follows the populated records in the private UAV.
-// The first segment's unused eight words hold the aggregate counts.
+// Aggregate counters in unused words of the first diagnostic segment.
+// Keep the optional comparison list after all live lighting inputs.
 static const uint COMPARE = PATH + 160;
-static const uint MAX_COMPARE = 8192;
-static const uint SKY_DATA = MATERIAL_IDS + (32768 + MAX_COMPARE) * 16;
-uint compareRow(uint records, uint index) { return MATERIAL_IDS + 16 * (records + index); }
+static const uint MAX_COMPARE = 262144;
+static const uint SKY_DATA = MATERIAL_IDS + 32768 * 16;
+static const uint LAMP_DATA = SKY_DATA + 16400;
+static const uint LAMP_COUNT = 248;
+static const uint LAMP_BYTES = 64 + LAMP_COUNT * (64 + 192);
+uint compareRow(uint index) { return LAMP_DATA + LAMP_BYTES + index*16; }
 uint3 packedRGB(float3 a, float3 b) { return f32tof16(a) | (f32tof16(b) << 16); }
 float3 firstRGB(uint3 packed) { return f16tof32(packed & 65535); }
 float3 secondRGB(uint3 packed) { return f16tof32(packed >> 16); }
@@ -36,3 +38,6 @@ bool maskedLayer(uint id) {
     return id == 67 || id == 77 || id == 81 || id == 122 || id == 132 ||
            id == 203 || id == 236 || id == 278 || id == 293 || id == 331;
 }
+
+static const uint LAMP_STATS = METRICS + 28;
+uint lampBounds(uint id) { return LAMP_DATA + 64 + LAMP_COUNT*64 + id*192; }
