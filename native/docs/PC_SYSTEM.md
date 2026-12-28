@@ -362,6 +362,9 @@ what the others need. When the game has made no progress for half a minute, a th
 nought at `+0x23CF683`, or without that routine at `+0x2215C35` or `+0x2215DA9`). Of such a crash the log says how far the card has come with what each
 queue was given, and where every thread is, a line to each stack (`darner_loader::dump_stacks`).
 
+A thread that crashes while it sets a pipeline in a list has the log name it: its programs, how long ago it was made, and how long ago some list first had
+it (`render::being_set`). NVIDIA's driver has crashed there now and then, with a pipeline that was in use already.
+
 ## Threads
 
 `system/threads.rs`. The engine lays its threads out for fourteen processors of the console. Here Windows says where they run; only their importance is
