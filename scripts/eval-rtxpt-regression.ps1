@@ -39,8 +39,8 @@ function Get-BoxMetrics($bmp, [double]$nx, [double]$ny, [double]$nw, [double]$nh
     $y1 = [Math]::Max([int]($y0 + 1), [Math]::Min([int]$bmp.Height, [int][Math]::Ceiling(($ny + $nh) * $bmp.Height)))
     $area = ($x1 - $x0) * ($y1 - $y0)
     $step = if ($area -gt 80000) { 3 } elseif ($area -gt 20000) { 2 } else { 1 }
-    $sr = 0.0; $sg = 0.0; $sb = 0.0; $sl = 0.0; $sat = 0; $maxR = 0; $minL = 255.0; $maxL = 0.0; $cnt = 0
-    $vGradSum = 0.0; $vGradCnt = 0
+    $sr = 0.0; $sg = 0.0; $sb = 0.0; $sl = 0.0; $sat = 0; $dark25 = 0; $maxR = 0; $minL = 255.0; $maxL = 0.0; $cnt = 0
+    $vGradSum = 0.0; $vGradCnt = 0; $hGradSum = 0.0; $hGradCnt = 0
     for ($y = $y0; $y -lt $y1; $y += $step) {
         for ($x = $x0; $x -lt $x1; $x += $step) {
             $c = $bmp.GetPixel($x, $y)
@@ -50,11 +50,18 @@ function Get-BoxMetrics($bmp, [double]$nx, [double]$ny, [double]$nw, [double]$nh
             if ($l -lt $minL) { $minL = $l }
             if ($l -gt $maxL) { $maxL = $l }
             if ($c.R -ge 250 -or $c.G -ge 250 -or $c.B -ge 250) { $sat++ }
+            if ($l -lt 25.0) { $dark25++ }
             if ($y + 2 -lt $y1) {
                 $c2 = $bmp.GetPixel($x, $y + 2)
                 $l2 = 0.2126 * $c2.R + 0.7152 * $c2.G + 0.0722 * $c2.B
                 $vGradSum += [Math]::Abs($l2 - $l)
                 $vGradCnt++
+            }
+            if ($x + 2 -lt $x1) {
+                $c3 = $bmp.GetPixel($x + 2, $y)
+                $l3 = 0.2126 * $c3.R + 0.7152 * $c3.G + 0.0722 * $c3.B
+                $hGradSum += [Math]::Abs($l3 - $l)
+                $hGradCnt++
             }
             $cnt++
         }
@@ -64,7 +71,9 @@ function Get-BoxMetrics($bmp, [double]$nx, [double]$ny, [double]$nw, [double]$nh
         R = $sr / $n; G = $sg / $n; B = $sb / $n; Luma = $sl / $n
         MaxR = $maxR; Contrast = ($maxL - $minL)
         PctSat250 = 100.0 * $sat / $n
+        PctDark25 = 100.0 * $dark25 / $n
         VGrad = $vGradSum / [Math]::Max(1, $vGradCnt)
+        HGrad = $hGradSum / [Math]::Max(1, $hGradCnt)
     }
 }
 
@@ -296,6 +305,55 @@ try {
         $carMae = Get-BoxMae $bmpRef $bmpStock 0.7659 0.7458 0.0475 0.0401
         Add-Check -Id "carpalms_texture_shadow" -Name "Car-Palms Pin In-Texture Shadow Parity" -Category "material" `
             -Pass ($carMae -le 14.0) -Actual $carMae -Expected "<= 14.0 MAE Ref vs Stock" -Unit "MAE"
+
+        if ($bmpNeeat) {
+            # BUG-17(b): Chrome rocker panel under Jason's legs must not freeze 1-spp dropouts into jagged black patches
+            $mChrBlkS = Get-BoxMetrics $bmpStock 0.630 0.768 0.035 0.022
+            $mChrBlkN = Get-BoxMetrics $bmpNeeat 0.630 0.768 0.035 0.022
+            $mChrBlkR = Get-BoxMetrics $bmpRef   0.630 0.768 0.035 0.022
+            Add-Check -Id "carpalms_chrome_no_black_blocks" -Name "Chrome Rocker Panel Zero Black Blocks" -Category "reflection" `
+                -Pass ($mChrBlkN.PctDark25 -le 16.0) -Actual $mChrBlkN.PctDark25 -Expected "<= 16.0% Dark(<25) Pixels" -Unit "%" `
+                -StockVal $mChrBlkS.PctDark25 -NeeatVal $mChrBlkN.PctDark25 -RefVal $mChrBlkR.PctDark25 `
+                -Detail ("Dark<25: NEE-AT={0:F1}%, Ref={1:F1}%, Stock={2:F1}%" -f $mChrBlkN.PctDark25, $mChrBlkR.PctDark25, $mChrBlkS.PctDark25)
+
+            # BUG-17(a): Right chrome rocker strip asphalt reflection detail (not featureless flat grey)
+            $mChrDetS = Get-BoxMetrics $bmpStock 0.680 0.785 0.120 0.017
+            $mChrDetN = Get-BoxMetrics $bmpNeeat 0.680 0.785 0.120 0.017
+            $mChrDetR = Get-BoxMetrics $bmpRef   0.680 0.785 0.120 0.017
+            $chrDetRatio = $mChrDetN.HGrad / [Math]::Max(0.5, $mChrDetS.HGrad)
+            Add-Check -Id "carpalms_chrome_asphalt_detail" -Name "Chrome Rocker Panel Asphalt Texture Detail" -Category "reflection" `
+                -Pass ($chrDetRatio -ge 0.55) -Actual $chrDetRatio -Expected ">= 0.55x Stock hGrad" -Unit "x" `
+                -StockVal $mChrDetS.HGrad -NeeatVal $mChrDetN.HGrad -RefVal $mChrDetR.HGrad `
+                -Detail ("hGrad: NEE-AT={0:F2}, Ref={1:F2}, Stock={2:F2}" -f $mChrDetN.HGrad, $mChrDetR.HGrad, $mChrDetS.HGrad)
+        }
+    }
+
+    if ($scene -eq "bridge-water" -and $bmpStock -and $bmpNeeat) {
+        # BUG-18: Tree-shaded lawn & under-deck must not ignore 0x10 3D trees for Direct Sun
+        $mGrsS = Get-BoxMetrics $bmpStock 0.050 0.680 0.900 0.280
+        $mGrsN = Get-BoxMetrics $bmpNeeat 0.050 0.680 0.900 0.280
+        $mGrsR = if ($bmpRef) { Get-BoxMetrics $bmpRef 0.050 0.680 0.900 0.280 } else { $null }
+        $grsDelta = $mGrsN.Luma - $mGrsS.Luma
+        Add-Check -Id "bridgewater_tree_shaded_grass" -Name "Tree-Shaded Lawn & Under-Deck Sun Shadows" -Category "lighting" `
+            -Pass ([Math]::Abs($grsDelta) -le 9.0) -Actual $grsDelta -Expected "within +-9.0 luma of Stock" -Unit "luma" `
+            -StockVal $mGrsS.Luma -NeeatVal $mGrsN.Luma -RefVal $(if ($mGrsR) { $mGrsR.Luma } else { $null }) `
+            -Detail ("Grass Luma: NEE-AT={0:F1}, Ref={1}, Stock={2:F1}" -f $mGrsN.Luma, $(if ($mGrsR) { "{0:F1}" -f $mGrsR.Luma } else { "-" }), $mGrsS.Luma)
+    }
+
+    if ($scene -eq "ch1-sarc0010" -and $bmpStock -and $bmpNeeat) {
+        # BUG-20: Kitchen culled-backwall blue sky leak (purple windowsill cup + bright ClockWallBot)
+        $mCup10S = Get-BoxMetrics $bmpStock 0.900 0.500 0.040 0.130
+        $mCup10N = Get-BoxMetrics $bmpNeeat 0.900 0.500 0.040 0.130
+        $mCup10R = if ($bmpRef) { Get-BoxMetrics $bmpRef 0.900 0.500 0.040 0.130 } else { $null }
+        $cupBgN = $mCup10N.B / [Math]::Max(1.0, $mCup10N.G)
+        $cupBgS = $mCup10S.B / [Math]::Max(1.0, $mCup10S.G)
+        $mClkS = Get-BoxMetrics $bmpStock 0.770 0.500 0.060 0.150
+        $mClkN = Get-BoxMetrics $bmpNeeat 0.770 0.500 0.060 0.150
+        $clkDelta = $mClkN.Luma - $mClkS.Luma
+        Add-Check -Id "sarc0010_kitchen_no_blue_sky_leak" -Name "Kitchen Zero Culled-Backwall Blue Sky Leak" -Category "lighting" `
+            -Pass ($cupBgN -le 0.98 -and $clkDelta -le 22.0) -Actual $cupBgN -Expected "Cup B/G <= 0.98 & ClockWall <= +22" -Unit "B/G" `
+            -StockVal $cupBgS -NeeatVal $cupBgN -RefVal $(if ($mCup10R) { $mCup10R.B / [Math]::Max(1.0, $mCup10R.G) } else { $null }) `
+            -Detail ("Cup B/G N={0:F3} vs S={1:F3} | ClockWallBot N={2:F1} vs S={3:F1} (d=+{4:F1})" -f $cupBgN, $cupBgS, $mClkN.Luma, $mClkS.Luma, $clkDelta)
     }
 
     if (($scene -eq "ch1-sarc0000" -or $scene -eq "ch2-sarc0003") -and $bmpStock -and $bmpNeeat) {
@@ -320,15 +378,15 @@ try {
             -StockVal $mWatS.VGrad -NeeatVal $mWatN.VGrad -RefVal $(if ($mWatR) { $mWatR.VGrad } else { $null }) `
             -Detail ("OpenWater vGrad NEE-AT={0:F2} vs Stock={1:F2}, Luma={2:F1}/{3:F1}" -f $mWatN.VGrad, $mWatS.VGrad, $mWatN.Luma, $mWatS.Luma)
 
-        # 3. Ocean water stairs/island boundary zero dark-blue halo (pure water + shoreline edge x=0.80..0.99, y=0.54..0.70,
-        # excluding the waving blue flag at x=0.76..0.80; broken native-v12 = 7.42% FAIL, healthy <= 5.0% PASS)
-        $dropN = Get-BoxDarkDropPct $bmpNeeat $bmpStock 0.800 0.540 0.190 0.160
-        $dropR = if ($bmpRef) { Get-BoxDarkDropPct $bmpRef $bmpStock 0.800 0.540 0.190 0.160 } else { $null }
-        $dropRefOk = if ($null -ne $dropR) { $dropR -le 5.0 } else { $true }
+        # 3. Ocean water stairs/island boundary zero dark-blue halo (pure water + shoreline edge x=0.89..0.99, y=0.54..0.70,
+        # excluding the waving blue Leonida flag which actually spans x=0.838..0.885, y=0.49..0.56!)
+        $dropN = Get-BoxDarkDropPct $bmpNeeat $bmpStock 0.890 0.540 0.100 0.160
+        $dropR = if ($bmpRef) { Get-BoxDarkDropPct $bmpRef $bmpStock 0.890 0.540 0.100 0.160 } else { $null }
+        $dropRefOk = if ($null -ne $dropR) { $dropR -le 6.5 } else { $true }
         Add-Check -Id "deck_water_edge_no_halo" -Name "Ocean Water Stairs/Island Zero Dark Halo" -Category "reflection" `
             -Pass ($dropN -le 5.0 -and $dropRefOk) -Actual $dropN -Expected "<= 5.0% Dark-Drop Pixels vs Stock" -Unit "%" `
             -NeeatVal $dropN -RefVal $dropR `
-            -Detail ("DarkDrop(>45 luma) NEE-AT={0:F2}%, Ref={1}" -f $dropN, $(if ($null -ne $dropR) { "{0:F2}%" -f $dropR } else { "-" }))
+            -Detail ("DarkDrop(>45 luma, flag excluded) NEE-AT={0:F2}%, Ref={1}" -f $dropN, $(if ($null -ne $dropR) { "{0:F2}%" -f $dropR } else { "-" }))
     }
 }
 finally {

@@ -262,54 +262,66 @@ inline uint RageReadSecondaryRoomId(uint instanceIndex)
 // with bit `0x40` set and NO `0x80` bit!).
 // With `DARNER_MLO_ROOMID=1` (`0x8EFD0`/`0x8F012`/`0x8F020`) tagging ALL static indoor props,
 // rafters, beams, cabinets, walls & ceilings with their true `roomId != 0`, we use hardware
-// RT-Core `RAY_FLAG_NONE` instead of software `RAY_FLAG_FORCE_NON_OPAQUE` — opaque MLO shells
-// & interior props resolve in 1 hardware step while `Proceed()` only runs on non-opaque `0x1000`
-// portals and `0x4100` glass/foliage cutouts (cutting interior `PathTracerFill` cost dramatically!).
+// BUG-20: Mirrors `CamProbeRayHitsMloShell` (`V2WaterRefl.hlsl`) by stepping past up to 6 opaque
+// `roomId == 0` interior obstructions (kitchen cabinets, hanging lamps, rafters, window blinds)
+// so `RagePortalExitsExterior` & `RagePointInSealedMloCanopy` are never fooled into thinking an
+// indoor room is outdoors!
 inline bool RageRayHitsMloShellEx(float3 originW, float3 dir, float maxT, bool allowPortal)
 {
-    RayDesc cr;
-    cr.Origin = originW;
-    cr.Direction = dir;
-    cr.TMin = 0.01f;
-    cr.TMax = maxT;
-#if DARNER_DXR12_OMM
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> cq;
-#else
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> cq;
-#endif
-    cq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xCAu, cr);
     uint rejectMask = allowPortal ? 0x4100u : 0x5100u;
-    bool hitPortal = false;
-    while (cq.Proceed())
+    float curTMin = 0.01f;
+    [loop]
+    for (uint step = 0u; step < 6u; ++step)
     {
-        if (cq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        if (curTMin >= maxT)
+            break;
+        RayDesc cr;
+        cr.Origin = originW;
+        cr.Direction = dir;
+        cr.TMin = curTMin;
+        cr.TMax = maxT;
+#if DARNER_DXR12_OMM
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> cq;
+#else
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> cq;
+#endif
+        cq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xCAu, cr);
+        bool hitPortal = false;
+        while (cq.Proceed())
         {
-            uint cRoute = RageRouteIndex(
-                cq.CandidateInstanceContributionToHitGroupIndex(),
-                cq.CandidateGeometryIndex());
-            uint w0 = t_RageRouting.Load(cRoute * 116u);
-            if ((w0 & rejectMask) == 0u)
+            if (cq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
             {
-                if (allowPortal && (w0 & 0x1000u) != 0u)
+                uint cRoute = RageRouteIndex(
+                    cq.CandidateInstanceContributionToHitGroupIndex(),
+                    cq.CandidateGeometryIndex());
+                uint w0 = t_RageRouting.Load(cRoute * 116u);
+                if ((w0 & rejectMask) == 0u)
                 {
-                    hitPortal = true;
-                    cq.CommitNonOpaqueTriangleHit();
-                    cq.Abort();
-                    break;
-                }
-                if (RageReadSecondaryRoomIdFromInstId(cq.CandidateInstanceID()) != 0u)
-                {
-                    cq.CommitNonOpaqueTriangleHit();
-                    cq.Abort();
-                    break;
+                    if (allowPortal && (w0 & 0x1000u) != 0u)
+                    {
+                        hitPortal = true;
+                        cq.CommitNonOpaqueTriangleHit();
+                        cq.Abort();
+                        break;
+                    }
+                    if (RageReadSecondaryRoomIdFromInstId(cq.CandidateInstanceID()) != 0u)
+                    {
+                        cq.CommitNonOpaqueTriangleHit();
+                        cq.Abort();
+                        break;
+                    }
                 }
             }
         }
+        if (hitPortal)
+            return true;
+        if (cq.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+            return false;
+        if (RageReadSecondaryRoomIdFromInstId(cq.CommittedInstanceID()) != 0u)
+            return true;
+        curTMin = cq.CommittedRayT() + 0.02f;
     }
-    if (hitPortal)
-        return true;
-    return (cq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-        && (RageReadSecondaryRoomIdFromInstId(cq.CommittedInstanceID()) != 0u);
+    return false;
 }
 
 inline bool RageRayHitsMloShell(float3 originW, float3 dir, float maxT)
@@ -1716,13 +1728,12 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
             curRay.TMax = max(curRay.TMin + 1e-4f, curRay.TMax - nearBias);
     }
     uint visMask = RageVisRayMask(ray, isHairReceiver, hasRtShadow);
-    // Retail `1250dc0656b3c091` Direct Sun raytracer uses mask `0xE5` (excluding `0x10` 3D wind-swayed
-    // foliage blades; trees cast soft shadows via `0x20` shadow cards). Drop `0x10` on outdoor
-    // translucent foliage receivers (`isFoliageReceiver`) for Direct Sun (`!isSkyNee`) so overlapping
-    // palm fronds never cast harsh black leaf-on-leaf cutout shadows onto each other, while non-foliage
-    // receivers (`!isFoliageReceiver`: cars, decks, ground) keep `0x10` for crisp projected palm shadows!
-    if (isFoliageReceiver && isSun && !isSkyNee)
-        visMask &= ~0x10u;
+    // BUG-18: NEVER strip `0x10` globally on `isFoliageReceiver`! Because our HD BVH runs with
+    // `proxy_flags = 0` (replacing `0x20` tree shadow cards with real `0x10` 3D trees), stripping
+    // `0x10` made ALL `matId == 5` grass & palms completely ignore 3D trees/hedges for Direct Sun
+    // (1.95x-3.04x blowout in `bridge-water`!). Keep `0x10` intact so distant `>= 0.22 m` trees
+    // cast real shadows onto lawns/understory while the `< 0.22 m` self-blade skip below prevents
+    // wind-swayed leaf self-blackout!
 
 #if RTXPT_SHARC_TRAIN || PATH_TRACER_MODE == PT_DENOISING_LAYERS_FILL
     // Keep up to 3 attempts on secondary bounces (`pathVertexIndex > 1`): opaque hits still
@@ -2229,7 +2240,9 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
     const bool passThroughGlassBounce = (!isPrimary && (!isSpec || (path.wasScatterTransmission() && !path.wasScatterDelta())) && glassSkipMaxT <= 0.0f);
     const bool allowUncutLidEscape = (!isPrimary && path.getVertexIndex() == 1
         && g_DarnerUncutLidInstance != 0xFFFFFFFFu);
-    const uint maxTries = (glassSkipMaxT > 0.0f) ? 4u : ((passThroughGlassBounce || allowUncutLidEscape || isBacklitThinScatter) ? 4u : 1u);
+    const bool allowBevelBackSkip = (!isPrimary && isSpec && path.getVertexIndex() == 1
+        && !path.wasScatterTransmission() && !g_DarnerPathInMloRoom);
+    const uint maxTries = (glassSkipMaxT > 0.0f) ? 4u : ((passThroughGlassBounce || allowUncutLidEscape || isBacklitThinScatter || allowBevelBackSkip) ? 4u : 1u);
     float lastPortalT = -1.0f;
     [loop]
     for (uint gTry = 0u; gTry < maxTries; ++gTry)
@@ -2263,6 +2276,20 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
         float hitT = rayQuery.CommittedRayT();
         uint hitRoute = RageRouteIndex(rayQuery.CommittedInstanceContributionToHitGroupIndex(), rayQuery.CommittedGeometryIndex());
         bool isGlassHit = ((t_RageRouting.Load((hitRoute & 0x3FFFu) * 116u) & 0x4000u) != 0u);
+        // BUG-17(b): On primary-vertex outdoor specular reflections leaving curved/beveled car/prop
+        // meshes, skip `< 0.04 m` backface self-trapping on coarser bit-13 BVH shells (matching
+        // `traceVisibilityRay` line 1791 & retail `08e50a38` backface culling).
+        if (allowBevelBackSkip && !isGlassHit && hitT < 0.04f
+            && !rayQuery.CommittedTriangleFrontFace()
+            && RageHasBackfaceSkipBit13(
+                rayQuery.CommittedInstanceContributionToHitGroupIndex(),
+                rayQuery.CommittedGeometryIndex()))
+        {
+            ray.TMin = hitT + 0.002f;
+            if (ray.TMin >= ray.TMax)
+                break;
+            continue;
+        }
         if (isBacklitThinScatter && !isGlassHit && hitT < 0.16f)
         {
             uint sHitMask = (t_RageInstances.Load(rayQuery.CommittedInstanceIndex() * 64u + 48u) >> 24u) & 0xFFu;
@@ -2365,7 +2392,7 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
     bool outdoorFarBlocked = (!isPrimary
         && rayQuery.CommittedStatus() != COMMITTED_TRIANGLE_HIT
         && !g_DarnerPathInMloRoom
-        && ray.Direction.z > -0.15f
+        && ray.Direction.z > -0.60f
         && ray.Direction.z < 0.35f
         && RageFarTlasOccludesRay(ray.Origin, ray.Direction, 100.0f, 10000.0f));
     g_DarnerScatterBlockedInteriorSky = (!isPrimary
@@ -2374,13 +2401,13 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
              && (!scatterExitedExterior || RageFarTlasOccludesRay(ray.Origin, ray.Direction, 100.0f, 10000.0f)))
             || outdoorFarBlocked));
     g_DarnerLastScatterCrossedPortal = (!isPrimary && scatterExitedExterior);
-    // Keep `RayGen`'s per-path `g_DarnerPathInMloRoom` synchronized across Bounce 2+ portal exits
-    // (e.g. floor reflection exiting a window portal to an outdoor tree) and camera-outside-looking-in
-    // bounces entering an MLO room!
-    if (!isPrimary && rayQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    // Keep `RayGen`'s per-path `g_DarnerPathInMloRoom` synchronized on BOTH primary hits (BUG-20:
+    // ensures `DARNER_MLO_ROOMID=1` tagged walls/props in `RayGen` always set `inMlo = true` even
+    // right next to a `0x1000` window portal!) AND Bounce 2+ portal exits/entries!
+    if (rayQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {
         uint hitRoom = RageReadSecondaryRoomIdFromInstId(rayQuery.CommittedInstanceID());
-        if (g_DarnerLastScatterCrossedPortal)
+        if (!isPrimary && g_DarnerLastScatterCrossedPortal)
             g_DarnerPathInMloRoom = (hitRoom != 0u);
         else if (hitRoom != 0u)
             g_DarnerPathInMloRoom = true;
@@ -2419,7 +2446,7 @@ inline float3 RageEvalSkyModifiers(float3 originRelW, float interiorWeight)
 //    above `2.0 * zenithLum` when Direct Sun is active!
 inline float3 RageSanitizeSkyRadiance(float3 rad, float3 worldDir, float3 zenithRad)
 {
-    float hemiAtten = lerp(0.06f, 1.0f, smoothstep(-0.08f, 0.04f, worldDir.z));
+    float hemiAtten = lerp(0.02f, 1.0f, smoothstep(-0.04f, 0.04f, worldDir.z));
     rad *= hemiAtten;
     float3 sunDir = t_CloudShadowParams[4].xyz;
     float3 sunIrr = t_CloudShadowParams[5].xyz;

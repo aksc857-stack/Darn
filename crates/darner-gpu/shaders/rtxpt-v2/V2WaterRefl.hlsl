@@ -1138,10 +1138,6 @@ inline void TraceWaterRadianceSample(
             isBackFace);
         float3 albedo = secMat.diffuse;
         float3 shadeN = secMat.normalW;
-        // Smooth SHaRC blend (`smoothstep(0.12, 0.28, rough)`) instead of a hard binary cliff at
-        // `rough > 0.20f`: mirror-smooth glass (`<= 0.12`) evaluates crisp direct lighting without
-        // 10-15 cm SHaRC hash voxels, rough/frosted glass (`>= 0.28`) uses full SHaRC multi-bounce GI,
-        // and intermediate smudges blend smoothly with zero sub-pixel strobe!
         float sharcBlend = (!clampHorizon && ((g_MiniConst.params2.z & 524288u) != 0u) && g_Const.ptConsts.sharc.EntriesNum > 0)
             ? smoothstep(0.12f, 0.28f, rough) : 0.0f;
         float3 sharcCacheRad = float3(0.0f, 0.0f, 0.0f);
@@ -1666,7 +1662,14 @@ inline void TraceWaterRadianceSample(
                                     if (all(isfinite(sc)))
                                     {
                                         float edgeW = saturate(min(sUv.x, 1.0f - sUv.x) * 16.0f) * saturate(min(sUv.y, 1.0f - sUv.y) * 16.0f);
-                                        reflRad = lerp(reflRad, max(reflRad, sc), edgeW);
+                                        // BUG-19(b): Blend Far-SSR cleanly without bright-bias `max(reflRad, sc)` pulling
+                                        // sky into dark island shorelines, while keeping bright nighttime beacons/coronas!
+                                        float scL = dot(sc, float3(0.2126f, 0.7152f, 0.0722f));
+                                        float rL = dot(reflRad, float3(0.2126f, 0.7152f, 0.0722f));
+                                        bool isNightBeacon = allowFarCorona && (scL > rL * 2.0f);
+                                        reflRad = isNightBeacon
+                                            ? lerp(reflRad, max(reflRad, sc), edgeW)
+                                            : lerp(reflRad, sc, edgeW * 0.55f);
                                     }
                                 }
                             }
@@ -2039,7 +2042,8 @@ void V2WaterReflCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         : asfloat(g_MiniConst.params2.w);
     if (!isfinite(roughBias))
         roughBias = 0.0f;
-    float rough = clamp(float(waterMask) * (1.0f / 63.0f) + roughBias, 0.045f, 1.0f);
+    // BUG-19(a): Match Stock `rr_water.hlsl:63` 1:1 (no 0.045 roughness floor!).
+    float rough = saturate(float(waterMask) * (1.0f / 63.0f) + roughBias);
 
     Ray camRay = Bridge::computeCameraRay(px);
     float3 V = -camRay.dir;
@@ -2150,22 +2154,24 @@ void V2WaterReflCS(uint3 dispatchThreadID : SV_DispatchThreadID)
                     float hitTJump = (prevHitT > 0.0f && minHitT > 0.0f && prevHitT < 65000.0f && minHitT < 65000.0f)
                         ? saturate(abs(minHitT - prevHitT) / max(max(minHitT, prevHitT), 2.0f))
                         : (((prevHitT < 65000.0f) != (minHitT < 65000.0f)) ? 1.0f : 0.0f);
-                    // Smooth animating ocean waves (`rough <= 0.15`) have narrow GGX lobes (low 1-spp
-                    // noise) but rapidly moving wave crests; react cleanly to crest luminance & hitT
-                    // transitions so daytime ocean waves stay razor-sharp (matching Stock & Reference)
-                    // while rougher/darker harbor reflections (`night-deck`) retain temporal stability!
-                    float smoothWave = 1.0f - smoothstep(0.06f, 0.22f, rough);
+                    // BUG-19(a): Match Stock `rr_own.hlsl` — daytime ocean waves (`rough = 0.13..0.33`) move
+                    // every frame and DLSS-RR is already our primary temporal denoiser! Previously `smoothWave`
+                    // collapsed to `0` at `rough >= 0.22`, locking `baseAlpha = 0.25` (75% stale wave history!)
+                    // and smearing ocean ripples by 17% vs Reference/Stock. Keep high alpha (0.85..0.98) on
+                    // animating ocean waves so ripples stay razor-sharp while dark/rough harbor reflections
+                    // retain temporal stability!
+                    float smoothWave = 1.0f - smoothstep(0.22f, 0.50f, rough);
                     float baseAlpha = surfMoving
-                        ? ((rough <= 0.15f) ? 0.85f : 0.48f)
-                        : lerp(0.25f, 0.65f, smoothWave);
-                    float crestReact = saturate(max(smoothstep(0.18f, 0.50f, relDiff), hitTJump));
-                    float alpha = lerp(baseAlpha, 0.92f, crestReact * smoothWave);
+                        ? lerp(0.75f, 0.96f, smoothWave)
+                        : lerp(0.55f, 0.90f, smoothWave);
+                    float crestReact = saturate(max(smoothstep(0.12f, 0.40f, relDiff), hitTJump));
+                    float alpha = lerp(baseAlpha, 0.98f, crestReact);
                     avgRad = lerp(prevRad, avgRad, alpha);
                     if (prevHitT > 0.0f && prevHitT < 65000.0f)
                     {
                         if (minHitT > 0.0f && minHitT < 65000.0f)
-                            minHitT = lerp(prevHitT, minHitT, max(alpha, surfMoving ? 0.65f : 0.35f));
-                        else if (!surfMoving && hitTJump < 0.5f)
+                            minHitT = lerp(prevHitT, minHitT, max(alpha, 0.85f));
+                        else if (!surfMoving && hitTJump < 0.25f)
                             minHitT = prevHitT;
                     }
                 }
@@ -2481,29 +2487,33 @@ inline bool CamIsInSealedMloRoom()
     float fl = length(fwd);
     float3 fwdN = (fl > 1e-4f) ? (fwd / fl) : float3(0.0f, 1.0f, 0.0f);
 
-    float3 offsets[6] = {
+    // BUG-20: Probe forward along the camera's unobstructed sightline (`0.60 / 1.10 / 1.60 m`)
+    // even when the ceiling directly above `camera.PosW` is frustum-culled behind the near plane
+    // (e.g. `ch1-sarc0010` kitchen corner!). `CamOffsetCrossesMloPortal` guarantees an outdoor
+    // camera NEVER crosses a `0x1000` doorway/window portal into an interior room!
+    float3 offsets[8] = {
         float3(0.0f, 0.0f, 0.0f),
         rightN * 0.25f,
         -rightN * 0.25f,
         fwdN * 0.25f,
         -fwdN * 0.25f,
-        fwdN * 1.1f
+        fwdN * 0.60f,
+        fwdN * 1.10f,
+        fwdN * 1.60f
     };
-    bool anyHitCeil = false;
     [loop]
-    for (uint attempt = 0u; attempt < 6u; ++attempt)
+    for (uint attempt = 0u; attempt < 8u; ++attempt)
     {
-        if (attempt == 5u && (!anyHitCeil || fl <= 1e-4f))
+        if (attempt >= 5u && fl <= 1e-4f)
             break;
         float3 probeP = camP + offsets[attempt];
-        // BUG-14: Never allow offset probes (`-fwdN * 0.25f`, etc.) to reach backward across a
-        // `0x1000` doorway/window portal after `camera.PosW` has stepped outdoors!
+        // BUG-14: Never allow offset probes (`-fwdN * 0.25f`, `fwdN * 1.10f`, etc.) to reach across a
+        // `0x1000` doorway/window portal!
         if (attempt > 0u && CamOffsetCrossesMloPortal(camP, probeP))
             continue;
         bool hitCeil = false;
         if (CamProbePointInSealedMloCanopy(probeP, hitCeil))
             return true;
-        anyHitCeil = anyHitCeil || hitCeil;
     }
     return false;
 }

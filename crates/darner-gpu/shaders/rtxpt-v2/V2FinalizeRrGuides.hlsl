@@ -423,40 +423,55 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         float waterDist = 0.0f;
         if (ptWaterRefl && FinalizeReconstructDist(px, waterDepth, waterDist))
         {
-            // 3x3 neighborhood filter on `t_WaterHitT` (matching glass at lines 265-296) so
-            // sparse/1-spp reflection hit distance transitions never destabilize `u_RRSpecMotionVectors`!
+            // BUG-19(a): Match Stock `rr_water.hlsl:87-125` + `rr_motion.hlsl:140-175`: use valid
+            // center `t_WaterHitT` directly so sky-reflecting wave crests (`4000 m`) and island-reflecting
+            // troughs (`80 m`) are NEVER 3x3 averaged together! Fall back to normal-gated (`dot >= 0.90`)
+            // water neighbors ONLY when center hit is missing.
             float h = t_WaterHitT[px];
             bool hFinite = isfinite(h) && h > 0.0f && h < 65000.0f;
-            float hSum = hFinite ? h : 0.0f;
-            float hW = hFinite ? 2.0f : 0.0f;
-            int2 maxPxI = int2(int(g_Const.ptConsts.imageWidth) - 1, int(g_Const.ptConsts.imageHeight) - 1);
-            [unroll]
-            for (int oy = -1; oy <= 1; ++oy)
+            if (hFinite)
             {
-                [unroll]
-                for (int ox = -1; ox <= 1; ++ox)
-                {
-                    if (ox == 0 && oy == 0)
-                        continue;
-                    uint2 npx = uint2(clamp(int2(px) + int2(ox, oy), int2(0, 0), maxPxI));
-                    float nh = t_WaterHitT[npx];
-                    if (isfinite(nh) && nh > 0.0f && nh < 65000.0f)
-                    {
-                        float nw = (hFinite && abs(nh - h) > max(h * 0.5f, 2.0f)) ? 0.25f : 1.0f;
-                        hSum += nh * nw;
-                        hW += nw;
-                    }
-                }
-            }
-            if (hW > 1.5f)
-            {
-                specHitT = hSum / hW;
+                specHitT = h;
                 float3 virtualPos = camRay.origin + camRay.dir * (waterDist + specHitT);
                 specMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(virtualPos, virtualPos).xy, invMvScale);
             }
             else
             {
-                specMv = PixelDeltaToTitleMv(Bridge::computeSkyMotionVector(px).xy, invMvScale);
+                float hSum = 0.0f;
+                float hW = 0.0f;
+                int2 maxPxI = int2(int(g_Const.ptConsts.imageWidth) - 1, int(g_Const.ptConsts.imageHeight) - 1);
+                [unroll]
+                for (int oy = -1; oy <= 1; ++oy)
+                {
+                    [unroll]
+                    for (int ox = -1; ox <= 1; ++ox)
+                    {
+                        if (ox == 0 && oy == 0)
+                            continue;
+                        uint2 npx = uint2(clamp(int2(px) + int2(ox, oy), int2(0, 0), maxPxI));
+                        float nwd = t_RageWaterDepth.Load(int3(npx, 0));
+                        float nh = t_WaterHitT[npx];
+                        if (nwd > 1e-7f && isfinite(nh) && nh > 0.0f && nh < 65000.0f)
+                        {
+                            float3 nWaveN = RageDecodeWaterOct24(t_RageWater[npx].rgb);
+                            if (dot(waveN, nWaveN) >= 0.90f)
+                            {
+                                hSum += nh;
+                                hW += 1.0f;
+                            }
+                        }
+                    }
+                }
+                if (hW > 0.5f)
+                {
+                    specHitT = hSum / hW;
+                    float3 virtualPos = camRay.origin + camRay.dir * (waterDist + specHitT);
+                    specMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(virtualPos, virtualPos).xy, invMvScale);
+                }
+                else
+                {
+                    specMv = PixelDeltaToTitleMv(Bridge::computeSkyMotionVector(px).xy, invMvScale);
+                }
             }
         }
 

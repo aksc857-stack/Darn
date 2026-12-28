@@ -556,7 +556,8 @@ extern "system" fn mat_build_hit_record_detour(
         };
 
         let bump_srv = resolve_slot(0x09);
-        let s0 = resolve_slot(0x0A);
+        // BUG-17(a): On `schema_kind == 2`, `entry[+0x0A..+0x0D]` are higher-layer Diffuse textures, NOT PRM.
+        let s0 = if schema_kind == 2 { 0 } else { resolve_slot(0x0A) };
         let is_veh_schema1 = schema_kind == 1 && !is_ped_entity;
         let is_world_schema0 = schema_kind == 0 && !is_ped_entity && entity_type != 1;
         let diff_fmt = if (is_veh_schema1 || is_world_schema0) && diffuse_srv >= 36 {
@@ -585,12 +586,14 @@ extern "system" fn mat_build_hit_record_detour(
                 crate::render::rtxpt_v2::bridge::is_srgb_dxgi_format(fmt)
                     && crate::render::rtxpt_v2::bridge::has_multi_bit_alpha_dxgi_format(fmt)
             });
-        let spec_srv = if s0 != 0 && (s0 != diffuse_srv || diff_is_non_albedo) {
+        let spec_srv = if schema_kind == 2 {
+            0
+        } else if s0 != 0 && (s0 != diffuse_srv || diff_is_non_albedo) {
             s0
         } else {
             resolve_slot(0x0E)
         };
-        let spec2_srv = if spec_srv == s0 { resolve_slot(0x0E) } else { 0 };
+        let spec2_srv = if schema_kind == 2 { 0 } else if spec_srv == s0 { resolve_slot(0x0E) } else { 0 };
         let emissive_srv = if schema_kind == 0 { resolve_slot(0x0B) } else { 0 };
         let shader_tint_srv = resolve_slot(0x2D);
         let mut tint_srv = if ped_tint_srv >= 36 {

@@ -6040,7 +6040,12 @@ pub(crate) fn record_water_reflections(
     } else {
         8.0
     };
-    let sky_scale = rage_sky_cube_to_si * pre_exp;
+    let sky_global = if snap.sky_global_scale > 0.0 && snap.sky_global_scale.is_finite() {
+        snap.sky_global_scale
+    } else {
+        1.0
+    };
+    let sky_scale = rage_sky_cube_to_si * pre_exp * sky_global;
     let sky_enabled = if snap.sky_cube.is_some() { 1.0 } else { 0.0 };
 
     let (sun_dir_4, sun_irrad_4) = {
@@ -6760,7 +6765,12 @@ pub(crate) fn record_glass_reflections(
     let cloud_active = snap.cloud_shadow.is_some() && snap.cloud_shadow_params.valid;
     let sky_xform = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
     let rage_sky_cube_to_si = if snap.sky_cube_inv_scale > 0.01 { snap.sky_cube_inv_scale } else { 8.0 };
-    let sky_scale = rage_sky_cube_to_si * pre_exp;
+    let sky_global = if snap.sky_global_scale > 0.0 && snap.sky_global_scale.is_finite() {
+        snap.sky_global_scale
+    } else {
+        1.0
+    };
+    let sky_scale = rage_sky_cube_to_si * pre_exp * sky_global;
     let sky_enabled = if snap.sky_cube.is_some() { 1.0 } else { 0.0 };
 
     let (sun_dir_4, sun_irrad_4) = {

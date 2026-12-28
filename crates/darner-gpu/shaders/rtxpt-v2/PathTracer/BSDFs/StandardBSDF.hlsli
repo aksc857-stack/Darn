@@ -837,7 +837,11 @@ struct DarnerFalcorBSDF
                 }
                 if (base.pDiffuseTransmission > 0.0f)
                 {
-                    float backWeight = saturate(0.35f + 0.65f * burleyT * phaseHG * v66 * g_DarnerNeeTranslucentScale);
+                    // BUG-20: Guard forward-peaked `phaseHG` on `g_DarnerNeeIsDirectLight` identically
+                    // to `matId == 5` so backlit `BLURTRANS` jars/cups don't amplify indirect sky rays!
+                    float backWeight = g_DarnerNeeIsDirectLight
+                        ? saturate(0.35f + 0.65f * burleyT * phaseHG * v66 * g_DarnerNeeTranslucentScale)
+                        : saturate(0.35f + 0.45f * min(burleyT, 0.70f) * g_DarnerNeeTranslucentScale);
                     return float4((1.0f - base.specTrans) * base.diffuseTransmission.eval(wi, wo) * backWeight, 0.0f);
                 }
             }

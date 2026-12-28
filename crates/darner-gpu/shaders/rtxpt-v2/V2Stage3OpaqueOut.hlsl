@@ -117,7 +117,8 @@ inline float Stage3TraceSpecHitT(float3 posW, float3 N, float distLen, float3 ra
         R = normalize(R + N * (0.02f - rDotN));
 
     RayDesc rray;
-    rray.Origin = posW + N * clamp(distLen * 0.0005f, 0.005f, 0.06f);
+    float grazingPush = 0.006f * (1.0f - saturate(nDotV * 3.0f));
+    rray.Origin = posW + N * clamp(distLen * 0.0005f, 0.005f, 0.06f) + V * grazingPush;
     rray.Direction = R;
     rray.TMin = 0.015f;
     rray.TMax = 250.0f;

@@ -168,6 +168,72 @@ inline bool RageComputeUV(uint routeBase, uint vbSlot, uint vbShift, uint v0, ui
     return RageComputeUVTri(routeBase, vbSlot, vbShift, v0, v1, v2, bary, outUv, u0, u1, u2);
 }
 
+// BUG-17(a): Secondary UV1 stream (`vb[+16]`) matching retail `b01e713adfd1b66a:001828..001c78`
+// (`terrain_lod_2lyr_*`) & `be87288ad49b521b` (`standard_2lyr_ground`).
+inline bool RageComputeUV1(uint vbSlot, uint vbShift, uint v0, uint v1, uint v2, float2 bary, out float2 outUv1)
+{
+    outUv1 = float2(0.0f, 0.0f);
+    ByteAddressBuffer vb = ResourceDescriptorHeap[NonUniformResourceIndex(vbSlot)];
+    uint uvHdr = vb.Load(16u + vbShift);
+    uint uvFmt = uvHdr & 15u;
+    uint uvStride = (uvHdr >> 3u) & 60u;
+    uint uvBase = (uvHdr >> 7u) & 0x01FFFFFCu;
+    if (uvStride == 0u)
+        return false;
+    float2 a, b, c;
+    uint baseWithShift = uvBase + vbShift;
+    if (uvFmt == 2u)
+    {
+        a = asfloat(vb.Load2(baseWithShift + v0 * uvStride));
+        b = asfloat(vb.Load2(baseWithShift + v1 * uvStride));
+        c = asfloat(vb.Load2(baseWithShift + v2 * uvStride));
+    }
+    else
+    {
+        float uvScale = asfloat(vb.Load(124u + vbShift));
+        if (!isfinite(uvScale) || abs(uvScale) > 1e6f)
+            return false;
+        uint p0 = vb.Load(baseWithShift + v0 * uvStride);
+        uint p1 = vb.Load(baseWithShift + v1 * uvStride);
+        uint p2 = vb.Load(baseWithShift + v2 * uvStride);
+        float k = uvScale * (1.0f / 32767.0f);
+        a = float2((float)((int)(p0 << 16u) >> 16), (float)((int)p0 >> 16)) * k;
+        b = float2((float)((int)(p1 << 16u) >> 16), (float)((int)p1 >> 16)) * k;
+        c = float2((float)((int)(p2 << 16u) >> 16), (float)((int)p2 >> 16)) * k;
+    }
+    float2 uv = a * (1.0f - bary.x - bary.y) + b * bary.x + c * bary.y;
+    if (!all(isfinite(uv)))
+        return false;
+    outUv1 = uv;
+    return true;
+}
+
+// BUG-17(a): Barycentric terrain layer-1 blend weight (`b01e713adfd1b66a:001a08..001ba8`):
+// reads `vb[+48]` (`+0x30`) `ubyte1 / 255.0` across all 3 vertices `(v0, v1, v2)` (falling back to
+// `vb[+4]` `ubyte1` if `+0x30` is absent).
+inline bool RageLoadTerrainBlendWeight(uint vbSlot, uint vbShift, uint v0, uint v1, uint v2, float2 bary, out float outW)
+{
+    outW = 0.0f;
+    ByteAddressBuffer vb = ResourceDescriptorHeap[NonUniformResourceIndex(vbSlot)];
+    uint colHdr = vb.Load(48u + vbShift);
+    uint colStride = (colHdr >> 3u) & 60u;
+    uint colBase = (colHdr >> 7u) & 0x01FFFFFCu;
+    if (colStride == 0u)
+    {
+        colHdr = vb.Load(4u + vbShift);
+        colStride = (colHdr >> 3u) & 60u;
+        colBase = (colHdr >> 7u) & 0x01FFFFFCu;
+        if (colStride == 0u)
+            return false;
+    }
+    uint bShift = colBase + vbShift;
+    float g0 = (float)((vb.Load(bShift + v0 * colStride) >> 8u) & 0xFFu);
+    float g1 = (float)((vb.Load(bShift + v1 * colStride) >> 8u) & 0xFFu);
+    float g2 = (float)((vb.Load(bShift + v2 * colStride) >> 8u) & 0xFFu);
+    outW = saturate((g0 * (1.0f - bary.x - bary.y) + g1 * bary.x + g2 * bary.y) * (1.0f / 255.0f));
+    return true;
+}
+
 // Decode packed GTA VI vertex normal from RAGE VB byte-8 descriptor (`b96880482a17f632:163-190`):
 //   fmt == 7: 10:10:10 UNORM mapped to [-1, 1]
 //   fmt == 1: int(n) < 0 -> 10:10 octahedral; int(n) >= 0 -> 8:8 octahedral.

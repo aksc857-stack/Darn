@@ -702,11 +702,13 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
         trans = saturate(trans) * 0.45f;
     }
 
-    // Upstream RTXPT v1.9.0 (`PathTracerHandleHit.hlsli:434-470` + `DenoisingGuidesBaker.hlsl:429,477`)
-    // splits surfaces with `fp16(roughness) < kMinRoughness (0.04f)` into Plane 1 (`DeltaReflection`).
-    // Keep `0.0f` delta roughness ONLY for pure metals (`metal > 0.80f`, zero diffuse); clamp opaque
-    // dielectrics to `0.045f` (`fp16(0.045) = 0.04498 > 0.040`).
-    float minRough = (metal > 0.80f) ? 0.0f : 0.045f;
+    // BUG-17(b): Under Arch 2A (`active_denoising_layer_count = 1`), Plane-1 delta splitting is off.
+    // Leaving `minRough = 0.0f` on chrome wrote `u_RRNormalsAndRoughness.w == 0.000` (disabling DLSS-RR
+    // spatial filtering so 1-spp shadowed-reflection zeros froze into jagged black blocks!), skipped
+    // Vertex-1 NEE on bare metals, and broke ReSTIR-Both/PT (`CollectGBufferSurface` non-delta check).
+    // Clamping ALL opaque primary surfaces to `>= 0.045f` keeps mirror-crisp ~2.5 deg chrome while
+    // keeping DLSS-RR, NEE, ReSTIR, and virtual `SpecularMvec` 100% active!
+    float minRough = 0.045f;
     m.normalW = n;
     m.diffuse = baseAlb;
     m.specularF0 = saturate(effF0);
@@ -1214,7 +1216,9 @@ inline void RageDecodeSecondarySurface(
 
     mat.matId = 0u;
     mat.matFlags = 0u;
-    mat.diffuse = float3(0.32f, 0.31f, 0.29f);
+    // BUG-18: Realistic mid-grey linear fallback (~0.14 = sRGB 0.41) instead of 0.31 (sRGB 0.60)
+    // so untextured secondary surfaces never bounce 3x-6x excess energy onto shaded overhangs/roads.
+    mat.diffuse = float3(0.14f, 0.14f, 0.13f);
     mat.specularF0 = float3(0.04f, 0.04f, 0.04f);
     mat.roughness = 0.55f;
     mat.metallic = 0.0f;
@@ -1264,9 +1268,12 @@ inline void RageDecodeSecondarySurface(
     float3 vtxTint = float3(1.0f, 1.0f, 1.0f);
     uint vcol0Word = 0u;
     bool hasVcol0 = false;
+    float2 uvLayer1 = float2(0.0f, 0.0f);
+    bool hasUvLayer1 = false;
+    float terrainBlendW = 0.0f;
 
     bool wantSmoothN = wantDetail && hasTriVerts;
-    bool wantTex = (heapLim > 1024u && diffSlot >= 16u && diffSlot < heapLim) || hasStudioPed || isVehShader;
+    bool wantTex = (heapLim > 1024u && (diffSlot >= 16u && diffSlot < heapLim || schemaKind == 2u)) || hasStudioPed || isVehShader;
 
     if (wantSmoothN || wantTex)
     {
@@ -1284,8 +1291,13 @@ inline void RageDecodeSecondarySurface(
                         mat.normalW = smoothN;
                 }
             }
-            if (isVehShader || schemaKind == 2u)
+            if (isVehShader)
                 hasVcol0 = RageLoadVtxColor0Word(vbSlot, vbShift, v0, vcol0Word);
+            if (schemaKind == 2u)
+            {
+                hasUvLayer1 = RageComputeUV1(vbSlot, vbShift, v0, v1, v2, bary, uvLayer1);
+                RageLoadTerrainBlendWeight(vbSlot, vbShift, v0, v1, v2, bary, terrainBlendW);
+            }
             if (wantTex && RageComputeUVTri(routeBase, vbSlot, vbShift, v0, v1, v2, bary, uv, uv0, uv1, uv2))
             {
                 hasUv = true;
@@ -1452,25 +1464,56 @@ inline void RageDecodeSecondarySurface(
     if (outSampledTex && hasVtxTint && !resolvedVehGpu)
         mat.diffuse = saturate(mat.diffuse * vtxTint);
 
-    // 2-layer terrain blending (`schema_kind == 2`, `terrain_lod_2lyr` via `t_RageMatHeap[R[+0x40] + 4 / +28]` + `vcol0.g`).
-    if (outSampledTex && schemaKind == 2u && hasVcol0 && hasUv && heapLim > 1024u)
+    // BUG-17(a): Exact retail `b01e713adfd1b66a` (`terrain_lod_2lyr_*`, `schema_kind == 2`) 2-layer
+    // terrain/asphalt decode via `t_RageMatHeap[R[+0x40] + 0..28]`:
+    //   +0=L0 PRM (UV0), +4=L0 Diffuse (UV0), +20=L1 PRM (UV1), +28=L1 Diffuse (UV1)
+    // blended by barycentric-interpolated `vb[+48]` (`+0x30`) `.g / 255.0`!
+    if (schemaKind == 2u && hasUv && heapLim > 1024u)
     {
         uint matHeapBytes = 0u;
         t_RageMatHeap.GetDimensions(matHeapBytes);
         uint matTexOff = t_RageRouting.Load(routeBase + 64u);
         if (matTexOff + 0x20u <= matHeapBytes)
         {
-            uint l0Diff = t_RageMatHeap.Load(matTexOff + 4u) & 0x07FFFFFFu;
+            uint l0Prm  = t_RageMatHeap.Load(matTexOff + 0u)  & 0x07FFFFFFu;
+            uint l0Diff = t_RageMatHeap.Load(matTexOff + 4u)  & 0x07FFFFFFu;
+            uint l1Prm  = t_RageMatHeap.Load(matTexOff + 20u) & 0x07FFFFFFu;
             uint l1Diff = t_RageMatHeap.Load(matTexOff + 28u) & 0x07FFFFFFu;
-            if (l0Diff == diffSlot && l1Diff >= 16u && l1Diff < heapLim && l1Diff != diffSlot)
+            float2 uvL1 = hasUvLayer1 ? uvLayer1 : uv;
+            float blendW = terrainBlendW;
+            if (!outSampledTex && l0Diff >= 16u && l0Diff < heapLim)
             {
-                float blendW = (float)((vcol0Word >> 8u) & 0xFFu) * (1.0f / 255.0f);
-                if (blendW > 0.004f)
+                Texture2D<float4> l0Tex = ResourceDescriptorHeap[NonUniformResourceIndex(l0Diff)];
+                float3 l0Rgb = l0Tex.SampleLevel(s_MaterialSampler, uv, mipLevel).rgb;
+                if (all(isfinite(l0Rgb)))
                 {
-                    Texture2D<float4> l1Tex = ResourceDescriptorHeap[NonUniformResourceIndex(l1Diff)];
-                    float3 l1Rgb = l1Tex.SampleLevel(s_MaterialSampler, uv, mipLevel).rgb;
-                    if (all(isfinite(l1Rgb)))
-                        mat.diffuse = lerp(mat.diffuse, saturate(l1Rgb), blendW);
+                    mat.diffuse = saturate(l0Rgb);
+                    outSampledTex = true;
+                }
+            }
+            if (outSampledTex && blendW > 0.004f && l1Diff >= 16u && l1Diff < heapLim && l1Diff != l0Diff)
+            {
+                Texture2D<float4> l1Tex = ResourceDescriptorHeap[NonUniformResourceIndex(l1Diff)];
+                float3 l1Rgb = l1Tex.SampleLevel(s_MaterialSampler, uvL1, mipLevel).rgb;
+                if (all(isfinite(l1Rgb)))
+                    mat.diffuse = lerp(mat.diffuse, saturate(l1Rgb), blendW);
+            }
+            if (l0Prm >= 16u && l0Prm < heapLim)
+            {
+                Texture2D<float4> p0Tex = ResourceDescriptorHeap[NonUniformResourceIndex(l0Prm)];
+                float3 p0 = p0Tex.SampleLevel(s_MaterialSampler, uv, max(mipLevel, 1.0f)).rgb;
+                if (all(isfinite(p0)))
+                {
+                    float3 prm = saturate(p0);
+                    if (blendW > 0.004f && l1Prm >= 16u && l1Prm < heapLim && l1Prm != l0Prm)
+                    {
+                        Texture2D<float4> p1Tex = ResourceDescriptorHeap[NonUniformResourceIndex(l1Prm)];
+                        float3 p1 = p1Tex.SampleLevel(s_MaterialSampler, uvL1, max(mipLevel, 1.0f)).rgb;
+                        if (all(isfinite(p1)))
+                            prm = lerp(prm, saturate(p1), blendW);
+                    }
+                    mat.roughness = clamp(prm.g, 0.10f, 0.98f);
+                    mat.diffuse *= lerp(0.45f, 1.0f, prm.b);
                 }
             }
         }
@@ -1727,7 +1770,8 @@ inline void RageDecodeSecondarySurface(
     {
         mat.translucency = max(mat.translucency, 0.35f);
         mat.roughness = max(mat.roughness, 0.55f);
-        mat.transmissionColor = saturate(pow(max(mat.diffuse, 0.005f.xxx), 0.72f.xxx) * float3(1.10f, 1.14f, 0.80f));
+        // BUG-18: Energy-conserving secondary foliage transmission (never amplify diffuse via pow(0.72)!).
+        mat.transmissionColor = saturate(mat.diffuse);
     }
     else
     {
