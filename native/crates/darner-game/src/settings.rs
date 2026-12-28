@@ -176,7 +176,7 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
-            Target::UpscalerScale => Some("quality"),
+            Target::UpscalerScale => Some("native with DLSS, quality with FSR"),
             Target::Sharpening => Some("0.2"),
             Target::Exposure => Some("0.0 EV"),
             Target::Warmth => Some("0%"),

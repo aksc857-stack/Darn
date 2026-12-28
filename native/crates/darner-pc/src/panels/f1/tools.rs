@@ -379,8 +379,7 @@ pub(super) fn reset_all(s: &mut State) {
 /// What RESET ALL makes option `key` (its choices' texts `choices`): `None` keeps the
 /// player's value, `Some(None)` is the file's default. The frame-rate cap is kept, and so is
 /// `nvapi_cvv`: without it this version cannot start on some PCs. The
-/// upscaler goes off at native size, not to the default's DLSS at performance size and the
-/// title's 30 cap.
+/// upscaler goes off at native size.
 fn reset_pick(key: &str, choices: &[&str]) -> Option<Option<usize>> {
     let named = |text: &str| Some(choices.iter().position(|c| *c == text));
     match key {

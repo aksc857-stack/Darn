@@ -101,7 +101,7 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
-            Target::UpscalerScale => Some("quality"),
+            Target::UpscalerScale => Some("native with DLSS, quality with FSR"),
             Target::Sharpening => Some("0.2"),
             Target::Exposure => Some("0.0 EV"),
             Target::Warmth => Some("0%"),
@@ -963,8 +963,9 @@ mod unsaid {
     #[test]
     fn what_the_upscaler_draws_unasked_is_what_f1_names() {
         let row = super::SETTINGS.iter().find(|s| s.key == "upscaler_mode").unwrap();
-        let named = row.target.layer_default().and_then(|name| row.choices.iter().find(|c| c.text == name)).unwrap();
-        assert!((named.value - crate::render::upscaler::part_unsaid()).abs() < 1e-6);
+        let unasked = crate::render::upscaler::part_unsaid();
+        let named = row.choices.iter().find(|c| (c.value - unasked).abs() < 1e-6).unwrap();
+        assert!(row.target.layer_default().unwrap().contains(named.text));
         let row = super::SETTINGS.iter().find(|s| s.key == "upscaler_sharpening").unwrap();
         let named = row.target.layer_default().and_then(|name| row.choices.iter().find(|c| c.text == name)).unwrap();
         assert!((named.value - f64::from(crate::render::sharpen::USUAL)).abs() < 1e-6);

@@ -523,6 +523,10 @@ pub(crate) fn shown() -> Vec<Shown> {
         def: o.def,
         usual: match o.def.key {
             "scaling_mode" => crate::scale::unsaid(o.def.choices.iter().map(|c| c.text)).unwrap_or_default().to_owned(),
+            "upscaler_mode" => {
+                let unasked = crate::render::upscaler::part_unsaid();
+                o.def.choices.iter().find(|c| (c.value - unasked).abs() < 1e-4).map_or("", |c| c.text).to_owned()
+            }
             "sync_interval" => crate::render::refresh::unsaid().to_string(),
             _ => o.def.target.layer_default().map(str::to_owned).or_else(|| o.own.map(|v| o.text(v))).unwrap_or_default(),
         },

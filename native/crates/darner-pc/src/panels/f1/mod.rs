@@ -75,6 +75,9 @@ impl Opt {
         match (pick, self.def.target.layer_default(), self.title) {
             (Some(i), ..) => display_choice(self.def.target, self.def.choices[i].text),
             (None, Some(_), _) if self.def.target == Target::Upscaler => with("menu.value.default", i18n::text("menu.default.dlss_or_fsr").to_owned()),
+            (None, Some(_), _) if self.def.target == Target::UpscalerScale => {
+                with("menu.value.default", display_choice(self.def.target, &self.number(crate::render::upscaler::part_unsaid())))
+            }
             (None, Some(usual), _) => with("menu.value.default", display_choice(self.def.target, usual)),
             (None, None, Some(v)) => with("menu.value.title", self.number(v)),
             (None, None, None) => i18n::text("menu.value.title").to_owned(),
