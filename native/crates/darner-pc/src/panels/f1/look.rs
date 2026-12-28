@@ -1233,7 +1233,9 @@ fn tabs(s: &State) -> Vec<Tab> {
             if !matches!(page.name,"look.tab.picture"|"look.tab.advanced"|"DLSS 5") {continue}
             for section in &mut page.sections {
                 section.items.retain(|i|match *i {
-                    Item::Opt(o)=>simple(s.opts[o].def.key)&&!unused(s,&s.opts[o]),
+                    Item::Opt(o)=>simple(s.opts[o].def.key)&&!unused(s,&s.opts[o])
+                        // (NVIDIA's file for it is the player's to fetch. Without it the row does nothing.)
+                        &&(s.opts[o].def.key!="frame_warp"||crate::render::warp::there()),
                     Item::Start(n)=>matches!(super::extra::STARTS[n].key,
                         "picture_preset"|"aspect_ratio"|"ultrawide"|"ultrawide_scale"|"ray_tracing"|"ray_reconstruction"|"sharpener"|"shadow_lift"
                         // The menu's own layout: never only in Expert, or a column with its
@@ -4171,7 +4173,7 @@ fn upscaler_on(s: &State) -> bool {
 pub(super) fn simple(key: &str) -> bool {
     matches!(
         key,
-        "resolution" | "frame_rate" | "frame_generation" | "frame_generator" | "reflex"
+        "resolution" | "frame_rate" | "frame_generation" | "frame_generator" | "reflex" | "frame_warp"
             | "upscaler" | "upscaler_mode" | "upscaler_sharpening" | "texture_detail" | "motion_blur" | "exposure" | "color_temperature" | "gamma" | "reflection_quality" | "scaling_mode"
     )
 }

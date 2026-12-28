@@ -166,9 +166,14 @@ pub(crate) fn offered() -> bool {
     dlss::there()
 }
 
+/// Whether it can be switched on and do something: such a card, and the library.
+pub(crate) fn there() -> bool {
+    offered() && library().is_ok()
+}
+
 /// Whether frames are to be gathered for it.
 pub(super) fn wanted() -> bool {
-    ASKED.load(Relaxed) && !GAVE_UP.load(Relaxed) && offered() && library().is_ok()
+    ASKED.load(Relaxed) && !GAVE_UP.load(Relaxed) && there()
 }
 
 // ---- How it stands -----------------------------------------------------------------------------------------------------------------------
