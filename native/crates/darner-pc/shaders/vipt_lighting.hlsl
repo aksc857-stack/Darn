@@ -206,21 +206,27 @@ void main(uint2 id : SV_DispatchThreadID) {
             // screen hit across a whole patch. Stratify both dimensions,
             // keeping the same pixel, footprint and normalization.
             float3 screen = diff.w < 0 ? 0 : diff.rgb;
-            [loop] for (uint k = 1; k < 4; ++k) {
-                float2 offset = float2(k & 1u,k >> 1) * 0.5;
+            // Take the diagonal pair or all four strata. Pairing azimuth
+            // and squared radius puts ray two in the opposite half of
+            // both dimensions. Choose the count before looking at energy:
+            // a bright hit and a miss must have the same sampling weight.
+            uint count = (flags & 2) ? 2 : 4;
+            [loop] for (uint k = 1; k < count; ++k) {
+                float2 offset = count == 2 ? float2(0.5,0.5) : float2(k & 1u,k >> 1) * 0.5;
                 float3 dir = cosineSample(n,frac(xi + offset));
                 screen += shown(o,dir,intersect(o,dir)).rgb;
             }
+            screen *= count == 2 ? 0.5 : 0.25;
             // Only the original ray estimates off-screen transport.
             // Here the mirror lobe is inactive. Its unused RGB can hold
             // the screen estimate without changing the RR distance.
             if (diff.w < 0) {
                 if (any(screen > 0)) {
-                    mir.rgb = screen * 0.25;
+                    mir.rgb = screen;
                     diff.w = -2;
                 }
             } else {
-                diff.rgb = screen * 0.25;
+                diff.rgb = screen;
             }
         }
 #endif

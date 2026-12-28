@@ -26,8 +26,9 @@ vipt-probe = []
 # only when the first receives no local light. Requires depth >= 2.
 # DARNER_VIPT_GI=reflections adds validated off-screen mirror hits
 # to indirect, including the primary surface's colored specular response.
-# DARNER_VIPT_SAMPLES=4 opts into four stratified screen samples on rough
-# receivers in secondary mode. The normal shader uses one.
+# In secondary mode DARNER_VIPT_SAMPLES=2 pairs opposite azimuths on
+# rough receivers. 4 uses a full 2x2 grid. The default is one screen ray.
+# The additional samples never repeat the off-screen light path.
 vipt = ["vipt-probe"]
 # The bench kit drives the program from outside (src/bench_remote): never in one for players.
 bench-remote = ["darner-input/bench-remote"]

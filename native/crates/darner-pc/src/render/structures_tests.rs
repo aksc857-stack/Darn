@@ -337,6 +337,8 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     let behind = scene(10, &shape(-0.2, 0., 0.), 2);
     let third = scene(7, &[first, cap(2., -2.078, 5.735)].concat(), 3);
     let blocker = scene(11, &shape(-2., 0., 0.), 2);
+    // Only the opposite azimuth with squared radius 1/2 hits this patch.
+    let patch = scene(12, &shape(-0.12, 0., 0.).map(|[x, y, z]| [x, y * 0.2, 0.8634 + z * 0.2]), 2);
     let gpu = &s.d.gpu;
     let device = &gpu.device;
     let r = &s.d.r.rays;
@@ -681,6 +683,83 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
         endpoint.set(bad);
         assert_eq!(trace([a, b], 166, tag, 1, 0, other_way), unlit);
     }
+    // Reuse the valid capture and both real TLAS for a two-pixel image.
+    // Pixel zero receives the unchanged off-screen sun and sees pixel
+    // one's color with only the diagonal stratum. A miss still counts.
+    endpoint.set(0x80010400 | 98);
+    assert_eq!(trace([a, patch], 2, tag, 1, 0, other_way), direct);
+    let pair = |format, data: &[u8]| {
+        let target = passes::texture(device, [2, 1], format).unwrap();
+        let staging = rays::own_buffer(device, 256).unwrap();
+        gpu.write_buffer(&staging, 0, data);
+        gpu.copy_rows(&target, &staging, format, [2, 1], 256, true);
+        target
+    };
+    let colors = pair(full, &[0., 0., 0., 1., 0.75, 0.375, 0.1875, 1.].map(f32::to_le_bytes).concat());
+    let zs = pair(DXGI_FORMAT_R32_FLOAT, &[1., 1. / 0.12].map(f32::to_le_bytes).concat());
+    let nr = pair(full, &[1., 0., 0., 1., -1., 0., 0., 1.].map(f32::to_le_bytes).concat());
+    let faces = pair(rgba, &[0, 255, 15, 128, 0, 0, 0, 128]);
+    let read = [
+        Some((&colors, full)),
+        Some((&zs, DXGI_FORMAT_R32_FLOAT)),
+        None,
+        None,
+        Some((&nr, full)),
+        None,
+        Some((&faces, rgba)),
+    ];
+    let outputs = [(); 2].map(|_| passes::texture(device, [2, 1], full).unwrap());
+    let write = [(&outputs[0], full), (&outputs[1], full)];
+    let mut params = [0u32; 24];
+    params[..4].copy_from_slice(&[2, 1, 0, 3f32.to_bits()]);
+    // Centre pixel zero on -X. Project +Z towards pixel one.
+    for i in [6, 9, 12, 16] {
+        params[i] = 1f32.to_bits();
+    }
+    params[7] = 0.14f32.to_bits();
+    params[11] = 1f32.to_bits();
+    params[18] = 0.5f32.to_bits();
+    params[20..].copy_from_slice(&[11, r.pool_end(), 0, 2]);
+    // SAFETY: the test owns these buffers until the synchronous run completes.
+    let inputs = unsafe { [a, patch, gate.GetGPUVirtualAddress(), snapshot.GetGPUVirtualAddress(), r.pool()] };
+    let readback = |i: usize| {
+        let buf = rays::own_buffer(device, 256).unwrap();
+        gpu.copy_rows(&outputs[i], &buf, full, [2, 1], 256, false);
+        let b = gpu.read_buffer(&buf, 0, 16);
+        std::array::from_fn::<_, 4, _>(|i| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()))
+    };
+    for shader in [
+        include_bytes!(concat!(env!("OUT_DIR"), "/vipt_FOUR_TRACE.dxil")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/vipt_MIRROR_FOUR.dxil")).as_slice(),
+    ] {
+        let mut wide = passes::Pass::with_buffers(device, shader, 24, 7, 2, [3, 2]).unwrap();
+        for (flag, count) in [(0, 4.), (2, 2.), (3, 2.)] {
+            params[15] = flag;
+            gpu.run(|list| {
+                for &(t, _) in read.iter().flatten() {
+                    turn(list, t, Is::Home, Is::Read);
+                }
+                for &(t, _) in &write {
+                    turn(list, t, Is::Home, Is::Written);
+                }
+                wide.run_with(device, list, &params, &read, &write, &inputs, [1, 1]);
+                for &(t, _) in &write {
+                    turn(list, t, Is::Written, Is::Home);
+                }
+                for &(t, _) in read.iter().flatten() {
+                    turn(list, t, Is::Read, Is::Home);
+                }
+            });
+            let bounced = readback(0);
+            let reflected = readback(1);
+            eprintln!("VIPT {count} screen samples sunlight {bounced:?} screen and distance {reflected:?}");
+            assert_eq!(bounced[..3], direct[..3]);
+            assert_eq!(bounced[3], -2.);
+            assert_eq!(reflected[..3], [0.25 / count, 0.125 / count, 0.0625 / count]);
+            assert!((reflected[3] - 2.9834).abs() < 1e-5);
+        }
+    }
+
     // Exercise the production sky miss with known clear samples and a
     // real blocker in either TLAS. No shader needs any title assets.
     let shader = concat!(

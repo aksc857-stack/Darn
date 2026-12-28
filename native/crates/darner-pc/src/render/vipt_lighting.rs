@@ -14,13 +14,21 @@ const FLOAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const SLOTS: usize = 4;
 
 // Keep the low-cost shader as a separate PSO. A runtime branch inside
-// the four-sample kernel would still change the one-sample register cost.
-fn four_samples() -> bool {
-    static FOUR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FOUR.get_or_init(|| {
-        let on = std::env::var_os("DARNER_VIPT_SAMPLES").as_deref() == Some(std::ffi::OsStr::new("4"));
-        tracing::info!("VIPT diffuse screen samples on rough surfaces: {}", if on { 4 } else { 1 });
-        on
+// the multi-sample kernel would still change the one-sample register cost.
+fn screen_samples(value: Option<&str>) -> u32 {
+    match value {
+        Some("2") => 2,
+        Some("4") => 4,
+        _ => 1,
+    }
+}
+
+fn samples() -> u32 {
+    static COUNT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let n = screen_samples(std::env::var("DARNER_VIPT_SAMPLES").ok().as_deref());
+        tracing::info!("VIPT diffuse screen samples on rough surfaces: {n}");
+        n
     })
 }
 
@@ -436,7 +444,7 @@ impl Slot {
             const FOUR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_FOUR_TRACE.dxil"));
             const MIRROR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_MIRROR_TRACE.dxil"));
             const WIDE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_MIRROR_FOUR.dxil"));
-            let code = match (reflections, four_samples()) {
+            let code = match (reflections, samples() > 1) {
                 (true, true) => WIDE,
                 (true, false) => MIRROR,
                 (false, true) => FOUR,
@@ -499,6 +507,11 @@ impl Slot {
             let mut params = [0; 24];
             params[..20].copy_from_slice(words);
             params[20..].copy_from_slice(&s.params);
+            // Only the trace sees bit 1. Resolve still reads the original
+            // distance-guide flag from words[15], including in the control.
+            if samples() == 2 {
+                params[15] |= 2;
+            }
             let [gate, data, pool] = s.buffers;
             // The trace variant reads the same opaque F0 source as guides.
             // Keep the distance SRV and all other inputs intact for resolve.
@@ -568,7 +581,7 @@ impl Control {
         const CHECK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_WITNESS.dxil"));
         const MIRROR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_MIRROR_PROOF.dxil"));
         const WIDE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_MIRROR_FOUR_PROOF.dxil"));
-        let code = match (reflections, four_samples()) {
+        let code = match (reflections, samples() > 1) {
             (true, true) => WIDE,
             (true, false) => MIRROR,
             (false, true) => FOUR,
@@ -721,6 +734,153 @@ mod tests {
         draw(47).queued(&mut window);
         let other = Mark { frame: 48, what: Event::Resolve { surfaces: Some(Input::Surfaces(8, [1, 2, 5])), camera: None } };
         assert!(!other.queued(&mut window));
+    }
+
+    #[test]
+    fn only_the_two_supported_grids_select_extra_screen_rays() {
+        for (value, n) in [(None, 1), (Some("1"), 1), (Some("2"), 2), (Some("3"), 1), (Some("4"), 4)] {
+            assert_eq!(screen_samples(value), n);
+        }
+    }
+
+    #[test]
+    fn screen_footprint_and_secondary_terms_are_independent_before_rr() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let device = &gpu.device;
+        let size = [9, 9];
+        let upload = rays::own_buffer(device, 9 * 256).unwrap();
+        let image = |fmt, pixel: &[u8], centre: &[u8], radius: usize, edge: bool| {
+            let resource = texture(device, size, fmt).unwrap();
+            let mut rows = vec![0; 9 * 256];
+            for y in 0usize..9 {
+                for x in 0usize..9 {
+                    let at = y * 256 + x * pixel.len();
+                    let active = if edge { x > 4 } else { x.abs_diff(4).max(y.abs_diff(4)) <= radius };
+                    rows[at..at + pixel.len()].copy_from_slice(if active { centre } else { pixel });
+                }
+            }
+            gpu.write_buffer(&upload, 0, &rows);
+            gpu.copy_rows(&resource, &upload, fmt, size, 256, true);
+            resource
+        };
+        let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let solid = |fmt, px: &[u8]| image(fmt, px, px, 0, false);
+        let hdr = solid(rgba, &[255; 4]);
+        let depth = solid(DXGI_FORMAT_R32_FLOAT, &1f32.to_le_bytes());
+        let step = image(DXGI_FORMAT_R32_FLOAT, &1f32.to_le_bytes(), &0.5f32.to_le_bytes(), 0, true);
+        let albedo = solid(rgba, &[255; 4]);
+        let paint = image(rgba, &[255; 4], &[64, 128, 255, 255], 0, true);
+        let n = solid(rgba, &[255, 0, 0, 255]);
+        let f = solid(rgba, &[0, 255, 15, 128]);
+        let mirror = solid(FLOAT, &[0; 8]);
+        // Read the mathematical output before the UAV rounds to FP16.
+        let targets = |i: usize| match i {
+            0 => DXGI_FORMAT_R32G32B32A32_FLOAT,
+            4 => rr::FORMATS[3],
+            _ => FLOAT,
+        };
+        let out: [_; 5] = std::array::from_fn(|i| texture(device, size, targets(i)).unwrap());
+        let writes: [_; 5] = std::array::from_fn(|i| (&out[i], targets(i)));
+        let shader = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_LOCAL_SUN.dxil"));
+        let mut resolve = passes::Pass::new(device, shader, 20, 9, 5).unwrap();
+        let mut camera = [0; 20];
+        camera[..4].copy_from_slice(&[9, 9, 0, 1f32.to_bits()]);
+        camera[16] = 1f32.to_bits();
+        // With a flat receiver the per-pixel denominator is exactly 25.
+        // Include a bright impulse, coherent lights, depth and albedo
+        // boundaries and a local term, which must not enter the footprint.
+        for (case, red, kind, radius) in [
+            ("single", 0x3a40u16, 0u16, 0),
+            ("pair", 0x3640, 0, 0),
+            ("bright", 0x4800, 0, 0),
+            ("group", 0x3400, 0, 1),
+            ("field", 0x3400, 0, 4),
+            ("step", 0x3a40, 0, 0),
+            ("paint", 0x3a40, 0, 0),
+            ("local", 0x3800, 0xbc00, 0),
+        ] {
+            let ray = image(FLOAT, &[0; 8], &[red, 0, 0, kind].map(u16::to_le_bytes).concat(), radius, false);
+            let d = if case == "step" { &step } else { &depth };
+            let a = if case == "paint" { &paint } else { &albedo };
+            let reads = [
+                Some((&hdr, rgba)),
+                Some((d, DXGI_FORMAT_R32_FLOAT)),
+                Some((a, rgba)),
+                None,
+                Some((&n, rgba)),
+                None,
+                Some((&f, rgba)),
+                Some((&ray, FLOAT)),
+                Some((&mirror, FLOAT)),
+            ];
+            gpu.run(|list| {
+                for &(t, _) in reads.iter().flatten() {
+                    turn(list, t, Is::Home, Is::Read);
+                }
+                for &(t, _) in &writes {
+                    turn(list, t, Is::Home, Is::Written);
+                }
+                resolve.run(device, list, &camera, &reads, &writes, [2, 2]);
+                for &(t, _) in &writes {
+                    turn(list, t, Is::Written, Is::Home);
+                }
+                for &(t, _) in reads.iter().flatten() {
+                    turn(list, t, Is::Read, Is::Home);
+                }
+            });
+            gpu.copy_rows(&out[0], &upload, targets(0), size, 256, false);
+            let bytes = gpu.read_buffer(&upload, 0, 9 * 256);
+            let mut field = [[0f32; 9]; 9];
+            for (y, row) in field.iter_mut().enumerate() {
+                for (x, v) in row.iter_mut().enumerate() {
+                    let at = y * 256 + x * 16;
+                    *v = f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) - 1.;
+                    let dx = x.abs_diff(4);
+                    let dy = y.abs_diff(4);
+                    let centre = dx == 0 && dy == 0;
+                    let nearby = dx.max(dy) <= 2;
+                    let overlap = |k: usize| (4usize.saturating_sub(k)).min(3) as f32;
+                    let expected = match case {
+                        "local" => {
+                            if centre {
+                                0.5
+                            } else {
+                                0.
+                            }
+                        }
+                        "field" => 0.25,
+                        "group" => 0.25 * overlap(dx) * overlap(dy) / 25.,
+                        _ if !nearby => 0.,
+                        "step" => {
+                            if x > 4 {
+                                0.
+                            } else {
+                                (25. / 32.) / ((7 - x) * 5) as f32
+                            }
+                        }
+                        "paint" if x > 4 => (64. / 255.) / 32.,
+                        "pair" => 1. / 64.,
+                        "bright" => {
+                            if centre {
+                                8. / 25.
+                            } else {
+                                1. / 25.
+                            }
+                        }
+                        _ => 1. / 32.,
+                    };
+                    assert!((*v - expected).abs() < 2e-6, "{case} {x} {y} {v} vs {expected}");
+                }
+            }
+            eprintln!(
+                "VIPT footprint {case}: centre {}, inner {}, corner {}, sum {}",
+                field[4][4],
+                field[4][3],
+                field[2][2],
+                field.iter().flatten().sum::<f32>()
+            );
+        }
+        assert!(gpu.complaints().is_empty());
     }
 
     #[test]
