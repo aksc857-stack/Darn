@@ -62,7 +62,7 @@ pub(super) const STEPS: [Step; 1] = [
     // at the loops' limit alone, which test the depth first now, the one that evens out the shadows' tiles, whose loop ends with its array, the first look back of the reflections in glass, and the one that gathers the indirect light again, which evens a light of few frames
     // out. And the paint of cars with a pattern, which takes no more texels at a slant than the console does. And two of
     // the programs of the indirect light, which go through their random places in order (`emit::with_light_in_order`). And the programs behind the reflections' rays,
-    // whose list has room for a ray to each point at 3840x2160 (`emit::has_thirds`). And the lens of a scope, on pictures wider than 16:9 (`emit::has_wide_lens`).)
+    // whose list has room for a ray to each point at 3840x2160 (`emit::has_thirds`). And the lens of a scope, on pictures wider than 16:9 (`emit::has_wide_lens`). And the strands of hair, with what blurs them (`emit::has_told_strands`).)
     Step { file: "render.pack", tag: b"HUSTLER2", version: 6, nvidia: 7, label: "native.step.programs", room: 2 << 30, make: Some(super::programs::make) },
 ];
 

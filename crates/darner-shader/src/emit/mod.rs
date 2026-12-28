@@ -112,6 +112,7 @@ pub mod handed;
 pub mod host;
 mod lens;
 mod lower;
+mod strands;
 mod made;
 mod meshexact;
 mod own_bits;
@@ -132,6 +133,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use postfx::{Strips, postfx_asked, postfx_key, postfx_strip_flags, postfx_strips_for, with_postfx_strips};
 pub use sampler::StaticSampler;
 pub use lens::has_wide_lens;
+pub use strands::has_told_strands;
 pub use thirds::has_thirds;
 pub use lower::{with_agreed_branches, with_fenced_lds, with_first_bits_of_nothing, with_idle_lds_reads, with_own_turns, with_rooted, with_samplers_as_described, with_samplers_for_rays, with_tables, SAMPLERS_AS_DESCRIBED_FROM, SAMPLERS_FOR_RAYS_FROM, with_typed_counts, with_unknown_rows,
     host_amd, host_float_bits, host_nvidia, host_ray_queries, host_uses_wave32, set_host_amd, set_host_max_wave,
@@ -144,7 +146,7 @@ pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, GLASS_SMUDGE_FULL_BIT, GLASS_SMUDGE_SLOT_MASK, MEMORY_FAULTS,
     MEMORY_PAGES, ROOTED_CBV, TABLED_SRV, WHOLE_LIST, LIST_LEAD, LISTED_SHIFT, LISTED_SLOT, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GLASS_SMUDGE_UAV, USER_GROUP_BASE, USER_MEMORY_BASE,
-USER_FRAMES, USER_QUAD_MASK, USER_REFLECTION_FRAME, USER_REFLECTION_RESOLVE, USER_POSTFX_STRIPS, USER_RAW_SHIFTS, USER_ZERO,
+USER_FRAMES, USER_STRANDS, USER_QUAD_MASK, USER_REFLECTION_FRAME, USER_REFLECTION_RESOLVE, USER_POSTFX_STRIPS, USER_RAW_SHIFTS, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -906,8 +908,9 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     postfx::apply(&mut native);
     tile_balance::apply(&c, &mut native);
     lens::apply(&c, &mut native);
+    let told = strands::apply(&c, &mut native);
     let p = crate::spill::build(&native)?;
-    lower::with_exact_thirds(thirds::place(&c), || translated(&c, &native, &p))
+    lower::with_told(told, || lower::with_exact_thirds(thirds::place(&c), || translated(&c, &native, &p)))
 }
 
 /// The program of `c`, built as `p`.
