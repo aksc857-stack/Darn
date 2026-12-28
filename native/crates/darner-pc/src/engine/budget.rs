@@ -186,7 +186,7 @@ mod tests {
 
     #[test]
     fn wide_interface_tracks_output_and_keeps_both_pairs() {
-        for (w, h, expected, mib) in [(5120, 1440, 7680, 188), (3440, 1440, 5160, 128), (2560, 1080, 5120, 108), (3840, 1600, 5184, 136)] {
+        for (w, h, expected, mib) in [(5120, 1440, 7680, 188), (3440, 1440, 5160, 128), (2560, 1080, 5120, 108), (3840, 1600, 5184, 136), (3840, 1200, 6912, 154), (3840, 1080, 7680, 162)] {
             let ui = plane(w, h, Mode::Auto);
             assert_eq!(ui, (expected, 2160));
             assert_eq!(bytes_for(w, h, ui, false), Some(mib << 20));
