@@ -848,8 +848,22 @@ passes of ours follow right behind them in the same list; with rays on none of t
 | the same | writes one grey light everywhere instead | `neutral_probe` (off) |
 | lights the air, and the layer one sees through | no brighter than a multiple of the light around | `fog_cap` (1; for the second always 1) |
 | gives reflections without a hit the sky | the sky is left out; with the setting, the gathered light along the reflected ray | `reflection_estimate` (off) |
+| gives the rays of its probes the sky's light | what was seen where each goes; then nothing is put over the light of surfaces | `light_estimate` (0.8) |
 | measures light at places (a phone's screen has its light from there) | no less than three times the light around | |
 | makes a mirror's mask, then draws the sky into the mirror's view | the light around on the colours of what the mirror shows | `mirror_light` (1) |
+
+The light of surfaces is the engine's own work: its probes on the screen send out rays, and all it does with what those find (into the probes, over the
+picture and the frames, into cloth and what is thin) runs without rays too, where every ray finds the sky. So the pass of ours goes behind the program that
+gives those rays the sky's light, and gives each the light of what is where it goes. That is known from 32x32 directions of the world around the
+camera, which keep the light that was seen there and how far off it was: a ray goes on until it is behind that. Past all of it is the sky, which stays as
+the engine has it. Where nobody has looked yet it is as beside that, but half as bright and no brighter than the light around, as a guess with a window in
+it lights a whole room. What stands alone before the camera, as the player does, is left out for what is beside it. When the camera has gone 0.2 metres all
+of it is looked at anew from its new place, or the road seen from below would stand before the sky for a camera that went up. A ray that goes behind
+something, as behind the wall beside a door, does not end there but gets the light of the room it goes into. Reflections find in the same directions what is
+where they go. The camera for this is in the constants of the engine's programs.
+
+Where that program did not run, or something it reads is not what we know, the light is put over the picture instead, as before. `probe_light` (on) at off
+does that everywhere, to compare the two.
 
 The settings count from the next frame on; their variables are `DARNER_AMBIENT`, `DARNER_PROBE_NEUTRAL`, `DARNER_AMBIENT_AIR`, `DARNER_AMBIENT_SPECULAR` and
 `DARNER_MIRROR_AMBIENT`, with any number. Water keeps the sky it reflects. The log says once for each program

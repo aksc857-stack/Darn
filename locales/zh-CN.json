@@ -203,6 +203,8 @@
         "look.start.mod_keys.label": "F1 至 F4 归 Darner 使用",
         "look.start.mouse_linear_look.about": "使用鼠标和键盘时，镜头随鼠标匀速转动：转得越久也不会加速，也没有响应曲线。手柄保持游戏原有手感。",
         "look.start.mouse_linear_look.label": "鼠标不使用摇杆加速",
+        "look.start.probe_light.about": "开：游戏自己照亮表面，使用各个方向上最后看到的光。关：光照估算直接叠加在画面上。光线追踪开启或光照估算关闭时无效。",
+        "look.start.probe_light.label": "用探针估算光照",
         "look.start.rt_strength.about": "绑定到右扳机（射击、油门、飞行器加油门）的键盘和鼠标按键按压深度。100% 为完全按下；设为 60% 时按住按键即保持在 60%。不影响手柄。立即生效。",
         "look.start.rt_strength.label": "右扳机按键力度（射击 / 油门）",
         "look.start.strength_step.about": "游玩时使用“提高扳机按键力度”和“降低扳机按键力度”（在下方键位绑定中设置）每次调整的百分比步进。画面顶部会短暂显示新数值。",

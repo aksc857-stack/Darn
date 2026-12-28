@@ -341,6 +341,8 @@ pub enum Light {
     Reflections,
     Air,
     Mirror,
+    /// Whether rays of its probes and reflections get the light last seen where they go: 0 off (the estimate is put over the picture), 1 on.
+    Probes,
 }
 
 impl Light {
@@ -348,7 +350,7 @@ impl Light {
         match self {
             Light::Rays => "hardware",
             Light::RaysBuild => "card",
-            Light::RaysTriangles | Light::DistantShadows | Light::Water => "on",
+            Light::RaysTriangles | Light::DistantShadows | Light::Water | Light::Probes => "on",
             Light::RaysCompaction => "title",
             Light::Passes => "run",
             Light::ShadowLift | Light::Neutral | Light::Reflections => "off",
@@ -1279,6 +1281,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("0.8", 0.8), c("1", 1.0), c("0.5", 0.5), c("off", 0.0)],
         when: When::Now,
         env: Some("DARNER_AMBIENT"),
+    },
+    Setting {
+        key: "probe_light",
+        page: Page::Picture,
+        label: "Light estimate by probes",
+        about: "On: the game lights surfaces itself, with the light last seen in each direction. Off: the estimate is put over the picture. Needs the light estimate. Only with ray tracing off.",
+        target: Target::Light(Light::Probes),
+        choices: &[c("on", 1.0), c("off", 0.0)],
+        when: When::Now,
+        env: Some("DARNER_AMBIENT_PROBES"),
     },
     Setting {
         key: "neutral_probe",
