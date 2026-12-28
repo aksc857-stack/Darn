@@ -166,6 +166,8 @@ struct Going {
     looks: Vec<Names>,
     /// How far the rows for the processor have to be for what went out so far ([`Back`]).
     back: u64,
+    /// What the queue has to wait for before the next call's lists ([`super::work`]).
+    behind: u8,
 }
 
 /// What happens when a queue has come to signal `n`.
@@ -277,6 +279,7 @@ impl Submission {
                         if let Err(e) = unsafe { card.queue.Wait(&self.back.done, n) } {
                             tracing::warn!("PC renderer: a list does not wait for older rows: {e}");
                         }
+                        g.behind |= super::work::ROWS;
                     }
                     let kind = {
                         let pair = &mut lock(&self.pairs)[open.number];
@@ -299,7 +302,7 @@ impl Submission {
                             if !rows.is_empty() {
                                 self.flush(which, &mut g);
                                 // (If that fails the device is gone, and the next call says it.)
-                                g.back = self.back.goes(&card.queue, rows, |own| self.mapper.before(own)).unwrap_or(g.back);
+                                g.back = self.back.goes(&card.queue, rows, |own| self.mapper.before(own).map(drop)).unwrap_or(g.back);
                             }
                         }
                         _ => self.lost(open, &self.counts.wrong),
@@ -308,7 +311,9 @@ impl Submission {
                 Order::Wait { address, value } => {
                     self.flush(which, &mut g);
                     labels::went("waits", which, address, value);
-                    self.signals.wait(&card.queue, address, value);
+                    if self.signals.wait(&card.queue, address, value) {
+                        g.behind |= super::work::WORD;
+                    }
                 }
                 Order::Write { address, value } => {
                     self.flush(which, &mut g);
@@ -332,9 +337,13 @@ impl Submission {
         let queue = &self.cards[which].queue;
         let began = Instant::now();
         // (If that fails the device is gone, and the next call says it.)
-        let _ = self.mapper.before(queue);
+        if self.mapper.before(queue).unwrap_or(false) {
+            g.behind |= super::work::MEMORY;
+        }
+        let behind = std::mem::take(&mut g.behind);
         if which == 0 {
             super::lead::sent(g.signalled + 1);
+            super::work::given(g.ran[g.ran.len().saturating_sub(g.group.len())..].iter().map(|(number, _)| *number), behind);
         }
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
         unsafe { queue.ExecuteCommandLists(&g.group) };
@@ -738,9 +747,10 @@ impl Signals {
         self.is_late(Late { address, value, fence, by_card: true, back });
     }
 
-    fn wait(&self, queue: &ID3D12CommandQueue, address: u64, value: u64) {
+    /// `true`: the word is not there yet.
+    fn wait(&self, queue: &ID3D12CommandQueue, address: u64, value: u64) -> bool {
         self.waits.fetch_add(1, Relaxed);
-        let Some((fence, followed)) = self.fence(address, None) else { return };
+        let Some((fence, followed)) = self.fence(address, None) else { return false };
         // SAFETY: as above, and a plain query.
         let there = unsafe {
             let _ = queue.Wait(&fence, value);
@@ -751,6 +761,7 @@ impl Signals {
             self.strange.fetch_add(1, Relaxed);
             self.is_late(Late { address, value, fence, by_card: false, back: 0 });
         }
+        !there
     }
 
     /// (What the processor wrote before it says the word may still be on its way to the card: `mapper` has the word follow it.)
