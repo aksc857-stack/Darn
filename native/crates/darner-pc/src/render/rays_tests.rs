@@ -116,6 +116,9 @@ fn what_is_kept_beside_a_structure_follows_it() {
     assert!(r.piece(stretch + 1536, 1024));
     assert_eq!((place(stretch), place(stretch + 1024)), (UNKEPT, NOWHERE));
     assert_eq!(r.built(0x1230_0000, is, 100, false), NOWHERE, "memory of somebody else");
+    // One of instances has something beside it as well, but no instance finds it.
+    let beside = r.built(a, is, 100, true);
+    assert_eq!((place(a), r.beside(a)), (NOWHERE, Some(beside.into())));
 }
 
 #[test]
