@@ -13,7 +13,10 @@ use crate::render::bundle::{self, Eye, Gathered, Picture, Pixels, Stage};
 use crate::render::{figures, generate, pictures, rr};
 use crate::scene::replay;
 
-const MOST_BYTES: usize = 160 << 20;
+/// How large the zip may get: people post it where 50 MB is the most.
+const MOST_BYTES: usize = 45 << 20;
+/// The same for the second one, with what the upscaler was given and made.
+const MOST_BYTES_OF_THE_UPSCALER: usize = 160 << 20;
 const ROOM_FOR_THE_SUMMARY: usize = 256 << 10;
 const WAITS: Duration = Duration::from_secs(5);
 const WAITS_FOR_THE_PLACE: Duration = Duration::from_millis(500);
@@ -129,8 +132,13 @@ fn make() -> Result<PathBuf, String> {
     let machine = machine();
     let written = player::with_report_sources(|folders, files, to| {
         let when = player::save_share::dos_now();
-        let zip = pack(&gathered, place, &machine, logs::entries(folders, files), &Names::own(), when, MOST_BYTES)?;
-        logs::write_new(to, &format!("darner-bug-bundle-{}", player::stamp_for_a_name()), &zip)
+        let name = format!("darner-bug-bundle-{}", player::stamp_for_a_name());
+        let upscaler = pack_upscaler(&gathered.stages, when, MOST_BYTES_OF_THE_UPSCALER)?;
+        let zip = pack(&gathered, &upscaler, place, &machine, logs::entries(folders, files), &Names::own(), when, MOST_BYTES)?;
+        if let Some(zip) = &upscaler.zip {
+            logs::write_new(to, &format!("{name}-upscaler"), zip)?;
+        }
+        logs::write_new(to, &name, &zip)
     });
     written.map_err(|e| e.to_string())
 }
@@ -183,8 +191,27 @@ impl Filling {
     }
 }
 
+/// The second zip, where the upscaler was called, and what is in it and what did not fit.
+struct Second {
+    zip: Option<Vec<u8>>,
+    inside: Vec<String>,
+    left_out: Vec<String>,
+}
+
+fn pack_upscaler(stages: &[Stage], when: (u16, u16), most: usize) -> io::Result<Second> {
+    let mut filling = Filling { packing: zip::Packing::new(when, DEFLATE_LEVEL), room: most, inside: Vec::new(), left_out: Vec::new() };
+    for stage in stages {
+        filling.put_raw(stage.name, &stage.bytes, &about_stage(stage))?;
+    }
+    let Filling { packing, inside, left_out, .. } = filling;
+    let zip = if inside.is_empty() { None } else { Some(packing.done()?) };
+    Ok(Second { zip, inside, left_out })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pack(
     gathered: &Gathered,
+    upscaler: &Second,
     place: Option<Place>,
     machine: &Machine,
     logs: Vec<zip::Entry>,
@@ -208,11 +235,8 @@ fn pack(
         let masked = names.masked(&String::from_utf8_lossy(&data));
         filling.put(name, masked.as_bytes())?;
     }
-    for stage in &gathered.stages {
-        filling.put_raw(&format!("upscaler/{}", stage.name), &stage.bytes, &about_stage(stage))?;
-    }
 
-    let summary = names.masked(&summary(gathered, place, machine, &filling.inside, &filling.left_out, most));
+    let summary = names.masked(&summary(gathered, upscaler, place, machine, &filling.inside, &filling.left_out, most));
     if !filling.packing.add("summary.txt", summary.as_bytes(), most)? {
         return Err(io::Error::other("the summary does not fit the bundle"));
     }
@@ -224,7 +248,7 @@ fn about_stage(stage: &Stage) -> String {
     format!("{{\"width\":{width},\"height\":{height},\"dxgi_format\":{format},\"copied_as\":{copied_as},\"row_bytes\":{row}}}\n")
 }
 
-fn summary(gathered: &Gathered, place: Option<Place>, machine: &Machine, inside: &[String], left_out: &[String], most: usize) -> String {
+fn summary(gathered: &Gathered, second: &Second, place: Option<Place>, machine: &Machine, inside: &[String], left_out: &[String], most: usize) -> String {
     let Place { at, clock, weather } = place.unwrap_or_default();
     let unknown = || "not known".to_owned();
     let picture = gathered.picture.as_ref().map_or_else(|| "none".into(), |picture| {
@@ -278,6 +302,8 @@ fn summary(gathered: &Gathered, place: Option<Place>, machine: &Machine, inside:
     };
     list("files".into(), inside);
     list(format!("left out, the zip may have {} MiB", most >> 20), left_out);
+    list("in the second zip (-upscaler)".into(), &second.inside);
+    list(format!("left out of the second zip, it may have {} MiB", MOST_BYTES_OF_THE_UPSCALER >> 20), &second.left_out);
     list("notes".into(), &gathered.notes);
     list("settings".into(), &machine.settings.lines().map(str::to_owned).collect::<Vec<_>>());
     text

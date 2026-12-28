@@ -1032,7 +1032,7 @@
         "look.title": "Nastavení Darneru",
         "look.value.hidden": "SKRYTO",
         "look.value.shown": "ZOBRAZENO",
-        "look.bug_bundle.about": "Zapíše jeden zip k chybě obrazu: tento snímek, co upscaler dostal a co z toho vytvořil, souhrn s vaším nastavením a místem, soubor, který vás na to místo vrátí, a protokoly bez vašeho uživatelského jména a názvu počítače. Uložené pozice ani soubory hry se nepřikládají. Zip zůstane v tomto počítači. Totéž udělá Ctrl+F12.",
+        "look.bug_bundle.about": "Zapíše zip k chybě obrazu: tento snímek, souhrn s vaším nastavením a místem, soubor, který vás na to místo vrátí, a protokoly bez vašeho uživatelského jména a názvu počítače. Uložené pozice ani soubory hry se nepřikládají. Co upscaler dostal a co z toho vytvořil, je ve druhém, větším zipu vedle něj. Oba zůstanou v tomto počítači. Totéž udělá Ctrl+F12.",
         "look.bug_bundle.collecting": "Vytváří se balíček k chybě, chvilku strpení.",
         "look.bug_bundle.done": "Balíček k chybě zapsán: {path}",
         "look.bug_bundle.failed": "Balíček k chybě se nezapsal: {why}",

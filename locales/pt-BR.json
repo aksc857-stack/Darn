@@ -1032,7 +1032,7 @@
         "look.title": "Configurações do Darner",
         "look.value.hidden": "Oculto",
         "look.value.shown": "Visível",
-        "look.bug_bundle.about": "Grava um zip para um defeito de imagem: este quadro, o que o upscaler recebeu e o que ele gerou, um resumo com suas configurações e sua posição, um arquivo que volta a este lugar e os logs sem o seu nome de usuário e o nome do computador. Nenhum save ou arquivo do jogo. O zip fica neste PC. Ctrl+F12 faz o mesmo.",
+        "look.bug_bundle.about": "Grava um zip para um defeito de imagem: este quadro, um resumo com suas configurações e sua posição, um arquivo que volta a este lugar e os logs sem o seu nome de usuário e o nome do computador. Nenhum save ou arquivo do jogo. O que o upscaler recebeu e o que ele gerou fica em um segundo zip, maior, ao lado. Os dois ficam neste PC. Ctrl+F12 faz o mesmo.",
         "look.bug_bundle.collecting": "Montando o pacote do bug, um momento.",
         "look.bug_bundle.done": "Pacote do bug gravado: {path}",
         "look.bug_bundle.failed": "Não foi possível gravar o pacote do bug: {why}",

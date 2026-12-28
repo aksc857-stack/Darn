@@ -1033,7 +1033,7 @@
         "look.title": "IMPOSTAZIONI DARNER",
         "look.value.hidden": "NASCOSTO",
         "look.value.shown": "MOSTRATO",
-        "look.bug_bundle.about": "Scrive uno zip per un difetto dell’immagine: questo fotogramma, ciò che l’upscaler ha ricevuto e ciò che ne ha fatto, un riepilogo con le tue impostazioni e la tua posizione, un file che torna in questo punto e i log senza il tuo nome utente e il nome del computer. Nessun salvataggio né file del gioco. Lo zip resta su questo PC. Ctrl+F12 fa lo stesso.",
+        "look.bug_bundle.about": "Scrive uno zip per un difetto dell’immagine: questo fotogramma, un riepilogo con le tue impostazioni e la tua posizione, un file che torna in questo punto e i log senza il tuo nome utente e il nome del computer. Nessun salvataggio né file del gioco. Ciò che l’upscaler ha ricevuto e ciò che ne ha fatto è in un secondo zip più grande, accanto. Entrambi restano su questo PC. Ctrl+F12 fa lo stesso.",
         "look.bug_bundle.collecting": "Creazione del pacchetto del bug, un momento.",
         "look.bug_bundle.done": "Pacchetto del bug scritto: {path}",
         "look.bug_bundle.failed": "Pacchetto del bug non scritto: {why}",

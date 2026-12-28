@@ -1036,7 +1036,7 @@
         "look.title": "DARNER EINSTELLUNGEN",
         "look.value.hidden": "AUSGEBLENDET",
         "look.value.shown": "SICHTBAR",
-        "look.bug_bundle.about": "Schreibt ein Zip zu einem Bildfehler: dieses Bild, was der Upscaler bekommen und daraus gemacht hat, eine Übersicht mit deinen Einstellungen und deinem Standort, eine Datei, die an diese Stelle zurückführt, und die Logs ohne deinen Benutzernamen und Computernamen. Keine Spielstände oder Spieldateien. Das Zip bleibt auf diesem PC. Strg+F12 macht dasselbe.",
+        "look.bug_bundle.about": "Schreibt ein Zip zu einem Bildfehler: dieses Bild, eine Übersicht mit deinen Einstellungen und deinem Standort, eine Datei, die an diese Stelle zurückführt, und die Logs ohne deinen Benutzernamen und Computernamen. Keine Spielstände oder Spieldateien. Was der Upscaler bekommen und daraus gemacht hat, liegt in einem zweiten, größeren Zip daneben. Beide bleiben auf diesem PC. Strg+F12 macht dasselbe.",
         "look.bug_bundle.collecting": "Das Fehlerpaket wird erstellt, einen Moment.",
         "look.bug_bundle.done": "Fehlerpaket geschrieben: {path}",
         "look.bug_bundle.failed": "Fehlerpaket nicht geschrieben: {why}",

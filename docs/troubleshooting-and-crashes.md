@@ -205,11 +205,12 @@ Stand where the defect shows and press **Ctrl+F12** (or **F1 > Folders > Bug bun
 
 - `summary.txt`: version, card, driver, resolution, the picture settings, camera, place, clock, weather, whether Ray Reconstruction and frame generation are on, what was left out and why.
 - `picture.png`: the finished picture, without Darner's menu and notes. With DLSS or FSR frame generation it is also without the game's interface.
-- `upscaler/`: what DLSS or FSR was given for that frame (`color`, `depth`, `motion`) and what it made (`output`), as raw rows in `.bin` with a `.json` that says size and format. They are missing with the game's own upscaler.
 - `scene.txt`: a scene that goes back to the spot. Set `DARNER_SCENE` to its path.
 - `logs/` and the settings files: what the log zip takes, with your account name and computer name masked.
 
-The zip is at most 160 MiB. When the pictures do not fit, the upscaler's are left out first. Saves are never included.
+This zip is at most 45 MiB, so it can be attached where 50 MB is the limit. Saves are never included.
+
+A second zip beside it, `darner-bug-bundle-<date>-upscaler.zip`, has what DLSS or FSR was given for that frame (`color`, `depth`, `motion`) and what it made (`output`), as raw rows in `.bin` with a `.json` that says size and format. It can be up to 160 MiB: attach it when somebody asks for it. With the game's own upscaler there is none.
 
 ### What the first lines of `play.log` say
 

@@ -1036,7 +1036,7 @@
         "look.title": "DARNER PARAMÈTRES",
         "look.value.hidden": "MASQUÉ",
         "look.value.shown": "AFFICHÉ",
-        "look.bug_bundle.about": "Écrit un zip pour un défaut d’image : cette image, ce que l’upscaler a reçu et ce qu’il en a fait, un résumé avec tes réglages et ta position, un fichier qui ramène à cet endroit et les journaux sans ton nom d’utilisateur ni le nom de l’ordinateur. Aucune sauvegarde ni fichier du jeu. Le zip reste sur ce PC. Ctrl+F12 fait la même chose.",
+        "look.bug_bundle.about": "Écrit un zip pour un défaut d’image : cette image, un résumé avec tes réglages et ta position, un fichier qui ramène à cet endroit et les journaux sans ton nom d’utilisateur ni le nom de l’ordinateur. Aucune sauvegarde ni fichier du jeu. Ce que l’upscaler a reçu et ce qu’il en a fait se trouve dans un second zip, plus gros, à côté. Les deux restent sur ce PC. Ctrl+F12 fait la même chose.",
         "look.bug_bundle.collecting": "Création du paquet de bug, un instant.",
         "look.bug_bundle.done": "Paquet de bug écrit : {path}",
         "look.bug_bundle.failed": "Paquet de bug non écrit : {why}",

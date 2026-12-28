@@ -1032,7 +1032,7 @@
         "look.title": "USTAWIENIA DARNER",
         "look.value.hidden": "UKRYTE",
         "look.value.shown": "WIDOCZNE",
-        "look.bug_bundle.about": "Zapisuje jeden zip dla błędu obrazu: tę klatkę, to, co dostał upscaler i co z tego zrobił, podsumowanie z twoimi ustawieniami i położeniem, plik, który wraca w to miejsce, oraz logi bez twojej nazwy użytkownika i nazwy komputera. Bez zapisów i plików gry. Zip zostaje na tym komputerze. Ctrl+F12 robi to samo.",
+        "look.bug_bundle.about": "Zapisuje zip dla błędu obrazu: tę klatkę, podsumowanie z twoimi ustawieniami i położeniem, plik, który wraca w to miejsce, oraz logi bez twojej nazwy użytkownika i nazwy komputera. Bez zapisów i plików gry. To, co dostał upscaler i co z tego zrobił, jest w drugim, większym zipie obok. Oba zostają na tym komputerze. Ctrl+F12 robi to samo.",
         "look.bug_bundle.collecting": "Tworzę paczkę błędu, chwila.",
         "look.bug_bundle.done": "Paczka błędu zapisana: {path}",
         "look.bug_bundle.failed": "Nie zapisano paczki błędu: {why}",

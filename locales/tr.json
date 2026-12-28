@@ -1033,7 +1033,7 @@
         "look.title": "DARNER AYARLAR",
         "look.value.hidden": "GİZLİ",
         "look.value.shown": "GÖSTERİLİYOR",
-        "look.bug_bundle.about": "Bir görüntü hatası için tek bir zip yazar: bu kare, ölçekleyiciye verilenler ve onun ürettiği, ayarlarını ve konumunu içeren bir özet, bu noktaya geri dönen bir dosya ve kullanıcı adın ile bilgisayar adın çıkarılmış günlükler. Kayıt veya oyun dosyası yok. Zip bu bilgisayarda kalır. Ctrl+F12 de aynısını yapar.",
+        "look.bug_bundle.about": "Bir görüntü hatası için bir zip yazar: bu kare, ayarlarını ve konumunu içeren bir özet, bu noktaya geri dönen bir dosya ve kullanıcı adın ile bilgisayar adın çıkarılmış günlükler. Kayıt veya oyun dosyası yok. Ölçekleyiciye verilenler ve onun ürettiği, yanındaki daha büyük ikinci bir zip dosyasındadır. İkisi de bu bilgisayarda kalır. Ctrl+F12 de aynısını yapar.",
         "look.bug_bundle.collecting": "Hata paketi hazırlanıyor, bir an.",
         "look.bug_bundle.done": "Hata paketi yazıldı: {path}",
         "look.bug_bundle.failed": "Hata paketi yazılamadı: {why}",

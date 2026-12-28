@@ -1034,7 +1034,7 @@
         "look.title": "DARNER AJUSTES",
         "look.value.hidden": "OCULTO",
         "look.value.shown": "VISIBLE",
-        "look.bug_bundle.about": "Crea un zip para un defecto de imagen: este fotograma, lo que recibió el reescalador y lo que hizo con ello, un resumen con tus ajustes y tu posición, un archivo que vuelve a este lugar y los registros sin tu nombre de usuario ni el del equipo. Ninguna partida ni archivo del juego. El zip se queda en este PC. Ctrl+F12 hace lo mismo.",
+        "look.bug_bundle.about": "Crea un zip para un defecto de imagen: este fotograma, un resumen con tus ajustes y tu posición, un archivo que vuelve a este lugar y los registros sin tu nombre de usuario ni el del equipo. Ninguna partida ni archivo del juego. Lo que recibió el reescalador y lo que hizo con ello va en un segundo zip más grande, al lado. Ambos se quedan en este PC. Ctrl+F12 hace lo mismo.",
         "look.bug_bundle.collecting": "Creando el paquete del error, un momento.",
         "look.bug_bundle.done": "Paquete del error guardado: {path}",
         "look.bug_bundle.failed": "No se pudo guardar el paquete del error: {why}",

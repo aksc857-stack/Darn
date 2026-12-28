@@ -1036,7 +1036,7 @@
         "look.title": "DARNER 设置",
         "look.value.hidden": "隐藏",
         "look.value.shown": "显示",
-        "look.bug_bundle.about": "为画面问题生成一个 ZIP：当前这一帧、超分辨率器收到的输入和它的输出、包含你的设置和位置的摘要、可回到此处的场景文件，以及去掉了你的用户名和电脑名的日志。不含存档和游戏文件。ZIP 只保存在本机。按 Ctrl+F12 效果相同。",
+        "look.bug_bundle.about": "为画面问题生成一个 ZIP：当前这一帧、包含你的设置和位置的摘要、可回到此处的场景文件，以及去掉了你的用户名和电脑名的日志。不含存档和游戏文件。超分辨率器收到的输入和它的输出放在旁边另一个更大的 ZIP 中。两者都只保存在本机。按 Ctrl+F12 效果相同。",
         "look.bug_bundle.collecting": "正在生成问题包，请稍候。",
         "look.bug_bundle.done": "问题包已写入：{path}",
         "look.bug_bundle.failed": "问题包未能写入：{why}",
