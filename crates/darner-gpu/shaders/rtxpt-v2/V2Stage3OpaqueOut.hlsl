@@ -368,10 +368,36 @@ void V2Stage3OpaqueOutCS(
                     float cr = packed44
                         ? ((float)((g2a >> 4u) & 0x0Fu) * (1.0f / 15.0f))
                         : ((opMatId == 1u) ? saturate(e4.r) : ((opMatId == 14u) ? saturate(e4.a) : saturate(e4.g)));
-                    bool highIor = (opMatId == 15u || opMatId == 16u) && (((uint)round(saturate(e4.g) * 255.0f) & 128u) != 0u);
+                    bool highIor = ((opMatId == 15u || opMatId == 16u) && (((uint)round(saturate(e4.g) * 255.0f) & 128u) != 0u))
+                        || ((opMatId == 1u || opMatId == 13u || opMatId == 14u || opMatId == 17u) && ((g2a & 128u) != 0u));
                     coatWOut = cw;
                     coatRoughOut = lerp(curNR.w, min(curNR.w, max(cr, 0.04f)), cw);
                     coatF0Add = (highIor ? 0.08f : 0.04f) * cw;
+                }
+            }
+            else if (opMatId == 7u || opMatId == 18u || opMatId == 19u || opMatId == 20u)
+            {
+                // BUG-30: Export Charlie microfiber sheen directional albedo & roughness into
+                // DLSS-RR specular guides so satin/silk cloth sheen isn't smeared away as flat matte!
+                float drynessS = 1.0f - saturate(t_RageExtra3[px].y);
+                float4 e4S = t_RageExtra4[px];
+                float3 shCol = (opMatId == 18u || opMatId == 19u)
+                    ? (saturate(t_RageSpecular[px].rgb) * drynessS)
+                    : (saturate(e4S.rgb) * drynessS);
+                float maxSh = max(shCol.r, max(shCol.g, shCol.b));
+                if (maxSh > 0.01f && (flags & 16u) == 0u)
+                {
+                    float shRough = clamp(saturate(1.0f - t_RageNormals[px].r), 0.12f, 1.0f);
+                    Ray shCamRay = Bridge::computeCameraRay(px);
+                    float shNoV = saturate(dot(curNR.xyz, -shCamRay.dir));
+                    float shE = saturate(lerp(0.07f + 0.28f * shRough * shRough, 0.95f - 0.37f * shRough,
+                        pow(max(1.0f - shNoV, 0.0f), lerp(4.5f, 1.8f, shRough))));
+                    float3 shSpecAdd = shCol * shE;
+                    float shBlend = saturate(maxSh * shE * 0.85f);
+                    coatRoughOut = lerp(curNR.w, min(curNR.w, shRough), shBlend);
+                    u_RRNormalsAndRoughness[px] = float4(curNR.xyz, coatRoughOut);
+                    sAlb = saturate(max(sAlb, sAlb + shSpecAdd * (1.0f - sAlb)));
+                    u_RRSpecAlbedo[px] = float4(sAlb, 1.0f);
                 }
             }
             else
@@ -468,6 +494,26 @@ void V2Stage3OpaqueOutCS(
                         // Exact retail `1cd9bc63`/`d45b2b89` contract: `t_RageBentCones` modulates specular only.
                         float specShare = saturate(max(sLum / max(dLum + sLum, 1e-4f), bcCoatW * 0.55f));
                         specMul = lerp(1.0f, specOcc, specShare);
+
+                        // BUG-28: Reflect `t_RageBentCones` micro-crevice visibility gently into DLSS-RR
+                        // `u_RRDiffuseAlbedo` (matching `hairDiffAO` & `pomSubOcc`, skipped on Reference
+                        // & characters/hair/eyes/mirrors) so DLSS-RR demodulation preserves razor-sharp
+                        // 3 cm slatted wooden chair & under-pot contact crevices instead of blurring flat!
+                        if ((flags & 16u) == 0u && opMatId != 6u && opMatId != 5u && dLum > 0.02f)
+                        {
+                            float3 bcPosW;
+                            float bcDist = 4.0f;
+                            if (Stage3ReconstructPosW(px, hwDepth, bcPosW, bcDist))
+                            {
+                                float bcDiffVis = RageEvalBentConeDiffuseMicroVis(px, N, opMatId, 0.0f, bcDist);
+                                if (bcDiffVis < 0.995f)
+                                {
+                                    float guideMul = lerp(1.0f, sqrt(max(bcDiffVis, 0.09f)), 0.75f);
+                                    dAlb = max(dAlb * guideMul, float3(0.035f, 0.035f, 0.035f));
+                                    u_RRDiffuseAlbedo[px] = float4(dAlb, 1.0f);
+                                }
+                            }
+                        }
                     }
                 }
                 // Note: recessed POM cavity occlusion (`disp0 > 0.005 m`) is applied physically to
@@ -599,7 +645,12 @@ void V2Stage3OpaqueOutCS(
                 float cs = RageEvalCloudShadow(distPosW);
                 if (cs > 0.001f && Stage3TraceSunVisibility(distPosW, N, distLen, sunDir, hasFarTlas, sunMinT))
                 {
-                    float3 brdf = Stage3EvalDirectBRDF(dAlb, sAlb, mat.roughness, N, V, sunDir);
+                    // BUG-31: Apply exact retail `a9a0b814cd938ec0` `frontDiffScale` on front-lit
+                    // distant `matId == 5` mangrove/palm canopies (previously 2.5x too bright!).
+                    float3 distDiffAlb = dAlb;
+                    if (mat.darnerMatClass == DARNER_BSDF_CLASS_SHEEN && mat.darnerAux > 0.004f)
+                        distDiffAlb *= (1.0f - 0.6f * saturate(2.0f * mat.darnerAux));
+                    float3 brdf = Stage3EvalDirectBRDF(distDiffAlb, sAlb, mat.roughness, N, V, sunDir);
                     if (coatW > 0.02f)
                     {
                         float cNoL = saturate(dot(coatN, sunDir));
@@ -617,8 +668,9 @@ void V2Stage3OpaqueOutCS(
             }
             else if (mat.darnerMatClass == DARNER_BSDF_CLASS_SHEEN && mat.darnerAux > 0.004f)
             {
-                // Exact retail `a9a0b814cd938ec0` backlit Burley + Henyey-Greenstein sun transmission
-                // on distant `matId == 5` mangrove foliage (`NoL < 0` facing away from sun).
+                // BUG-31: Exact retail `a9a0b814cd938ec0` backlit Burley + Henyey-Greenstein sun
+                // transmission on distant `matId == 5` foliage (`dAlb` is unscaled — removed obsolete
+                // `2.5x invFrontScale` that blew out distant coastal islands!).
                 float cs = RageEvalCloudShadow(distPosW);
                 if (cs > 0.001f && Stage3TraceSunVisibility(distPosW, -N, distLen, sunDir, hasFarTlas, sunMinT))
                 {
@@ -626,7 +678,6 @@ void V2Stage3OpaqueOutCS(
                     float tr2 = saturate(2.0f * tr);
                     float u = exp2((0.09137069f * tr2 * tr2 - 0.09617967f) / max(1e-4f, 0.2f * tr));
                     float burleyT = 0.25f * u * (u * u + 3.0f);
-                    float invFrontScale = 1.0f / max(1.0f - 0.6f * tr2, 0.4f);
                     float gNorm = saturate(2.0f * (tr - 0.5f));
                     float g = 0.9f * gNorm;
                     float vDotL = dot(V, sunDir);
@@ -635,7 +686,7 @@ void V2Stage3OpaqueOutCS(
                     float omV = 1.0f - nDotV;
                     float omV2 = omV * omV;
                     float v65 = 0.5f * (1.0f - 0.5f * (omV2 * omV2 * omV));
-                    direct = (dAlb * invFrontScale) * (burleyT * 0.318309886f * phaseHG * v65 * (-rawNoL) * cs) * sunIrr;
+                    direct = dAlb * (burleyT * 0.318309886f * phaseHG * v65 * (-rawNoL) * cs) * sunIrr;
                 }
             }
         }
@@ -706,8 +757,11 @@ void V2Stage3OpaqueOutCS(
                 dirSky *= (zenL * 2.5f) / dirL;
             float3 hemiSky = lerp(zenSky, dirSky, 0.55f);
             float hemiVis = saturate(0.5f + 0.5f * N.z);
+            float distBentVis = hasPos
+                ? RageEvalBentConeDiffuseMicroVis(px, N, mat.matId, mat.darnerAux, distLen)
+                : 1.0f;
             float mloSkyAtten = nearMloMiss ? 0.04f : 1.0f;
-            skyDiff = (1.0f - envBrdf) * hemiSky * dAlb * (hemiVis * s48Scale * mloSkyAtten);
+            skyDiff = (1.0f - envBrdf) * hemiSky * dAlb * (hemiVis * distBentVis * s48Scale * mloSkyAtten);
             float3 reflDir = reflect(camRay.dir, N);
             if (reflDir.z < 0.02f)
                 reflDir = normalize(float3(reflDir.xy, 0.02f));

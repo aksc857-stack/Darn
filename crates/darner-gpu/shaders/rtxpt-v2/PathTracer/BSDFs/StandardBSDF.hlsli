@@ -771,12 +771,25 @@ struct DarnerFalcorBSDF
                     float3 diffI = diffVal * iridScaleD;
                     baseVal = float4(diffI + specI, Average(specI));
                 }
-                else if (g_DarnerNeeIsDirectLight && darnerAux > 0.004f && base.pDiffuseReflection > 0.0f)
+                else if (darnerAux > 0.004f && base.pDiffuseReflection > 0.0f)
                 {
-                    // Exact retail `a9a0b814cd938ec0`: `frontDiffScale = 1 - 0.6 * saturate(2 * trans)`
-                    // scales ONLY direct-light front diffuse (`001F58` / `00485C`), NEVER direct specular
-                    // and NEVER indirect RTGI/SH diffuse (`004F24`)!
-                    float frontDiffScale = 1.0f - 0.6f * saturate(2.0f * darnerAux);
+                    // Exact retail `a9a0b814cd938ec0`: on direct lights (`g_DarnerNeeIsDirectLight`),
+                    // `frontDiffScale = 1 - 0.6 * saturate(2 * trans)` scales ONLY direct front diffuse.
+                    // BUG-31: On indirect Sky NEE / GI bounces (`!g_DarnerNeeIsDirectLight`), conserve
+                    // hemispherical energy (`frontIndirect + backIndirect == 1.0 * baseAlbedo`) by
+                    // scaling front diffuse by `1 - backGain` so canopies never create +55% energy!
+                    float frontDiffScale;
+                    if (g_DarnerNeeIsDirectLight)
+                    {
+                        frontDiffScale = 1.0f - 0.6f * saturate(2.0f * darnerAux);
+                    }
+                    else
+                    {
+                        float tr2 = saturate(2.0f * darnerAux);
+                        float uI = exp2((0.09137069f * tr2 * tr2 - 0.09617967f) / max(1e-4f, 0.2f * darnerAux));
+                        float bTI = 0.25f * uI * (uI * uI + 3.0f);
+                        frontDiffScale = 1.0f - min(bTI * 0.55f, 0.42f);
+                    }
                     float3 specVal = (base.pSpecularReflection > 0.0f)
                         ? ((1.0f - base.specTrans) * base.specularReflection.eval(wi, wo))
                         : float3(0.0f, 0.0f, 0.0f);
@@ -829,14 +842,13 @@ struct DarnerFalcorBSDF
                 float v66 = 0.5f * (1.0f - 0.5f * (omV2 * omV2 * omV));
                 if (darnerClass == DARNER_BSDF_CLASS_SHEEN)
                 {
-                    // BUG-12: Exact retail `a9a0b814cd938ec0` applies `burleyT * phaseHG * v66`
-                    // (which peaks at 2.4x-16x along forward scatter) ONLY on direct analytic lights
-                    // (`g_DarnerNeeIsDirectLight`). Indirect sky/bounce rays use energy-conserving
-                    // isotropic thin Lambertian transmission so shaded leaves never create energy
-                    // while sunlit/sky-lit curtains stay cleanly luminous!
+                    // BUG-12 + BUG-31: Exact retail `a9a0b814cd938ec0` applies `burleyT * phaseHG * v66`
+                    // ONLY on direct analytic lights (`g_DarnerNeeIsDirectLight`). Indirect sky/bounce
+                    // rays pair `backGain <= 0.42` with `frontDiffScale = 1 - backGain` above so total
+                    // hemispherical albedo stays strictly energy-conserving (`<= 1.0`) across bounces!
                     float backGain = g_DarnerNeeIsDirectLight
                         ? (burleyT * phaseHG * v66 * g_DarnerNeeTranslucentScale)
-                        : (min(burleyT * 0.70f, 0.55f) * g_DarnerNeeTranslucentScale);
+                        : (min(burleyT * 0.55f, 0.42f) * g_DarnerNeeTranslucentScale);
                     return float4(baseAlbedo * (backGain * K_1_PI * abs(wo.z)), 0.0f);
                 }
                 if (base.pDiffuseTransmission > 0.0f)
@@ -854,20 +866,20 @@ struct DarnerFalcorBSDF
         float4 v = base.eval(wi, wo);
         if (g_DarnerNeeIsDirectLight && g_DarnerNeeTrueRadius > g_DarnerNeeProxyRadius + 0.02f && base.pSpecularReflection > 0.0f && wo.z > kMinCosTheta)
         {
-            // Exact retail `d45b2b89:@003578..@0035d4` Karis sphere area-light specular energy normalization
-            // ONLY for the excess radius gap `r_true > r_proxy` (e.g. `kind == 2` Capsule shrunk to
-            // `0.025 m` or wide `0.34 m` Spot > `0.15 m` proxy), preventing double-softening on
-            // `0.05..0.25 m` Point/Spot bedroom lamps while conserving 100% of diffuse & curing sink hotspots!
+            // BUG-30: Energy-conserving Karis area-light specular (`d45b2b89:@003578..@0035d4`):
+            // Widen the GGX NDF alpha by the unsampled excess bulb radius `(r_true - r_proxy) / (2*d)`
+            // instead of applying `(aProxy/aTrue)^2` onto the narrow `a` lobe! Widening `alpha` lowers
+            // the specular peak by `(a/aWide)^2` (curing sink hotspots) while broadening the reflection
+            // lobe across glazed ceramic tiles and conserving 100% of total specular energy!
             float inv2Dist = rcp(max(2.0f * g_DarnerNeeHairDist, 0.05f));
             float a = max(base.specularReflection.alpha, 0.01f);
-            float aProxy = saturate(a + g_DarnerNeeProxyRadius * inv2Dist);
-            float aTrue = saturate(a + g_DarnerNeeTrueRadius * inv2Dist);
-            float ratio = aProxy / max(aTrue, 1e-4f);
-            float karisScale = ratio * ratio;
-            float3 specVal = (1.0f - base.specTrans) * base.specularReflection.eval(wi, wo);
-            float3 diffVal = v.rgb - specVal;
-            float3 specNorm = specVal * karisScale;
-            return float4(diffVal + specNorm, Average(specNorm));
+            float aWide = saturate(a + (g_DarnerNeeTrueRadius - g_DarnerNeeProxyRadius) * inv2Dist);
+            SpecularReflectionMicrofacet wideSpec = base.specularReflection;
+            wideSpec.alpha = aWide;
+            float3 specNarrow = (1.0f - base.specTrans) * base.specularReflection.eval(wi, wo);
+            float3 diffVal = v.rgb - specNarrow;
+            float3 specWide = (1.0f - base.specTrans) * wideSpec.eval(wi, wo);
+            return float4(diffVal + specWide, Average(specWide));
         }
         return v;
     }
@@ -1150,29 +1162,45 @@ struct StandardBSDF
         float3 wiLocal = shadingData.ToLocal(shadingData.V);
         float3 woLocal = shadingData.ToLocal(wo);
 #if RTXPT_SHARC_TRAIN
-        // Train SHaRC canopy voxels with exact retail `a9a0b814cd938ec0` direct-light backlit
-        // transmission ONLY (`g_DarnerNeeIsDirectLight`, scaled by `g_DarnerNeeTranslucentScale`
-        // without obsolete `invFrontScale = 2.5x`; ZERO indirect back-hemisphere bounce!).
-        if (DarnerGetShadingClass(shadingData.shadingFlags) == DARNER_BSDF_CLASS_SHEEN
+        // BUG-31: Train SHaRC canopy voxels with exact retail `a9a0b814cd938ec0` direct-light
+        // backlit transmission AND `frontDiffScale` strictly on `g_DarnerNeeIsDirectLight`
+        // (prevents 2.4x-16x Sky Dome NEE energy creation & 2.5x bright front-lit canopy voxels!).
+        if (g_DarnerNeeIsDirectLight
+            && DarnerGetShadingClass(shadingData.shadingFlags) == DARNER_BSDF_CLASS_SHEEN
             && DarnerGetShadingParam6Raw(shadingData.shadingFlags) != 63u
-            && wiLocal.z >= kMinCosTheta && woLocal.z < -kMinCosTheta)
+            && wiLocal.z >= kMinCosTheta)
         {
             float trans = DarnerGetShadingAux(shadingData.shadingFlags);
             if (trans > 0.004f)
             {
-                float trans2 = saturate(2.0f * trans);
-                float u = exp2((0.09137069f * trans2 * trans2 - 0.09617967f) / max(1e-4f, 0.2f * trans));
-                float burleyT = 0.25f * u * (u * u + 3.0f);
-                float gNorm = saturate(2.0f * (trans - 0.5f));
-                float g = 0.9f * gNorm;
-                float vDotL = dot(wiLocal, woLocal);
-                float hgBase = max(1e-5f, 1.0f + g * g + 2.0f * g * vDotL);
-                float phaseHG = (1.0f - 0.8283803f * gNorm) * (2.0f + (1.0f - g * g) / (hgBase * sqrt(hgBase)));
-                float omV = 1.0f - saturate(wiLocal.z);
-                float omV2 = omV * omV;
-                float v66 = 0.5f * (1.0f - 0.5f * (omV2 * omV2 * omV));
-                float backGain = burleyT * phaseHG * v66 * g_DarnerNeeTranslucentScale;
-                return float4(float3(data.Diffuse()) * (backGain * K_1_PI * abs(woLocal.z)), 0.0f);
+                if (woLocal.z < -kMinCosTheta)
+                {
+                    float trans2 = saturate(2.0f * trans);
+                    float u = exp2((0.09137069f * trans2 * trans2 - 0.09617967f) / max(1e-4f, 0.2f * trans));
+                    float burleyT = 0.25f * u * (u * u + 3.0f);
+                    float gNorm = saturate(2.0f * (trans - 0.5f));
+                    float g = 0.9f * gNorm;
+                    float vDotL = dot(wiLocal, woLocal);
+                    float hgBase = max(1e-5f, 1.0f + g * g + 2.0f * g * vDotL);
+                    float phaseHG = (1.0f - 0.8283803f * gNorm) * (2.0f + (1.0f - g * g) / (hgBase * sqrt(hgBase)));
+                    float omV = 1.0f - saturate(wiLocal.z);
+                    float omV2 = omV * omV;
+                    float v66 = 0.5f * (1.0f - 0.5f * (omV2 * omV2 * omV));
+                    float backGain = burleyT * phaseHG * v66 * g_DarnerNeeTranslucentScale;
+                    return float4(float3(data.Diffuse()) * (backGain * K_1_PI * abs(woLocal.z)), 0.0f);
+                }
+                if (woLocal.z > kMinCosTheta)
+                {
+                    FalcorBSDF bsdfS;
+                    bsdfS.__init(shadingData.shadingFlags, shadingData.N, shadingData.V, data, shadingData.GetEta());
+                    float4 evS = bsdfS.eval(wiLocal, woLocal);
+                    float frontDiffScale = 1.0f - 0.6f * saturate(2.0f * trans);
+                    float3 specS = (bsdfS.pSpecularReflection > 0.0f)
+                        ? ((1.0f - bsdfS.specTrans) * bsdfS.specularReflection.eval(wiLocal, woLocal))
+                        : float3(0.0f, 0.0f, 0.0f);
+                    float3 diffS = max(evS.rgb - specS, 0.0f.xxx);
+                    return float4(diffS * frontDiffScale + specS, evS.a);
+                }
             }
         }
         FalcorBSDF bsdf;

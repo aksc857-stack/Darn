@@ -1930,13 +1930,17 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
             bool hitIsThinOrFoliage = g_DarnerPathInMloRoom
                 || ((hitMask & 0x10u) != 0u)
                 || ((rq.CommittedInstanceID() & 0x800000u) != 0u);
-            // BUG-12: Restrict `< 16 cm` backlit self-fold skip strictly to foliage/MLO curtains,
-            // NEVER solid opaque concrete sidewalks/curbs/walls beneath outdoor fallen leaves!
-            bool skipThinSelf = isBacklitThinVis && hitIsThinOrFoliage && hitT < 0.16f;
+            // BUG-12 + BUG-31: Keep `< 16 cm` backlit pleat skip indoors (`g_DarnerPathInMloRoom`,
+            // pleated motel curtains), while restricting outdoor foliage (`!g_DarnerPathInMloRoom`)
+            // to a single leaf-thickness `< 0.04 m` clearance on `attempt == 0u` (matching retail
+            // `1250dc06`) so stacked palm fronds & bush crowns self-shadow naturally!
+            float thinSelfMaxT = g_DarnerPathInMloRoom ? 0.16f : 0.04f;
+            bool skipThinSelf = isBacklitThinVis && hitIsThinOrFoliage && hitT < thinSelfMaxT
+                && (g_DarnerPathInMloRoom || attempt == 0u);
             bool skipFoliageSelf = false;
-            if (isFoliageReceiver && !skipBit13 && !skipGlass && !skipThinSelf && hitT < 0.08f)
+            if (isFoliageReceiver && !skipBit13 && !skipGlass && !skipThinSelf && hitT < 0.06f && attempt == 0u)
             {
-                if ((hitMask & 0x10u) != 0u)
+                if ((hitMask & 0x10u) != 0u || ((hitMask & 0x40u) != 0u && (rq.CommittedInstanceID() & 0x800000u) != 0u))
                     skipFoliageSelf = true;
             }
             skipHit = skipBit13 || skipGlass || skipThinSelf || skipFoliageSelf;
@@ -2408,18 +2412,22 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
                 break;
             continue;
         }
-        if (isBacklitThinScatter && !isGlassHit && hitT < 0.16f)
+        if (isBacklitThinScatter && !isGlassHit)
         {
-            uint sHitMask = (t_RageInstances.Load(rayQuery.CommittedInstanceIndex() * 64u + 48u) >> 24u) & 0xFFu;
-            bool sHitThinOrFoliage = g_DarnerPathInMloRoom
-                || ((sHitMask & 0x10u) != 0u)
-                || ((rayQuery.CommittedInstanceID() & 0x800000u) != 0u);
-            if (sHitThinOrFoliage)
+            float scatterThinMaxT = g_DarnerPathInMloRoom ? 0.16f : 0.04f;
+            if (hitT < scatterThinMaxT && (g_DarnerPathInMloRoom || gTry == 0u))
             {
-                ray.TMin = hitT + 0.002f;
-                if (ray.TMin >= ray.TMax)
-                    break;
-                continue;
+                uint sHitMask = (t_RageInstances.Load(rayQuery.CommittedInstanceIndex() * 64u + 48u) >> 24u) & 0xFFu;
+                bool sHitThinOrFoliage = g_DarnerPathInMloRoom
+                    || ((sHitMask & 0x10u) != 0u)
+                    || ((rayQuery.CommittedInstanceID() & 0x800000u) != 0u);
+                if (sHitThinOrFoliage)
+                {
+                    ray.TMin = hitT + 0.002f;
+                    if (ray.TMin >= ray.TMax)
+                        break;
+                    continue;
+                }
             }
         }
         // Escape uncut horizontal countertop/cabinet planes on `g_DarnerUncutLidInstance` when EITHER

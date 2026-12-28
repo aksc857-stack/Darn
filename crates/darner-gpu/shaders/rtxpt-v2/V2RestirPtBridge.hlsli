@@ -387,14 +387,7 @@ inline bool PtTraceVisibilityRay(RayDesc ray, bool isSunDirectional, bool isPrim
             float glassT = RageGlassShadowTransmittance(hitRoute, rq.CommittedPrimitiveIndex(), rq.CommittedTriangleBarycentrics());
             bool skipGlass = (glassT > 0.0f)
                 && (RageShadowStochasticRand(ray.Origin, 0x51A7E29Du ^ attempt) < glassT);
-            bool skipThinLeaf = false;
-            if (isVegReceiver && !skipBit13 && !skipGlass)
-            {
-                uint hitMask = (t_RageInstances.Load(rq.CommittedInstanceIndex() * 64u + 48u) >> 24u) & 0xFFu;
-                if ((hitMask & 0x10u) != 0u)
-                    skipThinLeaf = (RageShadowStochasticRand(ray.Origin, 0x3D91C47Bu ^ attempt) < 0.42f);
-            }
-            if (skipBit13 || skipThinBacklit || skipGlass || skipThinLeaf)
+            if (skipBit13 || skipThinBacklit || skipGlass)
             {
                 curRay.TMin = rq.CommittedRayT() + 0.002f;
                 if (curRay.TMin >= curRay.TMax)

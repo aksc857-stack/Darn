@@ -2330,16 +2330,15 @@ void V2WaterSunShadowCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 }
 
-// Unified 8-step hardware `RAY_FLAG_NONE` sealed-MLO shell probe shared by BOTH `V2CamMloProbeCS`
-// and `V2GlassReflCS` (matching `PathTracerBridgeDonut.hlsli:RageRayHitsMloShellEx`):
-// opaque `roomId != 0` MLO shells commit directly on RT-Cores via `CommittedInstanceID()`, while
-// stepping past up to 7 `roomId == 0` interior obstructions (lamps, nightstands, pitchers, beams)!
-inline bool CamProbeRayHitsMloShell(float3 originW, float3 dir, float maxT, bool allowPortal)
+// Unified hardware `RAY_FLAG_NONE` sealed-MLO shell probe shared by `V2CamMloProbeCS`
+// and `V2GlassReflCS`: opaque `roomId != 0` MLO shells commit directly via `CommittedInstanceID()`,
+// stepping past at most `maxSteps - 1` `roomId == 0` small obstructions (lamps, beams, pitchers).
+inline bool CamProbeRayHitsMloShellEx(float3 originW, float3 dir, float maxT, bool allowPortal, uint maxSteps)
 {
     uint rejectMask = allowPortal ? 0x4100u : 0x5100u;
     float tMin = 0.01f;
     [loop]
-    for (uint step = 0u; step < 8u; ++step)
+    for (uint step = 0u; step < maxSteps; ++step)
     {
         if (tMin >= maxT)
             return false;
@@ -2392,6 +2391,38 @@ inline bool CamProbeRayHitsMloShell(float3 originW, float3 dir, float maxT, bool
     return false;
 }
 
+inline bool CamProbeRayHitsMloShell(float3 originW, float3 dir, float maxT, bool allowPortal)
+{
+    return CamProbeRayHitsMloShellEx(originW, dir, maxT, allowPortal, 4u);
+}
+
+// BUG-27: True 3D MLO room enclosure check. Walking outdoors under a stilt house wooden deck
+// (`bridge-water`) has `roomId == 0` dirt below and open air horizontally on all sides, whereas
+// every genuine MLO interior room has an MLO floor directly below (`-Z`, `roomId != 0` with ZERO
+// stepping through solid `roomId == 0` floors!) OR >= 2/4 horizontal MLO walls/portals!
+inline bool CamProbeHasMloEnclosure(float3 posW)
+{
+    // 1. Direct downward floor check (max 1 step past a small rug/prop, never punching through decks):
+    if (CamProbeRayHitsMloShellEx(posW, float3(0.0f, 0.0f, -1.0f), 6.0f, false, 2u))
+        return true;
+    // 2. Horizontal wall/portal enclosure: inside an MLO room at least 2 of 4 cardinal walls/portals
+    // surround the camera (even if 1-2 behind-camera walls are frustum-culled).
+    uint hHits = 0u;
+    [loop]
+    for (uint hi = 0u; hi < 4u; ++hi)
+    {
+        float ang = float(hi) * 1.57079633f;
+        float3 hd = normalize(float3(cos(ang), sin(ang), 0.05f));
+        if (CamProbeRayHitsMloShellEx(posW, hd, 16.0f, true, 2u))
+        {
+            hHits++;
+            if (hHits >= 2u)
+                return true;
+        }
+    }
+    return false;
+}
+
 inline bool CamProbePointInSealedMloCanopy(float3 posW, out bool outHitCeil)
 {
     outHitCeil = false;
@@ -2423,18 +2454,19 @@ inline bool CamProbePointInSealedMloCanopy(float3 posW, out bool outHitCeil)
         {
             // Inside an MLO room (e.g. `ch2-sarc0001`), the wall behind the camera can be
             // frustum-culled in `SceneBVH`, leaving 3/4 canopy rays hitting the MLO shell/portals.
-            // Keep `hits >= 3u` so indoor dynamic props (closed blue door, TV) stay sealed indoors!
+            // Keep `hits >= 3u` AND verify 3D floor/wall enclosure so walking outdoors underneath
+            // an elevated stilt-house MLO (`bridge-water`) NEVER false-triggers sealed MLO!
             if (hit)
             {
                 hits++;
                 if (hits >= 3u)
-                    return true;
+                    return CamProbeHasMloEnclosure(posW);
             }
             if (hits + (4u - di) < 3u)
                 return false;
         }
     }
-    return (hits >= 3u);
+    return (hits >= 3u) && CamProbeHasMloEnclosure(posW);
 }
 
 inline bool CamOffsetCrossesMloPortal(float3 a, float3 b)
@@ -2461,14 +2493,19 @@ inline bool CamOffsetCrossesMloPortal(float3 a, float3 b)
             uint cRoute = RageRouteIndex(
                 pq.CandidateInstanceContributionToHitGroupIndex(),
                 pq.CandidateGeometryIndex());
-            if ((t_RageRouting.Load(cRoute * 116u) & 0x1000u) != 0u)
+            uint w0 = t_RageRouting.Load(cRoute * 116u);
+            if ((w0 & 0x1000u) != 0u)
             {
                 pq.Abort();
                 return true;
             }
+            if ((w0 & 0x5100u) == 0u)
+                pq.CommitNonOpaqueTriangleHit();
         }
     }
-    return false;
+    // BUG-27: Never allow offset probes (`fwdN * 0.60..1.60 m`) to teleport through solid opaque
+    // exterior walls or wooden stilt-house decks into an adjacent/upstairs MLO room!
+    return (pq.CommittedStatus() == COMMITTED_TRIANGLE_HIT);
 }
 
 inline bool CamIsInSealedMloRoom()

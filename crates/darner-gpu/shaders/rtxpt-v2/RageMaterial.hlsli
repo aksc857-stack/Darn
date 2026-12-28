@@ -522,9 +522,9 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
 
         effRough = clamp(lerp(rawRough, baseRoughDry, dryness), 0.045f, 1.0f);
         float clothTrans = saturate(trans * dryness);
-        // Exact retail `78a7a69c` / `e719b4c6e4da60b5 @000C7C`: `frontDiffScale = 1 - 0.6*saturate(2*clothTrans)`.
-        if (clothTrans > 0.004f)
-            baseAlb *= (1.0f - 0.6f * saturate(2.0f * clothTrans));
+        // BUG-30: Do NOT pre-multiply `frontDiffScale` into `baseAlb` here — `StandardBSDF.hlsli`
+        // already applies exact retail `1 - 0.6 * saturate(2 * clothTrans)` once on direct lights
+        // only (matching `78a7a69c` / `a9a0b814:004F24`, avoiding 0.35x double darkening!).
 
         // Carry `sheenColor` via `m.transmissionColor` (`data.Transmission()` R11G11B10) and keep
         // `trans = 0` so `estimateSpecDiffBSDF` reports pure `baseAlb` to DLSS-RR while
@@ -1249,8 +1249,10 @@ inline void RageDecodeSecondarySurface(
     bool hasPedTint = hasSidecar && !hasStudioPed && ((sidecar.pbrPacked0 & 16u) != 0u) && (sidecar.tintSrv >= 36u && sidecar.tintSrv < heapLim);
     bool hasCbvTint = hasSidecar && ((sidecar.pbrPacked0 & 128u) != 0u);
     bool isPedHair = isStrandHair || (isPedEntity && !hasStudioPed && !hasPedTint && (hasCbvTint || hasCutoff));
-    bool isVehShader = (schemaKind == 1u) || (typeId == 478u) || (diffSlot == 31u);
-    bool isVehDummyWhite = (typeId == 478u) || (diffSlot == 31u);
+    // BUG-32: Never misclassify non-vehicle bushes/shrubs/props binding default white `diffSlot == 31`
+    // as metallic chrome vehicles — gate strictly on `schemaKind == 1` or vehicle `typeId == 478`!
+    bool isVehShader = (schemaKind == 1u) || (typeId == 478u);
+    bool isVehDummyWhite = (typeId == 478u);
     bool diffIsNonAlbedo = hasSidecar && ((sidecar.shaderTypeFlags & (1u << 19u)) != 0u);
 
     float3 cbvTint = float3(1.0f, 1.0f, 1.0f);
