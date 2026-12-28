@@ -408,7 +408,7 @@ pub(super) fn make() -> Result<(), String> {
         // SAFETY: a plain query.
         let driver = unsafe { card.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0) as u64;
         let version = version_of(driver);
-        crawl::before(&name, &version);
+        crawl::before(&name, &version, said.VendorId == driver_profile::NVIDIA);
         let can = Can::of(&device, said.VendorId);
         crawl::chosen(can.in_place);
         let lacks = can.lacks();
