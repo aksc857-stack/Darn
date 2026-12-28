@@ -454,6 +454,11 @@ small; as many as make up 32 MiB become empty at a time then. A larger texture h
 small ones were worse: on that card, full, with heaps of 8 MiB in turns with 32, two flights each, 23.7 and 23.4 frames a second against 24.5 and 24.0, and
 172 and 303 frames over 50 ms against 55 and 80 (Jesper and Scully). So they stay at 32.
 
+A new heap has no memory at first (`D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT`): Windows is asked for it with `EnqueueMakeResident` and a fence, and the files'
+queue waits for that fence before the first list that writes into the heap. On a card that is nearly full Windows puts something away first, and
+`CreateHeap` took up to 90 ms for that, with the lock on the heaps held. Now nobody holds that lock meanwhile, and who finds no room either waits for the
+heap that is being made. A heap does not go back before its memory was there. Where Windows will not do that, a heap is made as before.
+
 **Nobody hands a slot what it is to show.** A slot hears "look again" and looks itself, under its own lock (`Shows::arrived`, `awaited`: they get a
 function to ask, not an answer). Two threads that each carry an answer of their own time to a slot may arrive in the wrong order: the older one stood
 there for good, and draws waited 50 ms for something that had come.
