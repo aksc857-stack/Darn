@@ -10,12 +10,6 @@ use std::sync::{Mutex, PoisonError};
 use darner_input::layouts::{self, Layout};
 use darner_input::{mnk, pads, strength, truekeys, vibration};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ControlsMode {
-    Auto,
-    Mnk,
-    Pad,
-}
 /// The input sent by left click on foot when the player is unarmed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -1144,14 +1138,6 @@ fn path() -> Result<PathBuf, String> {
 
 pub(crate) fn controls_path() -> PathBuf {
     mnk::bindings_path().unwrap_or_default()
-}
-
-pub(crate) fn controls_mode() -> ControlsMode {
-    match std::env::var("DARNER_CONTROLS").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-        "mnk" | "kbm" | "kb" | "mouse" | "keyboard" => ControlsMode::Mnk,
-        "pad" | "controller" | "gamepad" | "dualsense" => ControlsMode::Pad,
-        _ => ControlsMode::Auto,
-    }
 }
 
 /// What the player chose for the next start; 2: nothing.

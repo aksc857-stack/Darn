@@ -308,7 +308,8 @@ pub(super) const STARTS: &[Start] = &[
             // beside XInput's and their prompts (`darner run`).
             ("dualsense", "look.controls.dualsense"),
         ],
-        first: Some("DARNER_CONTROLS"),
+        // (`DARNER_CONTROLS`, which launchers from before set, is read by nothing here: it must not lock the row.)
+        first: None,
     },
     Start {
         key: "prompts",

@@ -67,7 +67,7 @@ Releases ship `darner.exe` alone. The `.cmd` files, `launch.ps1`, `options.ini`,
 
 ### 7. How do I switch between Gamepad and Keyboard/Mouse?
 - **Automatic (default):** controllers work; mouse and keyboard stay off until you turn on **F1 > Controls > Mouse and keyboard** (at once, kept in `controls.ini`), after which both work together. **Direct mouse aim** (1:1 camera) is on by default.
-- **Gamepad only or keyboard and mouse only:** **F1 > Controls > Input mode** (`Auto`, `Keyboard & Mouse`, `Gamepad`, `DualSense (native)`; next start), or `$env:DARNER_CONTROLS = 'pad'` (or `'mnk'`). Button icons: **Button prompts** (`Auto`, `Xbox`, `PlayStation`, keyboard keys) in the same tab.
+- **Gamepad only or keyboard and mouse only:** **F1 > Controls > Input mode** (`Auto`, `Keyboard & Mouse`, `Gamepad`, `DualSense (native)`; next start). Button icons: **Button prompts** (`Auto`, `Xbox`, `PlayStation`, keyboard keys) in the same tab.
 - Controller remaps, paddles, macros and Create + button combos: **F1 > Controls > Controller bindings**. See [Controls & Input](controls-and-input.md).
 
 ---

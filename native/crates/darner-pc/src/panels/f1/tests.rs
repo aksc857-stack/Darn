@@ -529,3 +529,11 @@ fn the_memory_limit_has_a_step_just_below_every_card() {
         assert!(steps.contains(&((card - below) * 1024)), "{card} GB");
     }
 }
+
+/// Nothing here reads `DARNER_CONTROLS`: a launcher from before that still sets it must not lock the rows.
+#[test]
+fn a_launcher_from_before_leaves_the_input_mode_to_the_menu() {
+    let i = extra::start("controls").unwrap();
+    assert_eq!(extra::STARTS[i].first, None);
+    assert!(!extra::fixed(i));
+}

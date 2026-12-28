@@ -1008,12 +1008,9 @@ fn set_profile(s: &mut State, to: usize) {
     }
 }
 
-/// Whether MOUSE AND KEYBOARD is fixed by what goes first: `DARNER_CONTROLS`
-/// (pad or mnk) or `DARNER_MNK`.
+/// Whether MOUSE AND KEYBOARD is fixed by what goes first: `DARNER_MNK`.
 fn mnk_fixed() -> Option<&'static str> {
-    if mouse::controls_mode() != mouse::ControlsMode::Auto {
-        Some("DARNER_CONTROLS")
-    } else if std::env::var_os("DARNER_MNK").is_some_and(|v| !v.is_empty()) && !super::by_menu("DARNER_MNK") {
+    if std::env::var_os("DARNER_MNK").is_some_and(|v| !v.is_empty()) && !super::by_menu("DARNER_MNK") {
         Some("DARNER_MNK")
     } else {
         None
@@ -1161,7 +1158,7 @@ fn tabs(s: &State) -> Vec<Tab> {
     // sections, Keyboard and mouse the controller's; Auto leaves out the keyboard's while a
     // pad is in hand. Search finds them all (anth_iv, 12-17).
     if s.menu.look.search.is_none() {
-        let mode = menu::value(s, "controls").or_else(|| std::env::var("DARNER_CONTROLS").ok()).unwrap_or_default();
+        let mode = menu::value(s, "controls").unwrap_or_default();
         let (no_keys, no_pad) = match mode.trim() {
             "pad" | "dualsense" => (true, false),
             "mnk" => (false, true),
