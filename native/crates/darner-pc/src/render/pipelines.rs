@@ -1839,6 +1839,12 @@ pub(crate) mod tests {
             // (The last hundred would have to be compiled.)
             assert!(n >= 200 || pipelines.keep(&of(words), false) == Ok(true));
         }
+        // (A thread writes them. On a busy PC none was there yet, and all were compiled again.)
+        let began = Instant::now();
+        while pipelines.shared.compiled.as_ref().unwrap().len() < 200 {
+            assert!(began.elapsed() < Duration::from_secs(20), "they are not written");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         drop(drawn);
         let words = all.clone();
         let programs = Programs::new(pipelines, Box::new(move |object| Some(words[object - 1].clone())), Duration::from_secs(20)).noted_in(Some(Drawn::open(&at).unwrap().0));
