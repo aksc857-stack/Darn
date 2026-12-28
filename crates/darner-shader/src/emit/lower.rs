@@ -2874,8 +2874,8 @@ thread_local! {
     static AGREED_BRANCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_fenced_lds`].
     static FENCED_LDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// See [`with_samplers_for_rays`]: how many places further on they lie (0: the usual ones).
-    static SAMPLERS_FOR_RAYS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// See [`with_samplers_for_rays`] and [`with_samplers_as_described`]: how many places further on they lie (0: the usual ones).
+    static SAMPLERS_FURTHER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// See [`with_first_bits_of_nothing`].
     static FIRST_BITS_OF_NOTHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_idle_lds_reads`].
@@ -2998,10 +2998,24 @@ pub const SAMPLERS_FOR_RAYS_FROM: u32 = 128;
 /// upscaler. For the program that lights what a ray hits, which goes by a texture's level whether glass is clear. For the programs the caller names
 /// (the maker of the pack), so that every other program is lowered as before.
 pub fn with_samplers_for_rays<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let was = SAMPLERS_FOR_RAYS.get();
-    SAMPLERS_FOR_RAYS.set(if on { SAMPLERS_FOR_RAYS_FROM } else { was });
+    let was = SAMPLERS_FURTHER.get();
+    SAMPLERS_FURTHER.set(if on { SAMPLERS_FOR_RAYS_FROM } else { was });
     let r = f();
-    SAMPLERS_FOR_RAYS.set(was);
+    SAMPLERS_FURTHER.set(was);
+    r
+}
+
+/// The host's third set of the title's samplers lies so many places behind the first (`darner-pc` `render/samplers.rs`, `DESCRIBED`).
+pub const SAMPLERS_AS_DESCRIBED_FROM: u32 = 256;
+
+/// Runs `f` with (`on`) the samplers of the title's heap taken from the host's third set, which takes no more texels at a slant than the title asks
+/// for. For programs that cut what they read off at a limit, where the mean of many texels loses a thin line. For the programs the caller names, as
+/// with [`with_samplers_for_rays`].
+pub fn with_samplers_as_described<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = SAMPLERS_FURTHER.get();
+    SAMPLERS_FURTHER.set(if on { SAMPLERS_AS_DESCRIBED_FROM } else { was });
+    let r = f();
+    SAMPLERS_FURTHER.set(was);
     r
 }
 
@@ -10829,7 +10843,7 @@ impl<'a> Lower<'a> {
     /// ([`super::HostShader::slot_views`]).
     fn listed(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> V {
         if sampler {
-            return match SAMPLERS_FOR_RAYS.get() {
+            return match SAMPLERS_FURTHER.get() {
                 0 => index,
                 further => {
                     let further = self.s.m.i32(further);
