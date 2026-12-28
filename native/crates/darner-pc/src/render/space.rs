@@ -2122,7 +2122,7 @@ impl Space {
             })
             + "; "
             + &self.mapper.line()
-            + &if self.copies { format!(", {} of their writes from other memory; {} MiB beside the card in place of its own", c.from_elsewhere.load(Relaxed), mib(&c.beside)) } else { String::new() }
+            + &if self.copies { format!(", {} of their writes from other memory; {} MiB made in ordinary memory by our own choice, as the processor cannot write the card's (not what Windows put away)", c.from_elsewhere.load(Relaxed), mib(&c.beside)) } else { String::new() }
             + &cvv::left(&self.device).map_or_else(String::new, |(all, free)| format!("; NVIDIA's driver shows the processor {} MiB of the card's memory, {} of them free", all >> 20, free >> 20))
     }
 }
