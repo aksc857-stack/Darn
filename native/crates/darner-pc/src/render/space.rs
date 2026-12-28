@@ -2144,9 +2144,20 @@ impl Space {
             let (mut cards, mut others) = (Vec::new(), Vec::new());
             // (What is given back is not counted on.)
             let given_back = |pairs: usize| _ = self.counts.heaps.fetch_sub(pairs as u64 * (card + own), Relaxed);
+            let (began, mut holes, mut filled) = (Instant::now(), 0, 0);
+            let says = |tries: usize, holes: usize, filled: usize| {
+                tracing::info!("PC renderer: the frames' data: {tries} tries for a place, {filled} of {holes} holes filled meanwhile, {:.0} ms", began.elapsed().as_secs_f64() * 1e3);
+            };
             while cards.len() < 64 && (cards.len() as u64 + 1) * (card + own) <= TRIED {
+                let free = Holes::new();
                 let first = self.heap(card)?;
-                match ordinary_at(first.cpu + card as usize, own as usize, want_watch) {
+                let fits = ordinary_at(first.cpu + card as usize, own as usize, want_watch);
+                (holes, filled) = (holes + free.0.len(), filled + free.filled());
+                drop(free);
+                if fits != OrdinaryAt::Busy {
+                    says(cards.len() + 1, holes, filled);
+                }
+                match fits {
                     OrdinaryAt::Watched => {
                         // (It counts with the heaps, as the block that is one does.)
                         let now = self.counts.heaps.fetch_add(own, Relaxed) + own;
@@ -2167,10 +2178,12 @@ impl Space {
                 others.push(self.heap_of(own, ordinary, D3D12_HEAP_FLAG_NONE)?);
                 let at = |all: &[Heap]| all.iter().map(|h| h.cpu).collect::<Vec<_>>();
                 if let Some((a, b)) = one_after_the_other(&at(&cards), &at(&others), card as usize) {
+                    says(cards.len(), holes, filled);
                     given_back(cards.len() - 1);
                     return Ok((vec![(card, cards.swap_remove(a)), (own, others.swap_remove(b))], card, Some("ordinary memory came from a heap")));
                 }
             }
+            says(cards.len(), holes, filled);
             let at = |all: &[Heap]| all.iter().map(|h| format!("{:#x}", h.cpu)).collect::<Vec<_>>().join(" ");
             tracing::info!("PC renderer: no memory of the card's ({} MiB) lies right before ordinary memory: at {}; and at {}", card >> 20, at(&cards), at(&others));
             given_back(cards.len());
@@ -2576,6 +2589,64 @@ fn ordinary_at(at: usize, bytes: usize, watch: bool) -> OrdinaryAt {
     }
 }
 
+/// Free addresses for what others take from Windows while a heap of the card's is made ([`Space::in_a_row`]).
+///
+/// The driver readies programs on a dozen threads then, and Windows' heap grows by some 30 pieces of 16 MiB a second for it. Each goes to the lowest free
+/// addresses it fits, which with nothing free below is right behind our heap, where the ordinary memory is to be: in half of all starts on one PC every
+/// try ended so. These holes lie lower. They are too small for the card's heap and large enough for several such pieces. Nothing but addresses is
+/// taken, and only what lies between two holes. (Not under Wine, which gives addresses the other way round.)
+struct Holes(Vec<usize>);
+
+impl Holes {
+    const EACH: usize = 64 << 20;
+    const MANY: usize = 4;
+    const BETWEEN: usize = GRANULE as usize;
+
+    fn new() -> Holes {
+        let mut all = Vec::with_capacity(Self::MANY);
+        if crate::panels::on_wine() {
+            return Holes(all);
+        }
+        // SAFETY: addresses nobody has are reserved and given back, or nothing happens.
+        unsafe {
+            let row = VirtualAlloc(None, Self::MANY * (Self::EACH + Self::BETWEEN), MEM_RESERVE, PAGE_NOACCESS);
+            if row.is_null() || VirtualFree(row, 0, MEM_RELEASE).is_err() {
+                return Holes(all);
+            }
+            for i in 0..Self::MANY {
+                // (Somebody can have been faster: then that is one hole less.)
+                let end = row as usize + i * (Self::EACH + Self::BETWEEN) + Self::EACH;
+                if VirtualAlloc(Some(end as *const _), Self::BETWEEN, MEM_RESERVE, PAGE_NOACCESS) as usize == end {
+                    all.push(end - Self::EACH);
+                }
+            }
+        }
+        Holes(all)
+    }
+
+    /// In how many of them something lies.
+    fn filled(&self) -> usize {
+        self.0.iter().filter(|at| free_at(**at) < Self::EACH).count()
+    }
+}
+
+impl Drop for Holes {
+    fn drop(&mut self) {
+        for at in &self.0 {
+            // SAFETY: what `new` reserved there.
+            let _ = unsafe { VirtualFree((at + Self::EACH) as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+}
+
+/// How many bytes are free from this address on.
+fn free_at(at: usize) -> usize {
+    let mut m = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: a plain question.
+    let said = unsafe { VirtualQuery(Some(at as *const _), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    if said != 0 && m.State == MEM_FREE { m.RegionSize } else { 0 }
+}
+
 /// Which of `first`, each `long`, ends where one of `second` begins.
 fn one_after_the_other(first: &[usize], second: &[usize], long: usize) -> Option<(usize, usize)> {
     first.iter().enumerate().find_map(|(a, at)| Some((a, second.iter().position(|b| *b == at + long)?)))
@@ -2587,6 +2658,24 @@ mod tests {
 
     use super::*;
     use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn holes_are_free_and_apart_and_say_what_came() {
+        let holes = Holes::new();
+        // (Other tests take memory at the same time: what came into one of them is no fault.)
+        assert!(!holes.0.is_empty() && holes.0.len() <= Holes::MANY, "{:x?}", holes.0);
+        let ends: Vec<_> = holes.0.iter().map(|at| at + Holes::EACH).collect();
+        assert!(ends.iter().all(|end| free_at(*end) == 0), "nothing keeps them apart");
+        let one = *holes.0.iter().find(|at| free_at(**at) == Holes::EACH).expect("a free one, no longer than it is to be");
+        // Ordinary memory goes there like anywhere, and is seen.
+        let before = holes.filled();
+        assert!(ordinary_at(one, 0xfd_0000, false) == OrdinaryAt::Plain);
+        assert!(holes.filled() > before);
+        drop(holes);
+        // SAFETY: what was taken above.
+        unsafe { VirtualFree(one as *mut _, 0, MEM_RELEASE) }.expect("given back");
+        assert!(free_at(one) > 0);
+    }
 
     #[test]
     fn decommit_overlaps_only_the_opened_granules() {
