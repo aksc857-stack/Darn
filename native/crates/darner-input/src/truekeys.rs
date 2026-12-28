@@ -98,6 +98,11 @@ fn begin(game: &Path) -> std::io::Result<()> {
             tracing::info!(file = %file.display(), "keyboard and mouse: a bag goes into a trunk with something in it with U now, not with R");
         }
         let now = stows.or(kicks).or(trunk).or(now);
+        let chokes = choking(now.as_ref().unwrap_or(&theirs));
+        if chokes.is_some() {
+            tracing::info!(file = %file.display(), "keyboard and mouse: R held chokes whoever is held again (F24)");
+        }
+        let now = chokes.or(now);
         let back = pressed(now.as_ref().unwrap_or(&theirs)).map(|(text, keys)| {
             let keys = keys.join(", ");
             tracing::info!(file = %file.display(), "keyboard and mouse: other lines press {keys}, which [native] did not have: put back");
@@ -371,6 +376,40 @@ fn kicking(text: &str) -> Option<String> {
     lines.splice(at..at, ["# A short press kicks, held it is only R, for prompts that want it held; put in by Darner.", "R = short:key:F23"]);
     let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
     Some(lines.join(end) + end)
+}
+
+/// A file made before the usual one had what hits and chokes somebody who is held on a key of its own: R held did nothing there since [`kicking`]. `None`:
+/// one of the lines it takes is not as the usual one's was.
+fn choking(text: &str) -> Option<String> {
+    const HELD: &str = "MELEE_GRAPPLE_ATTACK MELEE_GRAPPLE_ATTACK_HOLD_ON MELEE_GRAPPLE_ATTACK_LIGHT MELEE_GRAPPLE_ATTACK_HEAVY";
+    const PUNCHES: &str = "MELEE_ATTACK MELEE_ATTACK_HOLD_ON MELEE_ATTACK_LIGHT MELEE_ATTACK_HEAVY MELEE_ATTACK_COMBO";
+    let changes = [
+        ("native", "F23", format!("{PUNCHES} {HELD}"), format!("F23 = {PUNCHES}")),
+        ("native", "F24", "PARACHUTE_SMOKE".to_owned(), format!("F24 = PARACHUTE_SMOKE {HELD}")),
+        ("foot", "R", "key:F23".to_owned(), "R = key:F23 key:F24".to_owned()),
+        ("melee", "Mouse1", "key:F23".to_owned(), "Mouse1 = key:F23 key:F24".to_owned()),
+        ("melee", "R", "short:key:F23".to_owned(), "R = short:key:F23 short:key:F24 hold:key:F24".to_owned()),
+    ];
+    let (mut section, mut done) = ("", [false; 5]);
+    let mut lines: Vec<&str> = Vec::new();
+    for whole in text.lines() {
+        let line = whole.split('#').next().unwrap_or("").trim();
+        lines.push(whole);
+        if let Some(name) = line.strip_prefix('[') {
+            section = name.split([']', ':']).next().unwrap_or("").trim();
+            continue;
+        }
+        for (i, (within, key, was, now)) in changes.iter().enumerate() {
+            let Some(what) = named(line, key).filter(|_| section.eq_ignore_ascii_case(within)) else { continue };
+            if done[i] || !what.split_whitespace().eq(was.split_whitespace()) {
+                return None;
+            }
+            done[i] = true;
+            *lines.last_mut()? = now;
+        }
+    }
+    let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    done.iter().all(|d| *d).then(|| lines.join(end) + end)
 }
 
 /// A file in which a line presses one of the keys no keyboard has (F13 to F24), which are there for the game's own actions, while `[native]` does not say
@@ -694,9 +733,33 @@ mod tests {
         assert!(new.contains("\nG = VEH_HORN INTERACT_LOCKON_POS INTERACT_POS\n"), "{new}");
     }
 
+    /// The usual one as it was before what chokes had a key of its own.
+    fn before_choking(text: &str) -> String {
+        let held = " MELEE_GRAPPLE_ATTACK MELEE_GRAPPLE_ATTACK_HOLD_ON MELEE_GRAPPLE_ATTACK_LIGHT MELEE_GRAPPLE_ATTACK_HEAVY";
+        let was = text.replace(&format!("F24 = PARACHUTE_SMOKE{held}"), "F24 = PARACHUTE_SMOKE").replace("MELEE_ATTACK_LIGHT MELEE_ATTACK_HEAVY MELEE_ATTACK_COMBO", &format!("MELEE_ATTACK_LIGHT MELEE_ATTACK_HEAVY MELEE_ATTACK_COMBO{held}"));
+        was.replace("R = short:key:F23 short:key:F24 hold:key:F24", "R = short:key:F23").replace("key:F23 key:F24", "key:F23")
+    }
+
+    #[test]
+    fn a_file_from_before_chokes_with_r_held() {
+        let own = with(USUAL, "sensitivity", "2.50");
+        let before = before_choking(&own);
+        assert_ne!(before, own);
+        assert_eq!(choking(&before), Some(own.clone()));
+        assert_eq!((choking(&own), choking(USUAL)), (None, None));
+        // Not where the player has something of their own on one of these keys.
+        for (was, theirs) in [("R = short:key:F23", "R = PHONE"), ("Mouse1 = key:F23", "Mouse1 = PHONE"), ("F24 = PARACHUTE_SMOKE", "F24 = PHONE"), ("R = short:key:F23", "")] {
+            let theirs = before.replacen(was, theirs, 1);
+            assert!(theirs != before && choking(&theirs).is_none(), "{was}");
+        }
+        // One from before the kick had its short press, all in one go.
+        let older = before.replace("R = short:key:F23\r\n", "").replace("R = short:key:F23\n", "");
+        assert!(choking(&kicking(&older).expect("the kick")).is_some_and(|text| text.contains("hold:key:F24")));
+    }
+
     #[test]
     fn a_file_from_before_has_the_trunk_on_a_key_of_its_own_and_kicks_on_a_short_press() {
-        let own = with(USUAL, "sensitivity", "2.50");
+        let own = before_choking(&with(USUAL, "sensitivity", "2.50"));
         let bare = |text: &str| text.lines().filter(|l| !l.trim_start().starts_with('#')).map(str::to_owned).collect::<Vec<_>>();
         let old: Vec<String> = own.lines().filter(|l| *l != "U = ID_2A7 ID_2B7" && *l != "R = short:key:F23").map(|l| l.replace("R = ID_2AB ", "R = ID_2A7 ID_2AB ID_2B7 ")).collect();
         assert_eq!(old.len() + 2, own.lines().count());
