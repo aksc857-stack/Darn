@@ -235,7 +235,8 @@ void main(uint2 id : SV_DispatchThreadID) {
                         uint reached = snapshot.Load(156);
                         if (reached >= 2) {
                             float3 prefix = asfloat(snapshot.Load3(144));
-                            if (reached > 2) prefix += asfloat(snapshot.Load3(PATH + 96));
+                            if (reached >> 8) prefix = asfloat(snapshot.Load3(PATH + 96));
+                            else if (reached > 2) prefix += asfloat(snapshot.Load3(PATH + 96));
                             localSun = f16tof32(f32tof16(min(prefix * asfloat(snapshot.Load(204)),65000)));
                         }
                     } else

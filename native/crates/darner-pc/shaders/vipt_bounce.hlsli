@@ -26,6 +26,7 @@ struct Continuation {
     float3 radiance;
 #ifdef PROOF_TRACE
     float3 twoHits;
+    float3 baseline;
     bool selectHit;
     uint reached;
 #endif
@@ -35,6 +36,20 @@ struct Continuation {
 void countPath(uint at, uint index) {
     uint unused;
     snapshot.InterlockedAdd(at + 192 + index * 4, 1, unused);
+}
+
+// GI controls retain one actual lighting event and its throughput.
+// Words 24..31 are filled by the caller with the full matched pair.
+void recordGI(uint bounce, uint material, uint tag, uint texel, float3 rho, uint sceneId,
+    float3 through, float factor, float3 source, float3 p, float t, float3 n, uint record, float3 toLight) {
+    snapshot.Store4(PATH,uint4(bounce,material,tag,texel));
+    snapshot.Store4(PATH+16,uint4(asuint(rho),sceneId));
+    snapshot.Store4(PATH+32,asuint(float4(through,factor)));
+    snapshot.Store3(PATH+48,asuint(source));
+    snapshot.Store3(PATH+64,asuint(through*rho*source*factor));
+    snapshot.Store4(PATH+80,asuint(float4(p,t)));
+    snapshot.Store4(PATH+128,uint4(asuint(n),record));
+    snapshot.Store4(PATH+144,uint4(asuint(toLight),1));
 }
 
 // Only the selected pixel replays its deterministic path to record the
@@ -65,6 +80,9 @@ Continuation continueDiffuse(uint2 pixel, float3 p, SurfaceHit prev, uint prevMa
     float3 through = prev.reflectance;
 #ifdef PROOF_TRACE
     uint pick = (tick / 240) % 3;
+    uint gi = mode >> 5;
+    bool changed = false;
+    result.baseline = firstSun;
 #endif
     [loop] for (uint step = 0; step < steps; ++step) {
         if (!any(through > 0)) break;
@@ -108,10 +126,19 @@ Continuation continueDiffuse(uint2 pixel, float3 p, SurfaceHit prev, uint prevMa
         bool outside = z < 0 || (z > 0.1 && any(abs(ndc) > 1));
         result.reached = step + 2;
         if (!step) result.twoHits = result.radiance + term;
-        if (replay) {
+        if (gi == 1 && (hit.tag & 0x40000000u)) {
+            changed = true;
+            if (any(term > 0) && !result.selectHit) {
+                result.selectHit = true;
+                if (replay) recordGI(step+2,material,hit.tag,hit.texel,hit.reflectance,hit.sceneIndex,
+                    through,c / 3.14159265,energy,q,hit.distance,hit.geometric,hit.record,light);
+            }
+        }
+        if (!changed) result.baseline += term;
+        if (replay && !gi) {
             saveSegment(at,step+2,hit,material,p,n,d,q,float3(ndc,z),c,
                 reflected,term,result.radiance,lit);
-        } else {
+        } else if (!replay) {
             countPath(at,3);
             if (c > 0) countPath(at,4);
             if (any(term > 0)) {
@@ -131,10 +158,10 @@ Continuation continueDiffuse(uint2 pixel, float3 p, SurfaceHit prev, uint prevMa
                     snapshot.InterlockedAdd(metricRow(material)+24,1,unused);
                 }
                 // Rotate only the recorded example, never the counts.
-                if (steps == 1) {
+                if (!gi && steps == 1) {
                     result.selectHit = outside && (pick == 0 ? !earlier && prevMaterial != material :
                         pick == 1 ? earlier : ahead);
-                } else if (step > 0 && outside) {
+                } else if (!gi && step > 0 && outside) {
                     if (pick == 0 ? !earlier : pick == 1 ? earlier : step >= min(steps-1,4u))
                         result.selectHit = true;
                 }

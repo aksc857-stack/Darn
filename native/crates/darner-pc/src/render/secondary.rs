@@ -77,6 +77,7 @@ fn continuations(opaque: bool, value: Option<&str>) -> usize {
 
 struct Witness {
     steps: usize,
+    gi: u32,
     file: std::path::PathBuf,
     writer: Mutex<Writer>,
 }
@@ -367,6 +368,12 @@ impl Hold {
                 let counts = &path[40..47];
                 if counts[0] > MAX_COMPARE || counts[0] != counts[1] || counts[6] != 0 {
                     tracing::warn!("VIPT incomplete depth comparison frame={} counts={counts:?}", self.frame);
+                } else if m.witness.gi != 0 {
+                    tracing::info!(
+                        "VIPT GI frame={} stage={} candidates/compared/reserved/gain/over_1pct/over_10pct/errors={counts:?}",
+                        self.frame,
+                        m.witness.gi
+                    );
                 } else {
                     tracing::info!(
                         "VIPT resolved frame={} candidates/compared/one_to_two/two_to_full/over_1pct/over_10pct/errors={counts:?}",
@@ -407,7 +414,7 @@ impl Hold {
                 words[18]
             );
         }
-        if !valid_witness(words, path) {
+        if words[39] >> 8 != m.witness.gi || !valid_witness(words, path) {
             return;
         }
         let mut writer = m.witness.writer.lock().unwrap_or_else(|e| e.into_inner());
@@ -424,7 +431,7 @@ impl Hold {
                 words[23],
                 words[17],
                 path.get(1).copied().unwrap_or(0),
-                words[39].max(1)
+                (words[39] & 255).max(1)
             ),
             Err(why) => {
                 writer.count = Writer::LIMIT;
@@ -541,6 +548,48 @@ fn valid_continuation(w: &[u32; PROOF / 4], path: &[u32]) -> bool {
     added
 }
 
+// A selected GI event, stored by recordGI, and the same-frame control.
+fn valid_gi(w: &[u32; PROOF / 4], b: &[u32]) -> bool {
+    let g = |i: usize| f32::from_bits(b[i]);
+    let reached = w[39] & 255;
+    if b[31] != w[39] >> 8
+        || b[31] != 1
+        || b[39] != 1
+        || b[27] > 1
+        || b[0] < 2
+        || b[0] > reached
+        || reached as usize > 1 + b.len() / SEGMENT_WORDS
+        || b[7] > 1
+        || b[35] >= w[2]
+        || !(g(11) > 0.0 && g(23) > 0.03)
+        || !(0..3).any(|i| g(28 + i) > g(24 + i))
+    {
+        return false;
+    }
+    if !matches!(b[1], 67 | 77 | 81 | 122 | 132 | 203 | 236 | 278 | 293 | 331)
+        || b[2] != (0x40000000 | b[1])
+        || b[3] & 65535 >= w[48]
+        || b[3] >> 16 >= w[49]
+    {
+        return false;
+    }
+    let dot = (0..3).map(|i| g(32 + i) * g(36 + i)).sum::<f32>();
+    if (dot / std::f32::consts::PI - g(11)).abs() > 0.0001 {
+        return false;
+    }
+    (0..3).all(|i| {
+        let expected = g(4 + i) * g(8 + i) * g(12 + i) * g(11);
+        (0.0..=1.0).contains(&g(4 + i))
+            && (0.0..=1.0).contains(&g(8 + i))
+            && expected.is_finite()
+            && expected >= 0.0
+            && (g(16 + i) - expected).abs() <= 0.0001 * expected.max(1.0)
+            && g(24 + i) >= 0.0
+            && g(28 + i).is_finite()
+            && g(28 + i) + 0.0001 * g(28 + i).max(1.0) >= g(24 + i) + expected
+    })
+}
+
 // Word layout shared with the private shaders:
 // 0..4 frame, record count, exposure, 4..14 sun and receiver albedo,
 // 14..20 counts and selection, 20..32 pixel, material, hit and projection,
@@ -604,7 +653,14 @@ fn valid_witness(w: &[u32; PROOF / 4], path: &[u32]) -> bool {
     {
         return false;
     }
-    if !material_ok(w[22], w[35], &w[32..35]) || (!path.is_empty() && !valid_continuation(w, path)) {
+    if !material_ok(w[22], w[35], &w[32..35])
+        || (!path.is_empty()
+            && !(if w[39] >> 8 != 0 {
+                valid_gi(w, path)
+            } else {
+                valid_continuation(w, path)
+            }))
+    {
         return false;
     }
     let cosine = (0..3).map(|i| f(4 + i) * f(40 + i)).sum::<f32>();
@@ -640,6 +696,7 @@ fn valid_witness(w: &[u32; PROOF / 4], path: &[u32]) -> bool {
 pub(super) struct State {
     opaque: bool,
     steps: usize,
+    gi: u32,
     pool: Vec<Arc<Slot>>,
     pending: Option<Frame>,
     pub(super) async_top: bool,
@@ -686,22 +743,29 @@ impl State {
         }
         let opaque = std::env::var_os("DARNER_VIPT_OPAQUE").as_deref() == Some(std::ffi::OsStr::new("1"));
         let steps = continuations(opaque, std::env::var("DARNER_VIPT_BOUNCES").ok().as_deref());
+        let gi = if steps > 0 && std::env::var("DARNER_VIPT_GI").as_deref() == Ok("materials") {
+            1
+        } else {
+            0
+        };
         let witness = std::env::var_os("DARNER_VIPT_WITNESS").filter(|p| !p.is_empty()).map(|file| {
             Arc::new(Witness {
                 steps,
+                gi,
                 file: file.into(),
                 writer: Mutex::default(),
             })
         });
 
         tracing::info!(
-            "VIPT secondary: Experimental opaque={opaque}, diffuse bounces={}, one sun, single-ray control={}",
+            "VIPT secondary: Experimental opaque={opaque}, diffuse bounces={}, one sun, single-ray control={}, GI stage={gi}",
             steps + 1,
             witness.is_some()
         );
         Some(Mutex::new(Self {
             opaque,
             steps,
+            gi,
             witness,
             ..Self::default()
         }))
@@ -776,7 +840,12 @@ impl State {
                 a.records,
                 end,
                 (frame >> 32) as u32,
-                u32::from(verify) | if a.wide { 2 | ((self.steps as u32) << 2) } else { 0 },
+                u32::from(verify)
+                    | if a.wide {
+                        2 | ((self.steps as u32) << 2) | (self.gi << 5)
+                    } else {
+                        0
+                    },
             ],
             buffers,
         })
@@ -923,7 +992,7 @@ impl Recorder {
                 // The low nibble is the byte shift. The other bits describe
                 // the layout of our private output, never the source buffer.
                 let measure = state.witness.is_some();
-                let mode = shift | (u32::from(state.opaque) << 4) | (u32::from(measure) << 5);
+                let mode = shift | (u32::from(state.opaque) << 4) | (u32::from(measure) << 5) | (u32::from(state.gi != 0) << 6);
                 slot.kernels[0].set(list, &slot, [records, mode, frame as u32, (frame >> 32) as u32]);
                 list.SetComputeRootShaderResourceView(2, from);
                 let lanes = if state.opaque { records } else { records.div_ceil(4) };

@@ -93,10 +93,11 @@ uint4 identify(uint id, bool wide) {
     uint number = head >> 22;
     bool tyre = number == 16 || number == 147;
     uint family = head & 7;
-    if (!tyre && (!wide || family != 0 || !baseLayer(number))) return 0;
+    if (!tyre && (!wide || family != 0 || (!baseLayer(number) && !maskedLayer(number)))) return 0;
     if (family == 3 || (head & (4096 | 2048 | 245760 | 512))) return 0;
     if ((head & 256) && (family == 0 || family == 2) && !(asfloat(source.Load(at + 84)) <= 0)) return 0;
     if (tyre) return uint4(number,0,0,0);
+    if (maskedLayer(number)) return (params.y & 64u) ? uint4(0x40000000u | number,0,0,0) : 0;
     if ((source.Load(at + 60) & 0x7ffffffu) != 0) return 0;
     uint base = source.Load(at + 52) & 0x7ffffffu;
     return uint4(0, number, base, source.Load(at + 64));

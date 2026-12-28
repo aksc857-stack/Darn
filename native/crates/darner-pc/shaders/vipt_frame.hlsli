@@ -28,3 +28,10 @@ bool baseLayer(uint id) {
     return id == 36 || id == 51 || id == 64 || id == 97 || id == 98 ||
            id == 220 || id == 274 || id == 321 || id == 325 || id == 359;
 }
+
+// Opaque world surfaces measured in both Native test routes. Their
+// raster albedo includes the material masks and instance tint.
+bool maskedLayer(uint id) {
+    return id == 67 || id == 77 || id == 81 || id == 122 || id == 132 ||
+           id == 203 || id == 236 || id == 278 || id == 293 || id == 331;
+}

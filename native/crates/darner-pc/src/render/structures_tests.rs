@@ -322,8 +322,19 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     // these small patches in order. Alternate between x=2 and x=-2.
     // Only the horizontal end cap has a nonzero cosine with the sun.
     let cap = |x: f32, y, z| shape(z, y, x).map(|[z, y, x]| [x, y, z]);
-    let right = scene(5, &[first, shape(2., -2.078, 5.735), shape(2., 4.525, 1.599), shape(2., 10.630, 4.692)].concat(), 3);
-    let left = scene(6, &[next, shape(-2., -3.178, 1.274), shape(-2., 9.883, 0.695), cap(-2., 3.757, -0.187)].concat(), 7);
+    let right = scene(
+        5,
+        &[first, shape(2., -2.078, 5.735), shape(2., 4.525, 1.599), shape(2., 10.630, 4.692)].concat(),
+        3,
+    );
+    let left = scene(
+        6,
+        &[next, shape(-2., -3.178, 1.274), shape(-2., 9.883, 0.695), cap(-2., 3.757, -0.187)].concat(),
+        7,
+    );
+    let tiny = scene(8, &shape(0.04, 0., 0.).map(|[x, y, z]| [x, y * 0.015, z * 0.015]), 0);
+    let aligned = scene(9, &shape(-0.12, 0., 0.), 2);
+    let behind = scene(10, &shape(-0.2, 0., 0.), 2);
     let third = scene(7, &[first, cap(2., -2.078, 5.735)].concat(), 3);
     let gpu = &s.d.gpu;
     let device = &gpu.device;
@@ -340,10 +351,11 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     let depth = pixel(DXGI_FORMAT_R32_FLOAT, &1f32.to_le_bytes());
     let normal = pixel(rgba, &[255, 0, 0, 255]);
     let face = pixel(rgba, &[0, 255, 15, 128]);
+    let tint = pixel(rgba, &[64, 128, 255, 255]);
     let reads = [
         None,
         Some((&depth, DXGI_FORMAT_R32_FLOAT)),
-        None,
+        Some((&tint, rgba)),
         None,
         Some((&normal, rgba)),
         None,
@@ -381,6 +393,10 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
         constants[..4].copy_from_slice(&[1, 1, 0, 3f32.to_bits()]);
         for i in [5, 7, 10, 11, 12, 16] {
             constants[i] = 1f32.to_bits();
+        }
+        if left == tiny {
+            constants[16] = 0.12f32.to_bits();
+            constants[7] = 0.5f32.to_bits();
         }
         constants[20..].copy_from_slice(&[11, r.pool_end(), 0, mode]);
         // SAFETY: the desk owns both TLAS and the pool through completion.
@@ -454,5 +470,20 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
         assert!((full_path[i] - sun * 0.25 * 0.5f32.powi(8)).abs() < 1e-6);
     }
     assert_eq!(full_path[3], -1.);
+
+    // The projected second hit is inside a different primitive at the
+    // guide depth. No HDR texture is bound. Only reflectance can enter.
+    assert_eq!(trace([tiny, aligned], 38, tag, 1, 0, sun), lit);
+    let masked = 0x40000000 | 77;
+    assert_eq!(trace([tiny, aligned], 6, masked, 1, 0, sun), [0.; 4]);
+    assert_eq!(trace([tiny, behind], 38, masked, 1, 0, sun), [0.; 4]);
+    let colored = trace([tiny, aligned], 38, masked, 1, 0, sun);
+    eprintln!("VIPT masked albedo {colored:?}");
+    assert!(
+        colored
+            .into_iter()
+            .zip([32. / 255., 256. / 255., 0.125, -1.])
+            .all(|(x, y)| (x - y).abs() < 1e-5)
+    );
     s.d.quiet();
 }

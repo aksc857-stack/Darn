@@ -15,6 +15,7 @@ vipt-probe = []
 # DARNER_VIPT_OPAQUE=1 samples verified opaque base textures.
 # With all three enabled, DARNER_VIPT_BOUNCES=1..8 caps the diffuse
 # path including the first hit. Unset or invalid values select one.
+# DARNER_VIPT_GI=materials uses matched raster albedo on later hits.
 vipt = ["vipt-probe"]
 # The bench kit drives the program from outside (src/bench_remote): never in one for players.
 bench-remote = ["darner-input/bench-remote"]

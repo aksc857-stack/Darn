@@ -383,7 +383,7 @@ impl Control {
             turn(list, t, Is::Home, Is::Written);
         }
         let buffers = &sample.buffers[..2];
-        let pixels = if sample.params[3] >> 2 > 1 { secondary::MAX_COMPARE } else { 0 };
+        let pixels = if (sample.params[3] >> 2) & 7 > 1 { secondary::MAX_COMPARE } else { 0 };
         self.resolve.run_with(device, list, words, inputs, &control, buffers, [1 + pixels.div_ceil(64), 1]);
         rays::barrier(list);
         let both: [_; 10] = std::array::from_fn(|i| Some(if i < 5 { result[i] } else { control[i - 5] }));
