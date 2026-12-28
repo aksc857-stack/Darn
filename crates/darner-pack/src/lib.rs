@@ -327,7 +327,7 @@ const PATTERNS: [u64; 55] = [
 /// The program that evens out the shadows' tiles, whose loop has the bound of its array now (the converter's own rule: `emit/tile_balance.rs`).
 const BALANCE: u64 = 0x7b2c_3c1d_b229_8f44;
 
-/// The first look back of the reflections in glass, where a narrow pane keeps its last picture (the converter's own rules: `by_hash/code.rs`).
+/// The first look back of the reflections in glass, where a group with little glass is read whole (the converter's own rules: `by_hash/code.rs`).
 const PANES: u64 = 0x3499_2f2b_65a7_89a5;
 
 /// Three that come out otherwise since a subnormal constant proves nothing about a sum (`emit/bitcode/opt/lean.rs`): found by comparing whole packs.
