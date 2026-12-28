@@ -490,3 +490,15 @@ fn a_small_card_starts_as_the_smaller_console_unless_the_player_chose() {
     assert_eq!(of(None, 0), None);
     assert_eq!(of(Some("series-s"), 24576).as_deref(), Some("series-s"));
 }
+
+#[test]
+fn the_memory_limit_has_a_step_just_below_every_card() {
+    let crate::rows::Does::Now(steps) = crate::rows::ROWS.iter().find(|r| r.key == "card_budget").unwrap().does else { panic!("no steps") };
+    let shown = extra::STARTS.iter().find(|s| s.key == "card_budget").unwrap();
+    assert_eq!(shown.values.iter().map(|v| v.0).collect::<Vec<_>>(), steps, "the menu shows others");
+    let steps: Vec<u32> = steps[1..].iter().map(|s| s.parse().unwrap()).collect();
+    assert!(steps.is_sorted());
+    for (card, below) in [(6, 1), (8, 1), (10, 1), (12, 1), (16, 2), (20, 2), (24, 2)] {
+        assert!(steps.contains(&((card - below) * 1024)), "{card} GB");
+    }
+}

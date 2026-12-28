@@ -38,7 +38,7 @@ const fn nothing(key: &'static str, why: &'static str) -> Row {
 }
 
 pub static ROWS: &[Row] = &[
-    now("card_budget", "DARNER_CARD_BUDGET_MB", &["", "4096", "6144", "8192", "10240", "12288", "16384", "20480"]),
+    now("card_budget", "DARNER_CARD_BUDGET_MB", &["", "4096", "5120", "6144", "7168", "8192", "9216", "10240", "11264", "12288", "14336", "16384", "18432", "20480", "22528"]),
     now("rrb", "DARNER_RRB", &["0", "1"]),
     Row {
         key: "host_cache",
