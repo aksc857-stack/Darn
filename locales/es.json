@@ -201,6 +201,8 @@
         "look.start.building_notice.label": "Aviso de shaders al jugar",
         "look.start.ds_gyro.about": "DualSense y DualShock 4: a pie, mientras mantienes L2, la cámara gira tanto como giras el mando. Por encima del 100 % gira más. Los sticks funcionan como antes. Desactivado por defecto. Se aplica al momento.",
         "look.start.ds_gyro.label": "Apuntar con giroscopio (PlayStation)",
+        "look.start.quiet_behind.about": "SÍ: el juego no suena mientras otra ventana está delante. El juego sigue en marcha. NO: se oye siempre. Cambia al instante. Por defecto: NO.",
+        "look.start.quiet_behind.label": "SILENCIAR EN SEGUNDO PLANO",
         "look.start.f10_key.about": "SÍ: F10 abre este menú, igual que F1. NO: F10 no hace nada en Darner, para los programas que la usan junto al juego. Si F1 a F4 se dejan a los mods, F10 abre el menú de todos modos. Se aplica al instante.",
         "look.start.f10_key.label": "F10 ABRE ESTE MENÚ",
         "look.start.game_keyboard.about": "No: el juego no recibe ninguna tecla, para jugar con mando mientras el teclado se usa para otra cosa. F1 y las teclas de Darner siguen funcionando.",

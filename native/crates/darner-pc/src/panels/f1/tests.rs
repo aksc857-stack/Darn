@@ -465,6 +465,12 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     extra::set(state().as_mut().unwrap(), switch, 0);
     base::begin::rows(&file);
     assert!(ours());
+    // The sound of a game that is not in front.
+    let quiet = extra::start("quiet_behind").unwrap();
+    assert!(base::ready::not_ready(state().as_ref().unwrap(), look::Item::Start(quiet)).is_none());
+    extra::set(state().as_mut().unwrap(), quiet, 1);
+    assert!(menus().contains("quiet_behind = 1"), "{}", menus());
+    extra::set(state().as_mut().unwrap(), quiet, 0);
     // And F10 alone.
     let switch = extra::start("f10_key").unwrap();
     let opens = || crate::panels::F10_OPENS.load(std::sync::atomic::Ordering::Relaxed);

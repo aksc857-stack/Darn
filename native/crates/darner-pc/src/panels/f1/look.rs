@@ -333,7 +333,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.power", &["+keep_awake", "+pause_idle", "+record_side", "+cores", "+fast_sim"]),
             ("look.section.achievements", &["+achievements", "+pause_entries"]),
             ("look.section.screenshots", &["+screenshot_folder"]),
-            ("look.section.sound", &["+dsp_gain"]),
+            ("look.section.sound", &["+quiet_behind", "+dsp_gain"]),
         ],
     ),
     (
@@ -2533,6 +2533,11 @@ fn left_button_down() -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     // SAFETY: a plain key-state query.
     our_window().is_some() && unsafe { GetAsyncKeyState(0x01) } < 0
+}
+
+/// Whether the game is silent while another window is in front.
+pub(super) fn quiet_behind(on: bool) {
+    darner_sound::quiet_behind(on, || our_window().is_some(), super::base::folders::home().map(|home| home.join("quiet-outputs.txt")));
 }
 
 /// One of our windows in front, if one is.

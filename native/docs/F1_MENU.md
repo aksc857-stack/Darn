@@ -418,6 +418,7 @@ and for the RTX 20 and 30 `mods.rs`, which loads the other maker's file only whe
 
 | Row | Setting key | Native program |
 | --- | --- | --- |
+| MUTE IN THE BACKGROUND | menu `quiet_behind` | works (at once): `darner-sound/src/quiet.rs`, by Windows' volume mixer; the outputs that are quiet stand in `quiet-outputs.txt` in Darner's folder until they are heard again, also over a crash |
 | WORLD SPEAKER VOLUME | menu `dsp_gain` | works |
 
 ## Stats panel (F3)
