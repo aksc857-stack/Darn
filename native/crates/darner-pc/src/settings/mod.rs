@@ -473,6 +473,7 @@ fn tell_ours(what: Ours, value: Option<f64>) {
         Ours::SpeakerVolume => darner_sound::set_echo(value.unwrap_or(1.0) as f32),
         Ours::PreloadWorkers => crate::render::set_compile_threads(value.unwrap_or(0.0) as u32),
         Ours::Stretch => crate::render::canvas::set_stretch(value == Some(1.0)),
+        Ours::SteadyLight => crate::render::renewed::ask(value == Some(1.0)),
         Ours::PauseBars => crate::render::canvas::set_pause_bars(value != Some(0.0)),
         Ours::CutsceneBars => {
             // (Before the engine is there its code is not known yet: `install` asks again.)

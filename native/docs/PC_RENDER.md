@@ -361,6 +361,24 @@ their slots show the new one from then on, so whoever still reads it finds the s
 of it, it lies on the card again at that frame's end, and it stays there twice as long each time. The log's line of the textures says how many lie beside the
 card, how many went and came back, and how many were written too late: by a list that still had the one before, whose bytes are lost. That was never seen.
 
+### Steady indirect light
+
+One of the renewed programs the player can turn on: `steady_light` (F1 > Lighting, "Steady indirect light", off by default, at the next start; on NVIDIA's cards under Windows alone). It is the temporal
+resolve of the indirect light (`34fb51b8a0312e82`) with the rules of `shaders/replace/gi_steady.hlsli`, after Beer: at least eight frames of history
+where the reprojection holds, a fill from like neighbours where there is next to none, and where the view rests a long memory of 96 frames that is
+given up when the light changes. While the view moves over a surface at rest, the matte light alone keeps up to 64 frames. A change
+counts only if the like pixels up to 48 away share it, and the history is then brought to the new brightness, not started again: beside a lamp single patches change by chance.
+A pixel without a whole history in a moving view starts from a light within 1.3 times that of the like pixels further off. Where the like
+pixels of a 5 x 5 differ much, their mean is taken for the pixel's own light, but on leaves: beside a lamp each
+pixel's is chance. Leaves have the rules of "Leaves at night" here too; what is not leaves does not take light from nearby, for a road just uncovered by a car
+would take the shade beside it. Off, the pack's own program runs. Two forms of it are kept, as of the others: with its views at registers for NVIDIA's cards, and
+from the lists alone. The history's four bits of length now also hold the hold's run of
+failing frames; within `shaders/replace` only the resolve itself reads them.
+The glossy light of rough surfaces has rules of its own there: the title takes it for each pixel from one probe by chance and keeps few frames of it, which
+left dots on far ceilings beside lit windows and made them change as a whole while the view moved. The mean of like neighbours stands in where they
+differ, and a whole history is blended over 32 frames, at rest or not, whatever the new light does: beside a lamp a jump is chance. For the same reason the
+matte light of a surface too small to ask 48 pixels away does not start over. The price: a real change takes about a second there.
+
 ## The files' textures
 
 `files.rs` (the books), `files_card.rs` (memory, textures, the queue that copies), `files_tiles.rs` (how a texture lies in its bytes).

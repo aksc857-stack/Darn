@@ -283,6 +283,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             "look.section.image",
             &[
                 "+light_estimate",
+                "+steady_light",
                 "+shadow_lift",
                 "exposure",
                 "color_temperature",

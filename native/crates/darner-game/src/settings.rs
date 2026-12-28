@@ -158,6 +158,8 @@ pub enum Ours {
     AspectRatio,
     /// The title makes so much larger a picture than the window is for, each way.
     Supersampling,
+    /// The indirect light's temporal resolve with the steady and hold rules: 0 off, 1 on.
+    SteadyLight,
     /// The picture fills the window whatever its shape is.
     Stretch,
     /// Black beside the menus that stop the game, on a picture wider than they are.
@@ -276,7 +278,7 @@ impl Ours {
             Ours::PreloadWorkers => "auto",
             Ours::ScreenshotFolder => "darner",
             Ours::SpeakerVolume => "100%",
-            Ours::Pace | Ours::PauseIdle | Ours::RecordSide | Ours::SkipIntro | Ours::SkipStart | Ours::Supersampling | Ours::Stretch => "off",
+            Ours::Pace | Ours::PauseIdle | Ours::RecordSide | Ours::SkipIntro | Ours::SkipStart | Ours::Supersampling | Ours::SteadyLight | Ours::Stretch => "off",
         }
     }
 }
@@ -1715,6 +1717,15 @@ pub const SETTINGS: &[Setting] = &[
         &[c("off", 0.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)],
         When::Start("the title makes its window and back buffers at this size once, at start"),
         Some("DARNER_SUPERSAMPLING"),
+    ),
+    ours(
+        "steady_light",
+        "Steady indirect light",
+        "Keeps the indirect light in dark places from flickering while the view rests: it is averaged over more frames.",
+        Ours::SteadyLight,
+        SWITCH,
+        When::Start("its program is made before the game begins"),
+        None,
     ),
     ours(
         "stretch",
