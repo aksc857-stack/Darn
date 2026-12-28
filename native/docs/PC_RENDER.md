@@ -1149,6 +1149,7 @@ was lost, so the log can still name them then.
 | `DARNER_WATER_FILTER=1` | what water mirrors is gathered from its rays (`smooth/water.rs`) |
 | `DARNER_WHAT_LIMITS_FPS=1` | the panel that says what limits the frames (F2) is there from the start |
 | `DARNER_PC_RENDER_DRAIN=<programs>[:n]` | mesh draws of these programs (16 digits each, commas between them, or `all`) go one after another, or `n` at once: for a card that hangs in a long run of them (`drain.rs`) |
+| `DARNER_PC_RENDER_RAW_KEEPS=screen,earlier,bright` | with raw reflections: which of these stay as the engine has them, one or more, to find where a fault comes from: rays of screen space, earlier frames, and samples as they are, without our work on how bright they are (`rr/filters.rs`, `rr/energy.rs`) |
 | `DARNER_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more. It does not stop the driver's own threads: on an RTX 2070 Super they worked as much as before (`driver.rs`) |
 | `DARNER_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |
 | `DARNER_PC_RENDER_GROUPS=1` | the log says how many groups the particles and the sorted rays of reflections ask for ("Too many groups") |

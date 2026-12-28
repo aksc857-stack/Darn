@@ -42,6 +42,38 @@ struct Placed {
 
 static PLACED: OnceLock<Placed> = OnceLock::new();
 
+/// What the engine keeps of its own though the reflections are raw, to find which of them a fault in the picture comes from
+/// (`DARNER_PC_RENDER_RAW_KEEPS=screen,earlier,bright`): rays of screen space, earlier frames, and samples as they are, without [`energy`]'s work.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Keeps {
+    screen: bool,
+    earlier: bool,
+    pub(super) bright: bool,
+}
+
+impl Keeps {
+    fn read(said: &str) -> Keeps {
+        let has = |name: &str| said.split(',').any(|word| word.trim().eq_ignore_ascii_case(name));
+        Keeps { screen: has("screen"), earlier: has("earlier"), bright: has("bright") }
+    }
+
+    /// Whether an instruction of the engine's stays as it is.
+    fn has(self, p: &CodePatch) -> bool {
+        self.screen && p.name == "reflections: none of screen space" || self.earlier && p.name == "reflections: nothing of earlier frames"
+    }
+}
+
+pub(super) fn keeps() -> Keeps {
+    static KEEPS: OnceLock<Keeps> = OnceLock::new();
+    *KEEPS.get_or_init(|| {
+        let keeps = Keeps::read(&std::env::var("DARNER_PC_RENDER_RAW_KEEPS").unwrap_or_default());
+        if keeps != Keeps::default() {
+            tracing::info!("Ray Reconstruction: raw reflections for a test, the engine keeps: {keeps:?}");
+        }
+        keeps
+    })
+}
+
 pub(super) fn now() -> u8 {
     NOW.load(Relaxed)
 }
@@ -123,7 +155,7 @@ pub(in crate::render) unsafe fn off(base: usize) {
     NOW.store(STAY, Relaxed);
     let Some(build) = darner_game::identify(crate::title::BUILD) else { return };
     // SAFETY: by contract.
-    if let Some(placed) = unsafe { place(base, build) } {
+    if let Some(placed) = unsafe { place(base, build, keeps()) } {
         placed.values.iter().for_each(|v| v.set(true));
         NOW.store(OFF, Relaxed);
         if placed.all {
@@ -133,7 +165,7 @@ pub(in crate::render) unsafe fn off(base: usize) {
     }
 }
 
-unsafe fn place(base: usize, build: &KnownBuild) -> Option<Placed> {
+unsafe fn place(base: usize, build: &KnownBuild, keeps: Keeps) -> Option<Placed> {
     let mut placed = Placed { values: Vec::new(), swaps: Vec::new(), all: true };
     for v in build.denoiser_filters {
         // SAFETY: the caller's.
@@ -156,7 +188,7 @@ unsafe fn place(base: usize, build: &KnownBuild) -> Option<Placed> {
         }
         done.is_ok()
     };
-    let swaps: Vec<_> = build.raw_reflections.iter().filter(|p| one(p)).map(|p| (base + p.rva, p.expect, p.write)).collect();
+    let swaps: Vec<_> = build.raw_reflections.iter().filter(|p| !keeps.has(p) && one(p)).map(|p| (base + p.rva, p.expect, p.write)).collect();
     build.full_reflections.iter().for_each(|p| _ = one(p));
     placed.swaps = swaps;
     Some(placed)
@@ -256,13 +288,13 @@ mod tests {
         let last = places().last().unwrap();
         write(last.rva, &vec![0xCC; last.expect.len()]);
         // SAFETY: nothing of it runs.
-        assert!(unsafe { place(base, build) }.is_none());
+        assert!(unsafe { place(base, build, Keeps::default()) }.is_none());
         write(last.rva, last.expect);
         assert!(places().all(|p| read(p.rva, p.expect.len()) == p.expect));
         assert!(build.raw_reflections.iter().all(|p| read(p.rva, p.expect.len()) == p.expect));
 
         // SAFETY: as above.
-        let placed = unsafe { place(base, build) }.unwrap();
+        let placed = unsafe { place(base, build, Keeps::default()) }.unwrap();
         assert!(placed.all && placed.values.len() == build.denoiser_filters.len() && placed.swaps.len() == build.raw_reflections.len());
         assert!(build.raw_reflections.iter().chain(build.full_reflections).all(|p| read(p.rva, p.write.len()) == p.write));
         for (v, at) in placed.values.iter().zip(build.denoiser_filters) {
@@ -276,6 +308,33 @@ mod tests {
             unsafe { darner_loader::swap(*at, raw, engine) }.unwrap();
         }
         assert!(build.raw_reflections.iter().all(|p| read(p.rva, p.expect.len()) == p.expect));
+
+        // For a test one of them stays the engine's, and the rest is as raw as before.
+        for (said, name) in [("screen", "reflections: none of screen space"), ("earlier", "reflections: nothing of earlier frames")] {
+            for v in placed_of(build) {
+                write(v.0, v.1);
+            }
+            // SAFETY: as above.
+            let placed = unsafe { place(base, build, Keeps::read(said)) }.unwrap();
+            assert!(placed.all && placed.swaps.len() + 1 == build.raw_reflections.len(), "{said}");
+            for p in build.raw_reflections {
+                assert_eq!(read(p.rva, p.expect.len()), if p.name == name { p.expect } else { p.write }, "{said}: {}", p.name);
+            }
+        }
+    }
+
+    /// Every place of the engine's as it comes.
+    fn placed_of(build: &'static KnownBuild) -> Vec<(usize, &'static [u8])> {
+        let values = build.denoiser_filters.iter().flat_map(|v| v.places).map(|p| (p.rva, p.expect));
+        values.chain(build.raw_reflections.iter().chain(build.full_reflections).map(|p| (p.rva, p.expect))).collect()
+    }
+
+    #[test]
+    fn what_the_engine_keeps_for_a_test_is_read() {
+        assert_eq!(Keeps::read(""), Keeps::default());
+        assert_eq!(Keeps::read("all"), Keeps::default());
+        assert_eq!(Keeps::read(" Screen , bright"), Keeps { screen: true, earlier: false, bright: true });
+        assert_eq!(Keeps::read("earlier"), Keeps { earlier: true, ..Keeps::default() });
     }
 
     #[test]
