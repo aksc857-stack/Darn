@@ -567,6 +567,21 @@ pub(super) fn zip_logs(s: &mut State) {
     say(s, t(if started.is_ok() { "look.zip_logs.zipping" } else { "look.zip_logs.failed" }));
 }
 
+pub(super) fn bug_bundle(s: &mut State) {
+    if crate::bug_bundle::take() {
+        say(s, t("look.bug_bundle.collecting"));
+    }
+}
+
+pub(crate) fn menu_says(note: &str) {
+    if let Some(s) = super::state().as_mut()
+        && super::menu_open()
+    {
+        say(s, note);
+        super::look::show(s);
+    }
+}
+
 /// A note the zip thread left, for the next showing.
 pub(super) fn take_zip_note() -> Option<&'static str> {
     ZIP_DONE.lock().unwrap_or_else(|e| e.into_inner()).take().map(t)

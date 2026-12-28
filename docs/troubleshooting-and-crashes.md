@@ -199,6 +199,18 @@ If your issue isn't solved above, bundle your logs. The zip masks common Windows
 
 **What the zip holds:** every `*.log` and `*.txt` in the Darner folder's `logs\` (and in a `logs\` beside or above `darner.exe`, if there is one), `controls.ini`, `truekeys.ini` with TrueKeys' own logs of the last two runs (`truekeys-run<N>.log`, written only with `log = on` in it), each title's `crashes.log`, `settings.ini`, `menu_style.ini` (F1's other rows) and `trainer.ini` (the trainer's switches and keys), and the text files beside the compiled pipelines (`static-samplers.txt`, `quad-pipelines.txt`, `drawn-pipelines.txt`, under `cache/pipelines/` in the zip). Compiled pipelines, saves and Aftermath dumps are not included.
 
+### A picture defect: the bug bundle
+
+Stand where the defect shows and press **Ctrl+F12** (or **F1 > Folders > Bug bundle for a picture defect**). A note says where the zip was written: `darner-bug-bundle-<date>.zip`, in the same folder as the log zip. Plain **F12** still takes a screenshot. The zip stays on your PC until you attach it yourself.
+
+- `summary.txt`: version, card, driver, resolution, the picture settings, camera, place, clock, weather, whether Ray Reconstruction and frame generation are on, what was left out and why.
+- `picture.png`: the finished picture, without Darner's menu and notes. With DLSS or FSR frame generation it is also without the game's interface.
+- `upscaler/`: what DLSS or FSR was given for that frame (`color`, `depth`, `motion`) and what it made (`output`), as raw rows in `.bin` with a `.json` that says size and format. They are missing with the game's own upscaler.
+- `scene.txt`: a scene that goes back to the spot. Set `DARNER_SCENE` to its path.
+- `logs/` and the settings files: what the log zip takes, with your account name and computer name masked.
+
+The zip is at most 160 MiB. When the pictures do not fit, the upscaler's are left out first. Saves are never included.
+
 ### What the first lines of `play.log` say
 
 Each run starts its log with which darner it is and what it runs on, so a report can be read without asking:

@@ -332,6 +332,10 @@ file in it open, as a virus scanner has new ones for a moment: each step waits u
 went. The game's own settings are in no such zip. **Logs**: the
 logs, `settings.ini`, `crashes.log` and `bindings.ini` in a new zip in Darner's `logs`, without the player's name in paths.
 
+**Bug bundle** (`src/bug_bundle.rs`): Ctrl+F12 or the row under Folders writes `darner-bug-bundle-<date>.zip` beside the log zip: the picture, the upscaler's
+inputs and output of the same frame (`render/bundle.rs`), a summary, a scene that goes back to the spot, and what the log zip takes, with the account and
+computer name masked. A thread of its own waits for the card and writes it; the game does not wait. At most 160 MiB; the upscaler's textures go first.
+
 What would replace or delete something says so and does nothing until it is called again with a yes.
 
 ## The end

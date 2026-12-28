@@ -265,6 +265,7 @@ impl Submission {
                             super::listing::ran(open.name, which);
                             super::neural::ran(open.name);
                             super::generate::ran(open.name);
+                            super::bundle::HERE.ran(open.name);
                             labels::went("run", which, open.name, 0);
                             g.group.push(Some(list));
                             g.ran.push((open.number, open.marks));

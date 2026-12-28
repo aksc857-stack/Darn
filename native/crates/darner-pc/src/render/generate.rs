@@ -249,11 +249,11 @@ fn allowed(count: u32, who: Generator, number: u32, answers: &[Result<u32, Strin
 /// The engine's camera: its matrix (rows right, up, back and place), how near and far it sees, the angle from top to bottom in degrees, and width by
 /// height.
 #[derive(Clone, Copy, Debug)]
-struct Camera {
-    matrix: [[f32; 4]; 4],
+pub(super) struct Camera {
+    pub(super) matrix: [[f32; 4]; 4],
     near: f32,
     far: f32,
-    degrees: f32,
+    pub(super) degrees: f32,
     aspect: f32,
 }
 
@@ -267,7 +267,7 @@ pub(super) fn camera_is(base: usize, hooks: &Hooks) {
 }
 
 /// The camera of the frame this thread of the engine's records: the one its upscaler's description is made of, picked as the engine picks it.
-fn camera() -> Option<Camera> {
+pub(super) fn camera() -> Option<Camera> {
     let (v, base) = VIEWPORTS.get()?;
     let block = crate::engine::thread_block();
     if block == 0 {

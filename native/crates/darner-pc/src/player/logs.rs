@@ -152,7 +152,7 @@ fn redact_profile(input: &str, profile: &str) -> String {
 }
 
 /// The user's profile folder as Windows gives it (`USERPROFILE`), read once.
-fn own_profile() -> Option<&'static str> {
+pub(crate) fn own_profile() -> Option<&'static str> {
     static PROFILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     PROFILE
         .get_or_init(|| std::env::var("USERPROFILE").ok().filter(|p| !p.trim().is_empty()))
@@ -162,11 +162,35 @@ fn own_profile() -> Option<&'static str> {
 /// Every redaction of a text entry: the user's own profile folder by its
 /// exact path ([`redact_profile`]), then profile folders by where they
 /// lie ([`sanitize_text`]).
-fn redact(input: &str, profile: Option<&str>) -> String {
+pub(crate) fn redact(input: &str, profile: Option<&str>) -> String {
     match profile {
         Some(profile) => sanitize_text(&redact_profile(input, profile)),
         None => sanitize_text(input),
     }
+}
+
+pub(crate) fn mask_names(input: &str, names: &[(&str, &str)]) -> String {
+    const SHORTEST: usize = 3;
+    let long_enough = names.iter().filter(|(name, _)| name.chars().count() >= SHORTEST);
+    long_enough.fold(input.to_owned(), |text, &(name, mask)| mask_word(&text, name, mask))
+}
+
+fn mask_word(input: &str, word: &str, mask: &str) -> String {
+    let in_a_word = |c: char| c.is_alphanumeric();
+    let mut masked = String::with_capacity(input.len());
+    let mut copied = 0;
+    for (start, _) in input.char_indices() {
+        if start < copied || input[..start].ends_with(in_a_word) {
+            continue;
+        }
+        if let Some(end) = component_end(&input[start..], word).map(|len| start + len).filter(|&end| !input[end..].starts_with(in_a_word)) {
+            masked.push_str(&input[copied..start]);
+            masked.push_str(mask);
+            copied = end;
+        }
+    }
+    masked.push_str(&input[copied..]);
+    masked
 }
 
 /// The text of a log or settings file whatever its encoding: UTF-16 by its
@@ -209,7 +233,7 @@ fn is_log_text(path: &Path) -> bool {
 }
 
 /// Writes them into a new file `<name>.zip` in `folder`, or one with a number behind the name: none that is there is written over.
-fn write_new(folder: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+pub(crate) fn write_new(folder: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     fs::create_dir_all(folder)?;
     for n in 1u32.. {
         let to = folder.join(if n == 1 { format!("{name}.zip") } else { format!("{name}-{n}.zip") });
@@ -237,6 +261,14 @@ pub fn keys(home: &Path) -> Vec<(String, PathBuf)> {
 
 /// Zips what is in the folders of logs (`logs`: each with its name in the zip) and `files` (the same). Where the zip is.
 pub fn collect(logs: &[(&str, PathBuf)], files: &[(&str, PathBuf)], to: &Path, stamp: &str, when: (u16, u16)) -> io::Result<PathBuf> {
+    let entries = entries(logs, files);
+    if entries.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "there are no logs yet"));
+    }
+    write_new(to, &format!("darner-logs-{stamp}"), &zip::write_packed(&entries, when, 9)?)
+}
+
+pub(crate) fn entries(logs: &[(&str, PathBuf)], files: &[(&str, PathBuf)]) -> Vec<zip::Entry> {
     let (mut entries, mut seen) = (Vec::new(), Vec::new());
     for (name, folder) in logs {
         let is = fs::canonicalize(folder).unwrap_or_else(|_| folder.clone());
@@ -254,10 +286,7 @@ pub fn collect(logs: &[(&str, PathBuf)], files: &[(&str, PathBuf)], to: &Path, s
     for (name, path) in files {
         add_text_file(&mut entries, (*name).to_owned(), path);
     }
-    if entries.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "there are no logs yet"));
-    }
-    write_new(to, &format!("darner-logs-{stamp}"), &zip::write_packed(&entries, when, 9)?)
+    entries
 }
 
 #[cfg(test)]
@@ -282,6 +311,15 @@ mod tests {
         let read = zip::read(&fs::read(first).unwrap()).unwrap();
         assert_eq!(read, [("logs/play.log".to_owned(), br"in C:\Users\<user>\x".to_vec()), ("settings.ini".to_owned(), b"hdr = on".to_vec())]);
         fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn a_name_is_masked_where_it_is_a_word_of_its_own() {
+        let names = [("DESK-7", "<computer>"), ("Ana", "<user>"), ("Jo", "<user>")];
+        let masked = mask_names("ana@desk-7: ANA's run, banana Anas DESK-70 Jo", &names);
+        assert_eq!(masked, "<user>@<computer>: <user>'s run, banana Anas DESK-70 Jo");
+        assert_eq!(mask_names("", &names), "");
+        assert_eq!(mask_names("x", &[("", "<user>")]), "x");
     }
 
     #[test]

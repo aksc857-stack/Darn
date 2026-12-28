@@ -33,6 +33,7 @@ mod camera;
 mod go;
 mod hold;
 mod natives;
+pub(crate) mod replay;
 mod world;
 
 use std::path::{Path, PathBuf};
@@ -476,7 +477,7 @@ impl Scene {
                             tracing::info!("scene: clock set to {h:02}:{m:02}, reads {nh:02}:{nm:02}, {}", stamp(frame));
                         }
                         Step::Weather(name) => {
-                            world.set_weather(joaat(&name));
+                            world.set_weather(replay::weather_number(&name));
                             tracing::info!("scene: weather {name}, {}", stamp(frame));
                         }
                         Step::Wait(ms) => self.doing = Doing::Wait { until_ms: now + ms },

@@ -103,7 +103,7 @@ Key bindings are not context-sensitive: if one key is on several actions, every 
 ---
 
 ### 13. How do I report a bug?
-Use **F1 > Zip logs for a bug report** (on the bar under the list; or `darner.exe zip-logs`). It zips the newest logs and settings with your user name taken out and shows the zip in File Explorer. Check it, then attach it to an issue at [git.gtahub.st/TrustNo1/Darner/issues](https://git.gtahub.st/TrustNo1/Darner/issues) or post it on the Darner Fluxer server.
+Use **F1 > Zip logs for a bug report** (on the bar under the list; or `darner.exe zip-logs`). It zips the newest logs and settings with your user name taken out and shows the zip in File Explorer. Check it, then attach it to an issue at [git.gtahub.st/TrustNo1/Darner/issues](https://git.gtahub.st/TrustNo1/Darner/issues) or post it on the Darner Fluxer server. For a picture defect, press **Ctrl+F12** where it shows and attach the bug bundle instead: it has the picture and the logs ([what is in it](troubleshooting-and-crashes.md#a-picture-defect-the-bug-bundle)).
 
 ---
 

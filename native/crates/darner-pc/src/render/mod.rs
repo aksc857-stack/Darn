@@ -24,6 +24,7 @@ mod alike;
 pub mod bindings;
 mod broken;
 pub(crate) mod buffers;
+pub(crate) mod bundle;
 mod cached;
 mod carry;
 pub(crate) mod canvas;

@@ -128,6 +128,133 @@ fn near(a: [i32; 3], b: [i32; 3], by: i32) -> bool {
 }
 
 #[test]
+fn a_present_with_a_bundle_armed_does_not_wait_for_the_card() {
+    use std::time::{Duration, Instant};
+    let Some(gpu) = Gpu::get() else { return };
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(Never), hidden, |_| Vec::new()).unwrap();
+    let bundle: &'static Bundle = Box::leak(Box::new(Bundle::new()));
+    lock(&screen.0).bundle = bundle;
+    let scene = 0x100usize;
+    let picture = |x: u32, y: u32| 0xff00_0000 | x * 15 | y * 30 << 8 | (x ^ y) * 9 << 16;
+    let held = texture(&gpu, &textures, scene, [16, 8], 28, picture);
+    let show = |planes: &[Plane]| unsafe { screen.show(planes.len() as u32, planes.as_ptr()) };
+    show(&[plane(&scene, 0)]);
+    bundle.arm();
+    let mut upscaling = bundle.upscaling(&gpu.device, [16, 8], [16, 8]).unwrap();
+    gpu.run(|list| unsafe { upscaling.copy(list, &[("color", &held.resource)]) });
+    upscaling.recorded(1, false, Box::new(|| true));
+    bundle.ran(1);
+
+    let gate: ID3D12Fence = unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe { gpu.queue.Wait(&gate, 1) }.unwrap();
+    let (opened, shut) = std::sync::mpsc::channel::<()>();
+    let opener = gate.clone();
+    let watchdog = std::thread::spawn(move || {
+        let _ = shut.recv_timeout(Duration::from_secs(4));
+        unsafe { opener.Signal(1) }.unwrap();
+    });
+    let signals = lock(&screen.0).air.n;
+    let began = Instant::now();
+    show(&[plane(&scene, 0)]);
+    let took = began.elapsed();
+    let (after, settled) = (lock(&screen.0).air.n, bundle.settled());
+    opened.send(()).unwrap();
+    watchdog.join().unwrap();
+    assert!(took < Duration::from_secs(2), "the present took {took:?}: it waited for the card");
+    assert_eq!(after, signals + 1, "nothing is signalled but the present's own list");
+    assert!(!settled, "the card has not come to the picture");
+
+    let began = Instant::now();
+    while !bundle.settled() {
+        assert!(began.elapsed() < Duration::from_secs(5));
+        std::thread::yield_now();
+    }
+    let gathered = bundle.gather();
+    let taken = gathered.picture.expect("a picture");
+    let want: Vec<u8> = (0..8).flat_map(|y| (0..16).flat_map(move |x| picture(x, y).to_le_bytes()[..3].to_vec())).collect();
+    assert!(matches!(&taken.pixels, bundle::Pixels::Eight(rgb) if *rgb == want), "{:?}", gathered.notes);
+    assert!(taken.interface);
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+#[test]
+fn a_bundle_s_picture_has_no_panels_of_ours_and_the_window_still_does() {
+    let Some(gpu) = Gpu::get() else { return };
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let every = Every::default();
+    let whole = |size: [u32; 2]| vec![Arc::new(Pane { at: [0, 0], size, texels: vec![0xffff_ffff; (size[0] * size[1]) as usize] })];
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(every.clone()), hidden, whole).unwrap();
+    let bundle: &'static Bundle = Box::leak(Box::new(Bundle::new()));
+    lock(&screen.0).bundle = bundle;
+    let scene = 0x100usize;
+    let _held = texture(&gpu, &textures, scene, [16, 8], 28, |_, _| 0xff00_0000);
+    let show = |planes: &[Plane]| unsafe { screen.show(planes.len() as u32, planes.as_ptr()) };
+    bundle.arm();
+    for _ in 0..12 {
+        show(&[plane(&scene, 0)]);
+    }
+    assert!(bundle.settled());
+    let taken = bundle.gather().picture.expect("a picture");
+    assert!(matches!(&taken.pixels, bundle::Pixels::Eight(rgb) if rgb.iter().all(|&c| c == 0)));
+    assert!(lock(&every.0).iter().all(|shot| at(shot, 3, 3) == 0xffff_ffff));
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+#[test]
+fn a_bundle_takes_the_picture_a_generator_is_given_and_the_generator_goes_on() {
+    use super::super::{fsr, generate};
+    if std::env::var("HUSTLER_DLSSG").as_deref() != Ok("fsr") {
+        return;
+    }
+    const SIZE: [u32; 2] = [1280, 720];
+    let gpu = Gpu::get().unwrap();
+    fsr::install(&gpu.device);
+    generate::ask_generator(Some(2));
+    generate::ask(1);
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(Never), hidden, |_| Vec::new()).unwrap();
+    let bundle: &'static Bundle = Box::leak(Box::new(Bundle::new()));
+    lock(&screen.0).bundle = bundle;
+    let make = |object: usize, format, flags| textures.of(object, &[3, 0, 0, 0, SIZE[0], 0, SIZE[1], 1 | 1 << 16, format, 1, 0, 0, flags, 0]).unwrap();
+    let scene = 0x100usize;
+    let held = make(scene, 24, 5);
+    let (depth, vectors) = (make(0x300, 40, 2), make(0x400, 34, 5));
+    let show = |planes: &[Plane]| unsafe { screen.show(planes.len() as u32, planes.as_ptr()) };
+    for n in 0..30u64 {
+        if n == 10 {
+            bundle.arm();
+            let mut upscaling = bundle.upscaling(&gpu.device, SIZE, SIZE).unwrap();
+            gpu.run(|list| unsafe { upscaling.copy(list, &[("color", &held.resource)]) });
+            upscaling.recorded(1, false, Box::new(|| true));
+            bundle.ran(1);
+        }
+        let mut inputs = None;
+        gpu.run(|l| inputs = generate::copied(l, &depth, &vectors, generate::tests::SAID_LARGE));
+        let mut inputs = inputs.unwrap_or_else(|| panic!("{:?}", generate::wanted()));
+        inputs.view = Some(generate::tests::view_at(n as f32 * 0.1));
+        generate::recorded(1 << 40 | n, inputs);
+        generate::ran(1 << 40 | n);
+        show(&[plane(&scene, 0)]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(bundle.settled());
+    let gathered = bundle.gather();
+    let taken = gathered.picture.expect("a picture");
+    assert_eq!((taken.size, taken.interface), (SIZE, false), "{:?}", gathered.notes);
+    let s = lock(&screen.0);
+    assert_eq!((s.shown, s.generated.made()), (30, 29), "{:?}", s.whys);
+    assert!(s.whys.is_empty(), "{:?}", s.whys);
+    drop(s);
+    generate::ask(0);
+    show(&[plane(&scene, 0)]);
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+#[test]
 fn the_window_shows_the_picture_and_the_interface_over_it() {
     let Some(gpu) = Gpu::get() else { return };
     let textures = Arc::new(Textures::new(&gpu.device).unwrap());

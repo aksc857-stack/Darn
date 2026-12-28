@@ -6,7 +6,7 @@ pub(crate) mod awards;
 mod awards_glyphs;
 pub(crate) mod building;
 mod f1;
-pub(crate) use f1::{benchmark_goes_on, set_by_rows};
+pub(crate) use f1::{benchmark_goes_on, menu_says, picture_settings, set_by_rows};
 pub(crate) use f1::base::folders::home as darner_folder;
 pub(crate) use f1::base::rig::{on_wine, windows_build};
 mod figures;
@@ -26,13 +26,13 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use darner_input::{Asked, mnk, pad};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, VK_CONTROL};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, HTCLIENT, IDC_ARROW, LoadCursorW, SetCursor, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_SETCURSOR, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
-use crate::{render, rows, screenshot, settings};
+use crate::{bug_bundle, render, rows, screenshot, settings};
 use crate::achievements::page::{self as awards_page, Go};
 use figures::Figures;
 use load::Load;
@@ -212,6 +212,8 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
         return open();
     }
     let again = lparam & STILL_DOWN != 0;
+    let ctrl = || unsafe { GetKeyState(VK_CONTROL.into()) } < 0;
+    let bundle = bundle_chord(wparam, ctrl, again);
     let key = |down| tell(Event::Key { vk: which(wparam, lparam), down });
     // (While the menu waits for a key, any may be it.)
     let ours = !mnk::capturing_rebind();
@@ -239,6 +241,12 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             if !again {
                 FIGURES.store(overlay::shown_or_not(FIGURES.load(Relaxed)), Relaxed);
                 tell(Event::Changed);
+            }
+            true
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN if ours && bundle.is_some() => {
+            if bundle == Some(Chord::Pressed) {
+                bug_bundle::take();
             }
             true
         }
@@ -275,6 +283,17 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
         }
         _ => false,
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum Chord {
+    Pressed,
+    Held,
+}
+
+fn bundle_chord(vk: usize, ctrl: impl FnOnce() -> bool, again: bool) -> Option<Chord> {
+    const F12: usize = 0x7B;
+    (vk == F12 && ctrl()).then_some(if again { Chord::Held } else { Chord::Pressed })
 }
 
 /// Words the player's input method has finished, for the box that takes text.
@@ -631,6 +650,16 @@ mod tests {
         assert!([0x70, 0x79].iter().all(|&key| !message(WM_KEYDOWN, key, 0)) && !open());
         asked(Asked::Menu);
         assert!(!open());
+    }
+
+    #[test]
+    fn ctrl_f12_makes_a_bundle_once_and_f12_alone_stays_the_screenshot() {
+        const F12: usize = 0x7B;
+        assert_eq!(bundle_chord(F12, || true, false), Some(Chord::Pressed));
+        assert_eq!(bundle_chord(F12, || true, true), Some(Chord::Held), "held: still ours, and nothing more is made");
+        assert_eq!(bundle_chord(F12, || false, false), None);
+        assert!(screenshot::is_key(F12));
+        assert_eq!(bundle_chord(0x70, || true, false), None);
     }
 
     #[test]

@@ -19,6 +19,7 @@ Started as Native (the default), the keyboard and mouse are played with **TrueKe
 - While captured, a sampled short button/trigger press remains available to the next current pad reading for up to 100 ms. This does not change key bindings, extend mouse movement or generate repeated presses.
 - **Capture and release:** Click inside the game window to capture. With Darner’s native mouse aim, returning focus can also restore capture. Press **F1** (or **F10**) or **Alt+Tab** to release; closing the menu captures again. **F6** toggles capture by hand in any layout, and so does **F9** in the Darner layout (with mouse and keyboard on, F9 then no longer cycles the performance panel). **[** and **]** adjust sensitivity while captured.
 - **F5** switches keyboard driving off and back on for the moment: at the wheel the keys act as on foot (for vehicle seats where the game expects on-foot controls).
+- **F12** takes a screenshot (or the key `controls.ini` names for it). **Ctrl+F12** writes a bug bundle for a picture defect: see [Troubleshooting](troubleshooting-and-crashes.md#a-picture-defect-the-bug-bundle).
 
 ### Darner layout
 
