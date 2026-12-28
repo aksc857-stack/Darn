@@ -25,10 +25,12 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::Interface;
 
+use super::back::Back;
 use super::clock;
 use super::files::word;
 use super::labels;
 use super::mapper::Mapper;
+use super::needed::Names;
 use super::objects;
 use super::recorder::{Lists, Open};
 use super::slow::{self, On};
@@ -160,6 +162,10 @@ struct Going {
     ran: Vec<(usize, Vec<u64>)>,
     notes: Vec<(u64, u32)>,
     signalled: u64,
+    /// What of the lists is looked at again when the card is through ([`Needed::over`](super::needed::Needed::over)).
+    looks: Vec<Names>,
+    /// How far the rows for the processor have to be for what went out so far ([`Back`]).
+    back: u64,
 }
 
 /// What happens when a queue has come to signal `n`.
@@ -170,6 +176,9 @@ struct Landing {
     notes: Vec<(u64, u32)>,
     word: Arc<Word>,
     value: u64,
+    looks: Vec<Names>,
+    /// As [`Going::back`]: nobody hears of the batch before.
+    back: u64,
 }
 
 /// One of the card's queues.
@@ -214,6 +223,7 @@ pub(crate) struct Submission {
     more: (Mutex<bool>, Condvar),
     cards: [Card; QUEUES],
     signals: Signals,
+    back: Back,
     pub(crate) counts: Counts,
 }
 
@@ -239,6 +249,7 @@ impl Submission {
             ready: Default::default(),
             more: Default::default(),
             signals: Signals::new(device)?,
+            back: Back::new(device)?,
             counts: Counts::default(),
         })
     }
@@ -254,7 +265,19 @@ impl Submission {
         let mut g = lock(&card.going);
         for order in orders {
             match order {
-                Order::Run(open) => {
+                Order::Run(mut open) => {
+                    let (rows, straight): (Vec<_>, Vec<_>) = std::mem::take(&mut open.back).into_iter().partition(|r| r.room.is_some());
+                    // (Rooms are filled on the graphics queue alone, so what fills them is in front of this list there, and the wait comes to an end. A
+                    // compute queue does not wait: a list that fills a room may itself wait for a word that queue says later, and both would stand still.)
+                    if card.kind == 0
+                        && let Some(n) = self.back.older(&straight)
+                    {
+                        self.flush(which, &mut g);
+                        // SAFETY: a fence whose signal is on its way.
+                        if let Err(e) = unsafe { card.queue.Wait(&self.back.done, n) } {
+                            tracing::warn!("PC renderer: a list does not wait for older rows: {e}");
+                        }
+                    }
                     let kind = {
                         let pair = &mut lock(&self.pairs)[open.number];
                         pair.sent = true;
@@ -268,7 +291,16 @@ impl Submission {
                             labels::went("run", which, open.name, 0);
                             g.group.push(Some(list));
                             g.ran.push((open.number, open.marks));
+                            // SAFETY: the engine's constants of draws; it gives them back when the card is through.
+                            if unsafe { self.mapper.goes(&open.needs) } {
+                                g.looks.push(open.needs);
+                            }
                             self.counts.ran[which].fetch_add(1, Relaxed);
+                            if !rows.is_empty() {
+                                self.flush(which, &mut g);
+                                // (If that fails the device is gone, and the next call says it.)
+                                g.back = self.back.goes(&card.queue, rows, |own| self.mapper.before(own)).unwrap_or(g.back);
+                            }
                         }
                         _ => self.lost(open, &self.counts.wrong),
                     }
@@ -281,7 +313,7 @@ impl Submission {
                 Order::Write { address, value } => {
                     self.flush(which, &mut g);
                     labels::went("writes", which, address, value);
-                    self.signals.write(&card.queue, address, value);
+                    self.signals.write(&card.queue, address, value, g.back);
                 }
                 Order::Note { address, value } => g.notes.push((address, value)),
             }
@@ -321,8 +353,8 @@ impl Submission {
         g.signalled += 1;
         let n = g.signalled;
         labels::went("ends", which, word.address(), value);
-        let (ran, notes) = (std::mem::take(&mut g.ran), std::mem::take(&mut g.notes));
-        lock(&card.landing).push_back(Landing { n, ran, notes, word: word.clone(), value });
+        let (ran, notes, looks) = (std::mem::take(&mut g.ran), std::mem::take(&mut g.notes), std::mem::take(&mut g.looks));
+        lock(&card.landing).push_back(Landing { n, ran, notes, word: word.clone(), value, looks, back: g.back });
         self.counts.signals.fetch_add(1, Relaxed);
         // SAFETY: the queue's own fence. (If it fails the device is gone, and the next call says it.)
         let _ = unsafe { card.queue.Signal(&card.done, n) };
@@ -360,17 +392,20 @@ impl Submission {
             // Before any list goes back and is begun anew: what the runtime kept is read as it stood when the card stopped.
             super::crash::told(&self.device);
         }
+        let back = self.back.land();
         // (Behind that: a batch that is through finds the words it wrote in memory before its own is.)
-        self.signals.look();
+        self.signals.look(back);
         for (card, &done) in self.cards.iter().zip(&done) {
             loop {
                 let l = {
                     let mut landing = lock(&card.landing);
-                    if landing.front().is_none_or(|l| l.n > done) {
+                    if landing.front().is_none_or(|l| l.n > done || l.back > back) {
                         break;
                     }
                     landing.pop_front().expect("just seen")
                 };
+                // SAFETY: as they went; nobody has heard yet that they are free.
+                l.looks.iter().for_each(|names| unsafe { self.mapper.over(names) });
                 for (pair, marks) in &l.ran {
                     clock::landed(card.kind, *pair, marks);
                     super::work::landed(card.kind, *pair);
@@ -396,9 +431,12 @@ impl Submission {
     pub(crate) fn work(&self) {
         // SAFETY: this thread's own. (The engine's threads wait for what it writes.)
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-        let fences: [Option<ID3D12Fence>; QUEUES] = std::array::from_fn(|which| Some(self.cards[which].done.clone()));
+        let fences: [Option<ID3D12Fence>; QUEUES + 1] = std::array::from_fn(|which| Some(self.cards.get(which).map_or(&self.back.done, |c| &c.done).clone()));
         let mut gone = false;
         loop {
+            // (Asked before: rows that come over meanwhile set the event at once.)
+            // SAFETY: a plain query.
+            let back = unsafe { self.back.done.GetCompletedValue() };
             let done = self.land();
             if done.contains(&u64::MAX) {
                 if !std::mem::replace(&mut gone, true) {
@@ -407,13 +445,13 @@ impl Submission {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
-            let next = done.map(|d| d + 1);
+            let next: [u64; QUEUES + 1] = std::array::from_fn(|which| done.get(which).map_or(back.wrapping_add(1), |d| d + 1));
             // SAFETY: fences and an event that live as long as `self`; as many values as fences. (It is set at once if one is there by now.)
             let asked = unsafe {
                 self.device.SetEventOnMultipleFenceCompletion(
                     fences.as_ptr(),
                     next.as_ptr(),
-                    QUEUES as u32,
+                    next.len() as u32,
                     D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY,
                     self.signals.wake.0,
                 )
@@ -551,7 +589,7 @@ impl Lists for Submission {
         if let Some(number) = number {
             let p = &mut lock(&self.pairs)[number];
             (p.begun, p.since) = (true, Instant::now());
-            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new() });
+            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), back: Vec::new(), needs: Vec::new() });
         }
         let kind_of = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE][kind];
         // SAFETY: plain creations.
@@ -562,7 +600,7 @@ impl Lists for Submission {
         };
         let mut pairs = lock(&self.pairs);
         pairs.push(Pair { allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now() });
-        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new() })
+        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new(), back: Vec::new(), needs: Vec::new() })
     }
 
     fn send(&self, open: Open, token: usize) {
@@ -629,6 +667,8 @@ struct Late {
     fence: ID3D12Fence,
     /// The card writes it: the memory follows the fence. Else a queue waits for one that nobody was seen to write: the fence follows the memory.
     by_card: bool,
+    /// How far the rows have to be before the memory says it ([`Going::back`]).
+    back: u64,
 }
 
 /// The words the engine's queues wait for each other with, by address.
@@ -690,12 +730,12 @@ impl Signals {
         Some((s.fence.clone(), s.followed))
     }
 
-    fn write(&self, queue: &ID3D12CommandQueue, address: u64, value: u64) {
+    fn write(&self, queue: &ID3D12CommandQueue, address: u64, value: u64, back: u64) {
         self.writes.fetch_add(1, Relaxed);
         let Some((fence, _)) = self.fence(address, Some(value)) else { return };
         // SAFETY: a fence that lives as long as `self`.
         let _ = unsafe { queue.Signal(&fence, value) };
-        self.is_late(Late { address, value, fence, by_card: true });
+        self.is_late(Late { address, value, fence, by_card: true, back });
     }
 
     fn wait(&self, queue: &ID3D12CommandQueue, address: u64, value: u64) {
@@ -709,7 +749,7 @@ impl Signals {
         // (One that was set once and for all is waited for again and again.)
         if !followed && !there {
             self.strange.fetch_add(1, Relaxed);
-            self.is_late(Late { address, value, fence, by_card: false });
+            self.is_late(Late { address, value, fence, by_card: false, back: 0 });
         }
     }
 
@@ -737,14 +777,14 @@ impl Signals {
     }
 
     /// Lets memory and fences say the same.
-    fn look(&self) {
+    fn look(&self, back: u64) {
         if !self.any_late() {
             return;
         }
         let mut late = lock(&self.late);
         late.retain(|l| {
             // SAFETY: a plain query.
-            if l.by_card && unsafe { l.fence.GetCompletedValue() } < l.value {
+            if l.by_card && (l.back > back || unsafe { l.fence.GetCompletedValue() } < l.value) {
                 return true;
             }
             let Some(now) = word(l.address) else {

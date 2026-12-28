@@ -102,6 +102,48 @@ fn lists_the_card_is_through_with_are_begun_anew_ahead() {
     b.quiet();
 }
 
+/// Rows for the title's processor go over the bus by a queue of their own: the queue that made them goes on, and nobody hears of its batch, nor finds
+/// the words it wrote, before they are there.
+#[test]
+fn a_batch_is_over_when_its_rows_are_there() {
+    let Some(b) = Bench::new() else { return };
+    b.put(&[7, 0, 0, 0]);
+    let (first, second) = (Arc::new(Word::default()), Arc::new(Word::default()));
+    let said = AtomicU64::new(0);
+    let rooms = crate::render::back::Rooms::default();
+    let room = rooms.take(&b.gpu.device, 100, false).expect("a room");
+    b.gpu.write_buffer(&room.buffer, 0, &[9u32, 8].map(u32::to_le_bytes).concat());
+    // The queue for rows is held up.
+    // SAFETY: a plain creation, and a wait for it.
+    let gate: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    // SAFETY: as above.
+    unsafe { b.s.back.hold(&gate) };
+    let Order::Run(mut open) = b.copy(false, 0, 1) else { unreachable!() };
+    open.back.push(crate::render::back::Row { room: Some(room), from: 4, to: b.places.clone(), at: 8, bytes: 4 });
+    b.s.go(0, vec![Order::Run(open), Order::Write { address: said.as_ptr() as u64, value: 5 }]);
+    b.s.signal(0, &first, 1);
+    b.s.go(0, vec![b.copy(false, 0, 3)]);
+    b.s.signal(0, &second, 1);
+    // SAFETY: a plain query.
+    b.until("the graphics queue goes on", || unsafe { b.s.cards[0].done.GetCompletedValue() } == 2);
+    b.s.land();
+    assert_eq!((first.now(), second.now(), said.load(Relaxed)), (0, 0, 0));
+    assert!(rooms.take(&b.gpu.device, 100, false).is_some_and(|r| r.buffer != rooms.first()), "its room is in use");
+    // SAFETY: our own fence.
+    unsafe { gate.Signal(1) }.unwrap();
+    b.until("the rows", || first.now() == 1 && second.now() == 1);
+    assert_eq!((said.load(Relaxed), b.has(4)), (5, vec![7, 7, 8, 7]));
+    assert!(rooms.take(&b.gpu.device, 100, false).is_some_and(|r| r.buffer == rooms.first()), "and free again");
+    assert_eq!(rooms.there(), (2, 2 << 20));
+    // On a full card none is made, but what is there and large enough serves on.
+    let held = rooms.take(&b.gpu.device, 100, true).expect("one that is there");
+    assert!(rooms.take(&b.gpu.device, 2 << 20, true).is_none());
+    assert_eq!(rooms.there(), (1, 1 << 20));
+    drop(held);
+    assert!(rooms.take(&b.gpu.device, 100, true).is_some() && rooms.take(&b.gpu.device, 2 << 20, false).is_some());
+    b.quiet();
+}
+
 /// For a game that stands still: also while somebody has a queue, and nobody is waited for.
 #[test]
 fn how_far_the_card_has_come_can_be_said() {
@@ -414,5 +456,68 @@ fn a_thread_follows_the_queues() {
         assert_eq!(word.load(Relaxed), n, "a batch is through before a word it wrote is in memory");
     }
     println!("{:.0} us for a batch there and back", began.elapsed().as_micros() as f64 / 200.0);
+    b.quiet();
+}
+
+/// A list that copies rows straight to a place, for want of a room, waits for older ones that are still on their way there: they would come last.
+#[test]
+fn newer_rows_are_not_overtaken_by_older_ones() {
+    use crate::render::back::{Rooms, Row};
+    let Some(b) = Bench::new() else { return };
+    b.put(&[7, 0, 0, 0]);
+    let room = Rooms::default().take(&b.gpu.device, 100, false).expect("a room");
+    b.gpu.write_buffer(&room.buffer, 0, &[9u32, 8].map(u32::to_le_bytes).concat());
+    // SAFETY: a plain creation, and a wait for it.
+    let gate: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    // SAFETY: as above.
+    unsafe { b.s.back.hold(&gate) };
+    let with = |order, row| {
+        let Order::Run(mut open) = order else { unreachable!() };
+        open.back.push(row);
+        Order::Run(open)
+    };
+    let to = |room, place: u64| Row { room, from: 4, to: b.places.clone(), at: 4 * place, bytes: 4 };
+    let done = Arc::new(Word::default());
+    b.s.go(0, vec![with(b.copy(false, 0, 1), to(Some(room), 2))]);
+    b.s.signal(0, &done, 1);
+    // One for another place needs no wait, one for this place does.
+    b.s.go(0, vec![with(b.copy(false, 0, 3), to(None, 3))]);
+    b.s.signal(0, &done, 2);
+    b.s.go(0, vec![with(b.copy(false, 0, 2), to(None, 2))]);
+    b.s.signal(0, &done, 3);
+    // SAFETY: a plain query.
+    let through = || unsafe { b.s.cards[0].done.GetCompletedValue() };
+    b.until("the graphics queue goes on", || through() >= 2);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(through(), 2, "the last list waits");
+    // SAFETY: as above.
+    unsafe { gate.Signal(1) }.unwrap();
+    b.until("everything", || done.now() == 3);
+    assert_eq!(b.has(4), [7; 4]);
+    b.quiet();
+}
+
+/// A list of a compute queue does not wait for rows of the graphics queue, which may itself wait for what the compute queue says behind that list.
+#[test]
+fn rows_do_not_hold_up_what_they_wait_for() {
+    use crate::render::back::{Rooms, Row};
+    let Some(b) = Bench::new() else { return };
+    b.put(&[7, 0, 0, 0]);
+    let room = Rooms::default().take(&b.gpu.device, 100, false).expect("a room");
+    b.gpu.write_buffer(&room.buffer, 0, &[9u32, 8].map(u32::to_le_bytes).concat());
+    let with = |order, room| {
+        let Order::Run(mut open) = order else { unreachable!() };
+        open.back.push(Row { room, from: 4, to: b.places.clone(), at: 8, bytes: 4 });
+        Order::Run(open)
+    };
+    let said = AtomicU64::new(0);
+    let address = said.as_ptr() as u64;
+    let done = [0; 2].map(|_| Arc::new(Word::default()));
+    b.s.go(0, vec![Order::Wait { address, value: 1 }, with(b.copy(false, 0, 1), Some(room))]);
+    b.s.signal(0, &done[0], 1);
+    b.s.go(1, vec![with(b.copy(true, 0, 3), None), Order::Write { address, value: 1 }]);
+    b.s.signal(1, &done[1], 1);
+    b.until("both queues", || done.iter().all(|d| d.now() == 1));
+    assert_eq!(b.has(4), [7, 7, 8, 7]);
     b.quiet();
 }

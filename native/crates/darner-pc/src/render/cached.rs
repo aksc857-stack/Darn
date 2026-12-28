@@ -10,6 +10,9 @@
 //! are both, and a stretch goes to the card when the engine says that it is done. The rule is the engine's own; nothing is watched, compared
 //! or guessed.
 //!
+//! Where the processor cannot write the card's memory at all, what it writes there is a third copy in ordinary memory, and a queue brings the
+//! card what is new in it before the lists that may read it run ([`Area`]).
+//!
 //! The engine forgets one thing, which nobody sees on the console because the caches are small there and what is in them reaches the memory
 //! soon enough: the record of a draw that no batch takes ([`super::hooks`], `draw_described`). We say that for it.
 //! `DARNER_PC_RENDER_CACHED_CHECK=1` looks for more of that kind, in the frame heaps at each of their turns and in all of it now and then.
@@ -24,10 +27,12 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::SeqCst};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use windows_sys::Win32::System::Memory::{GetWriteWatch, ResetWriteWatch};
+
+use super::carry::Area;
 
 /// `WRITE_WATCH_FLAG_RESET` from `winbase.h`.
 const WRITE_WATCH_FLAG_RESET: u32 = 0x01;
@@ -78,15 +83,11 @@ impl LastingShadow {
     }
 }
 
-/// `DARNER_CACHED_LASTING_DIFF`: `0` off (default: to compare took longer than to send, by its contributor's own measurement), `1` skip clean lines,
-/// `2` count dirty bytes while still writing all lines.
-pub(super) fn lasting_diff_mode() -> u8 {
-    static MODE: OnceLock<u8> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("DARNER_CACHED_LASTING_DIFF").ok().as_deref().map(str::trim) {
-        Some("1") => 1,
-        Some("2") => 2,
-        _ => 0,
-    })
+/// `DARNER_CACHED_LASTING_DIFF`: `0` off, `1` skip clean lines, `2` count dirty bytes while still writing all lines. By itself off, as to compare took longer
+/// than to send by its contributor's own measurement, but where a queue has to bring the lines to the card ([`Area`]): there only what is new should cross.
+pub(super) fn lasting_diff_mode() -> Option<u8> {
+    static MODE: OnceLock<Option<u8>> = OnceLock::new();
+    *MODE.get_or_init(|| std::env::var("DARNER_CACHED_LASTING_DIFF").ok()?.trim().parse().ok().filter(|mode| *mode <= 2))
 }
 
 /// `DARNER_CACHED_LASTING_WATCH`: on by default (`0` turns it off). Uses `MEM_WRITE_WATCH` on the ordinary half of the frames' data so
@@ -150,6 +151,8 @@ pub(crate) struct Cached {
     watch_dirty: AtomicU64,
     watch_pages: AtomicU64,
     watch_full: AtomicU64,
+    /// Where the card's copy is not what the processor writes, but gets it from there: who is told of it.
+    area: Option<Arc<Area>>,
     /// With `DARNER_PC_RENDER_CACHED_CHECK=1`.
     watch: Option<Watch>,
 }
@@ -187,16 +190,16 @@ impl Cached {
     /// # Safety
     /// Both are `len` bytes of nought, mapped for as long as this lives, and lie alike within a [`LINE`].
     #[allow(dead_code)]
-    pub(crate) unsafe fn new(own: usize, card: usize, len: usize) -> Cached {
+    pub(crate) unsafe fn new(own: usize, card: usize, len: usize, area: Option<Arc<Area>>) -> Cached {
         // SAFETY: caller's contract.
-        unsafe { Self::new_with_watch(own, card, len, false) }
+        unsafe { Self::new_with_watch(own, card, len, false, area) }
     }
 
     /// As [`Self::new`], with `write_watch = true` when `[own, own + len)` was allocated with `MEM_WRITE_WATCH`.
     ///
     /// # Safety
     /// As [`Self::new`]. If `write_watch` is true, `[own, own + len)` must belong to a `MEM_WRITE_WATCH` `VirtualAlloc` region.
-    pub(crate) unsafe fn new_with_watch(own: usize, card: usize, len: usize, write_watch: bool) -> Cached {
+    pub(crate) unsafe fn new_with_watch(own: usize, card: usize, len: usize, write_watch: bool, area: Option<Arc<Area>>) -> Cached {
         debug_assert_eq!(own % LINE, card % LINE);
         let none = || AtomicU64::new(0);
         let sent = Box::new(std::array::from_fn(|_| PaddedU64(AtomicU64::new(0))));
@@ -225,6 +228,7 @@ impl Cached {
             watch_dirty: none(),
             watch_pages: none(),
             watch_full: none(),
+            area,
             watch: checked().then(|| Watch::new(len)),
         }
     }
@@ -272,7 +276,8 @@ impl Cached {
             unsafe { self.written_back_whole(at, bytes) };
             return;
         }
-        let mode = lasting_diff_mode();
+        // (Where a queue brings the lines to the card, only what is new should cross.)
+        let mode = lasting_diff_mode().unwrap_or(self.area.is_some().into());
         if mode != 0 {
             // SAFETY: caller's contract.
             unsafe { self.written_back_lasting_with(at, bytes, mode == 1) };
@@ -457,7 +462,7 @@ impl Cached {
                 let ver = before >> 24;
                 let can_skip = skip_clean && idle && sh.synced[rel] == ver;
                 // SAFETY: disjoint valid slices within `self.own`, `self.card`, and `sh.bytes`.
-                let changed = unsafe { diff_copy_wc(own_p, card_p, shadow_p, len, can_skip, false) };
+                let changed = unsafe { self.diff_copy(from, own_p, card_p, shadow_p, len, can_skip) };
                 if !can_skip || changed != 0 {
                     // Flush WC stores before re-checking `pieces[b]`.
                     // SAFETY: every x86-64 processor has `_mm_mfence`.
@@ -483,6 +488,46 @@ impl Cached {
         self.lasting_dirty.fetch_add(dirty_total as u64, Relaxed);
         self.lasting_full.fetch_add(full_blocks, Relaxed);
         self.said(written_total, Some(began));
+    }
+
+    /// [`diff_copy_wc`] for `len` bytes at `off`; who brings them on to the card is told of the lines that were written, and no others.
+    ///
+    /// # Safety
+    /// As there.
+    unsafe fn diff_copy(&self, off: usize, from: *const u8, to: *mut u8, shadow: *mut u8, len: usize, skip_clean: bool) -> usize {
+        /// What is compared at once before it is looked at line by line.
+        const MANY: usize = 1024;
+        let Some(area) = &self.area else {
+            // SAFETY: the caller's.
+            return unsafe { diff_copy_wc(from, to, shadow, len, skip_clean, false) };
+        };
+        if !skip_clean {
+            // SAFETY: the caller's.
+            let changed = unsafe { diff_copy_wc(from, to, shadow, len, false, false) };
+            area.lines.mark(off, len);
+            return changed;
+        }
+        let mut changed = 0;
+        for at in (0..len).step_by(MANY) {
+            let n = MANY.min(len - at);
+            // SAFETY: inside; the rest is the caller's.
+            if unsafe { std::slice::from_raw_parts(from.add(at), n) == std::slice::from_raw_parts(shadow.add(at), n) } {
+                continue;
+            }
+            // (Lines as the area has them, whatever the stretch begins with.)
+            let mut line = at;
+            while line < at + n {
+                let bytes = (LINE - (off + line) % LINE).min(at + n - line);
+                // SAFETY: as above.
+                let new = unsafe { diff_copy_wc(from.add(line), to.add(line), shadow.add(line), bytes, true, false) };
+                if new != 0 {
+                    area.lines.mark(off + line, bytes);
+                    changed += new;
+                }
+                line += bytes;
+            }
+        }
+        changed
     }
 
     /// `copy` copies some bytes at a place in here.
@@ -521,6 +566,9 @@ impl Cached {
         let from = (self.own + off) as *const u8;
         // SAFETY: the caller's.
         unsafe { send(from, (self.card + off) as *mut u8, n) };
+        if let Some(area) = &self.area {
+            area.lines.mark(off, n);
+        }
         if let Some(w) = &self.watch {
             // SAFETY: as above.
             unsafe { std::ptr::copy_nonoverlapping(from, w.shadow().as_mut_ptr().add(off), n) };
@@ -533,6 +581,10 @@ impl Cached {
         let from = (self.own + off) as *const u8;
         // SAFETY: the caller's.
         unsafe { send_wc_nofence(from, (self.card + off) as *mut u8, n) };
+        // (Such a change of a bit has what was streamed before it in memory first, too.)
+        if let Some(area) = &self.area {
+            area.lines.mark(off, n);
+        }
         if let Some(w) = &self.watch {
             // SAFETY: as above.
             unsafe { std::ptr::copy_nonoverlapping(from, w.shadow().as_mut_ptr().add(off), n) };
@@ -898,7 +950,7 @@ mod tests {
         // The memory in here begins a line into the test's and ends a line before its end.
         let (from, len) = (at + LINE, own.0.len() - 2 * LINE);
         // SAFETY: the test's memory, which outlives it.
-        let mut c = unsafe { Cached::new(from, card.0.as_mut_ptr() as usize + LINE, len) };
+        let mut c = unsafe { Cached::new(from, card.0.as_mut_ptr() as usize + LINE, len, None) };
         c.watch = Some(Watch::new(len));
         let mut must = vec![0u8; own.0.len()];
         // Within a line, over the edge of one, whole ones, many with a piece at both ends, and nothing.
@@ -948,7 +1000,7 @@ mod tests {
         let line = |v: &[u64]| (v.as_ptr() as usize).next_multiple_of(LINE);
         let (from, to) = (line(&own), line(&card));
         // SAFETY: the test's memory, which outlives it.
-        let c = unsafe { Cached::new(from, to, LEN) };
+        let c = unsafe { Cached::new(from, to, LEN, None) };
         let words = |at: usize| (0..LEN / 4).map(move |i| unsafe { ((at + 4 * i) as *const u32).read_volatile() });
         let word = |off: usize, value: u32| unsafe { ((from + off) as *mut u32).write_volatile(value) };
         let blocks = Mutex::new(Vec::new());
@@ -1004,7 +1056,7 @@ mod tests {
     fn sharded_sent_sums_across_threads() {
         let (own, mut card) = (Box::new(Memory([0x11; 1 << 14])), Box::new(Memory([0; 1 << 14])));
         // SAFETY: aligned disjoint test buffers.
-        let c = std::sync::Arc::new(unsafe { Cached::new(own.0.as_ptr() as usize, card.0.as_mut_ptr() as usize, 1 << 14) });
+        let c = std::sync::Arc::new(unsafe { Cached::new(own.0.as_ptr() as usize, card.0.as_mut_ptr() as usize, 1 << 14, None) });
         let base = own.0.as_ptr() as usize;
         let handles: Vec<_> = (0..4)
             .map(|t| {
@@ -1062,7 +1114,7 @@ mod tests {
         let line = |v: &[u64]| (v.as_ptr() as usize).next_multiple_of(LINE);
         let (from, to) = (line(&own), line(&card));
         // SAFETY: the test's memory, which outlives it.
-        let c = unsafe { Cached::new(from, to, LEN) };
+        let c = unsafe { Cached::new(from, to, LEN, None) };
         for round in 0..40u32 {
             let working = AtomicUsize::new(THREADS);
             std::thread::scope(|s| {
@@ -1106,7 +1158,7 @@ mod tests {
         }
         card_slice(&mut card).fill(0xee);
         // SAFETY: aligned disjoint test buffers.
-        let c = unsafe { Cached::new(from, to, LEN) };
+        let c = unsafe { Cached::new(from, to, LEN, None) };
         // First call: all 3 blocks unsynced -> full sync copies everything.
         unsafe { c.written_back_lasting_with(from, LEN, true) };
         assert_eq!(card_slice(&mut card), own_slice(&mut own));
@@ -1155,7 +1207,7 @@ mod tests {
         let card_buf = vec![0x99u8; LEN + LINE];
         let card = (card_buf.as_ptr() as usize).next_multiple_of(LINE);
         // SAFETY: `own` is `MEM_WRITE_WATCH`, `card` is aligned and outlives `c`.
-        let c = unsafe { Cached::new_with_watch(own, card, LEN, true) };
+        let c = unsafe { Cached::new_with_watch(own, card, LEN, true, None) };
         assert!(c.write_watch_active());
 
         // Unaligned subrange inside `[own, own + LEN)`: starts 128 B into page 2, spans 20 pages + 256 B across a 64 KiB BLOCK edge.
@@ -1206,7 +1258,7 @@ mod tests {
         let card_buf = vec![0u8; LEN + LINE];
         let card = (card_buf.as_ptr() as usize).next_multiple_of(LINE);
         // SAFETY: `own` is `MEM_WRITE_WATCH`, `card` is aligned and outlives `c`.
-        let c = unsafe { Cached::new_with_watch(own, card, LEN, true) };
+        let c = unsafe { Cached::new_with_watch(own, card, LEN, true, None) };
         unsafe { c.written_back_lasting_watch(own, LEN) };
 
         // Dirty page 0 (block 0) and page 16 (block 1).
@@ -1249,7 +1301,7 @@ mod tests {
         let card_buf = vec![0u64; LEN / 8 + 8];
         let card = (card_buf.as_ptr() as usize).next_multiple_of(LINE);
         // SAFETY: `own` is `MEM_WRITE_WATCH`, `card` is aligned and outlives `c`.
-        let c = unsafe { Cached::new_with_watch(own, card, LEN, true) };
+        let c = unsafe { Cached::new_with_watch(own, card, LEN, true, None) };
         for round in 0..40u32 {
             let working = AtomicUsize::new(THREADS);
             std::thread::scope(|s| {

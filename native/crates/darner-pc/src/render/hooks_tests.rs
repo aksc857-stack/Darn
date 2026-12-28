@@ -249,6 +249,15 @@ fn what_never_comes_true_is_waited_for_no_longer_than_that() {
 }
 
 #[test]
+fn the_heap_only_the_card_writes_is_where_the_engines_table_has_it() {
+    use crate::render::engine::rva;
+    let heaps = darner_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.heap_events).expect("the build's table").frame_heaps;
+    assert_eq!(heaps.cards, [rva::CARDS_HEAP]);
+    assert_eq!((heaps.buffers, heaps.buffer_stride, heaps.buffer_slots), (rva::FRAME_HEAPS_PLACES, 24, 3));
+    assert_eq!((heaps.sizes, heaps.base), (rva::FRAME_HEAPS_BYTES, rva::FRAME_HEAPS_AT));
+}
+
+#[test]
 fn only_the_byte_of_a_yes_or_no_counts() {
     use crate::render::hooks::yes;
     assert!(yes(1) && yes(0xffff_ff01) && !yes(0) && !yes(0x1234_5600));
