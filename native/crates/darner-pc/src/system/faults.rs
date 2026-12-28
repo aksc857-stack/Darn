@@ -92,6 +92,10 @@ fn read(xml: &str) -> Option<Fault> {
     } else {
         xml.split("<Data>").skip(1).filter_map(|d| d.split("</Data>").next()).map(str::trim).find(|d| !d.is_empty() && !d.starts_with('\\')).unwrap_or("").to_owned()
     };
+    // (That a program asked Windows to look for the screens again is no fault, and comes with every start of some.)
+    if writer == "Display" && matches!(id, 4106 | 4107) {
+        return None;
+    }
     Some(Fault { when: when.split('.').next().unwrap_or(when).to_owned() + "Z", writer, id, says })
 }
 
@@ -146,6 +150,8 @@ mod tests {
         let other = NVIDIAS.replace('\'', "\"").replace("Graphics SM Warp Exception on (GPC 4, TPC 3, SM 0): MMU Fault", "");
         assert_eq!(read(&other).map(|f| (f.id, f.says)), Some((13, String::new())));
         assert_eq!(read("<Event/>"), None);
+        let display = |id: &str| NVIDIAS.replace("nvlddmkm", "Display").replace(">13<", &format!(">{id}<"));
+        assert_eq!([read(&display("4107")).is_none(), read(&display("4101")).is_none()], [true, false]);
         assert_eq!(read(""), None);
     }
 
