@@ -335,6 +335,10 @@ fn start(args: Vec<std::ffi::OsString>) -> Result<()> {
         unsafe { std::env::set_var(darner_core::i18n::LANGUAGE, lang) };
     }
     darner_core::logging::init();
+    #[cfg(windows)]
+    if matches!(play_log, Some(Ok(_))) {
+        play_log::say_where_it_crashes();
+    }
     match &play_log {
         Some(Ok(log)) => println!("log            {}", log.display()),
         Some(Err(why)) => println!("log            no play log: {why}"),
