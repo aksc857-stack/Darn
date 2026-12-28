@@ -702,13 +702,13 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
         trans = saturate(trans) * 0.45f;
     }
 
-    // BUG-17(b): Under Arch 2A (`active_denoising_layer_count = 1`), Plane-1 delta splitting is off.
-    // Leaving `minRough = 0.0f` on chrome wrote `u_RRNormalsAndRoughness.w == 0.000` (disabling DLSS-RR
-    // spatial filtering so 1-spp shadowed-reflection zeros froze into jagged black blocks!), skipped
-    // Vertex-1 NEE on bare metals, and broke ReSTIR-Both/PT (`CollectGBufferSurface` non-delta check).
-    // Clamping ALL opaque primary surfaces to `>= 0.045f` keeps mirror-crisp ~2.5 deg chrome while
-    // keeping DLSS-RR, NEE, ReSTIR, and virtual `SpecularMvec` 100% active!
-    float minRough = 0.045f;
+    // BUG-17(a) + BUG-17(b) + BUG-21: Upstream `BxDF.hlsli` has `kMinRoughness = 0.04f`.
+    // Preserve true sharp mirror reflections (`0.004f`) on polished mirrors & chrome (`rawRough < 0.04f
+    // && metal > 0.70f`, e.g. `ch1-sarc0010` bathroom oval mirror & `car-palms` chrome rocker panel
+    // reflecting 1 cm pebbled asphalt!) while keeping rougher surfaces at `>= 0.045f` and handling
+    // curved-bevel DLSS-RR denoising in `V2Stage3OpaqueOut.hlsl`!
+    bool isSharpMirrorMetal = (rawRough < 0.04f && metal > 0.70f);
+    float minRough = isSharpMirrorMetal ? 0.004f : 0.045f;
     m.normalW = n;
     m.diffuse = baseAlb;
     m.specularF0 = saturate(effF0);
@@ -1270,10 +1270,12 @@ inline void RageDecodeSecondarySurface(
     bool hasVcol0 = false;
     float2 uvLayer1 = float2(0.0f, 0.0f);
     bool hasUvLayer1 = false;
-    float terrainBlendW = 0.0f;
+    float4 layerBlendRGBA = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float2 layerBlendRG = float2(0.0f, 0.0f);
+    uint layeredKind = hasSidecar ? ((sidecar.shaderTypeFlags >> 21u) & 7u) : 0u;
 
     bool wantSmoothN = wantDetail && hasTriVerts;
-    bool wantTex = (heapLim > 1024u && (diffSlot >= 16u && diffSlot < heapLim || schemaKind == 2u)) || hasStudioPed || isVehShader;
+    bool wantTex = (heapLim > 1024u && (diffSlot >= 16u && diffSlot < heapLim || schemaKind == 2u || layeredKind != 0u)) || hasStudioPed || isVehShader;
 
     if (wantSmoothN || wantTex)
     {
@@ -1293,10 +1295,11 @@ inline void RageDecodeSecondarySurface(
             }
             if (isVehShader)
                 hasVcol0 = RageLoadVtxColor0Word(vbSlot, vbShift, v0, vcol0Word);
-            if (schemaKind == 2u)
+            if (schemaKind == 2u || (layeredKind >= 1u && layeredKind <= 6u))
             {
                 hasUvLayer1 = RageComputeUV1(vbSlot, vbShift, v0, v1, v2, bary, uvLayer1);
-                RageLoadTerrainBlendWeight(vbSlot, vbShift, v0, v1, v2, bary, terrainBlendW);
+                RageLoadLayerBlendRGBA(vbSlot, vbShift, v0, v1, v2, bary, layerBlendRGBA);
+                layerBlendRG = layerBlendRGBA.rg;
             }
             if (wantTex && RageComputeUVTri(routeBase, vbSlot, vbShift, v0, v1, v2, bary, uv, uv0, uv1, uv2))
             {
@@ -1464,11 +1467,13 @@ inline void RageDecodeSecondarySurface(
     if (outSampledTex && hasVtxTint && !resolvedVehGpu)
         mat.diffuse = saturate(mat.diffuse * vtxTint);
 
-    // BUG-17(a): Exact retail `b01e713adfd1b66a` (`terrain_lod_2lyr_*`, `schema_kind == 2`) 2-layer
-    // terrain/asphalt decode via `t_RageMatHeap[R[+0x40] + 0..28]`:
+    // BUG-17(a): Exact retail `b01e713adfd1b66a` (`terrain_lod_2lyr_*`, `schema_kind == 2`, `layeredKind == 0`)
+    // 2-layer terrain decode via `t_RageMatHeap[R[+0x40] + 0..28]`:
     //   +0=L0 PRM (UV0), +4=L0 Diffuse (UV0), +20=L1 PRM (UV1), +28=L1 Diffuse (UV1)
     // blended by barycentric-interpolated `vb[+48]` (`+0x30`) `.g / 255.0`!
-    if (schemaKind == 2u && hasUv && heapLim > 1024u)
+    // NOTE: Must gate on `layeredKind == 0u` so `standard_uber_{2,4,8}lyr*` (`schema_kind == 2`,
+    // `layeredKind == 5..6`) does NOT collide with `terrain_lod_2lyr` offsets!
+    if (schemaKind == 2u && layeredKind == 0u && hasUv && heapLim > 1024u)
     {
         uint matHeapBytes = 0u;
         t_RageMatHeap.GetDimensions(matHeapBytes);
@@ -1480,7 +1485,7 @@ inline void RageDecodeSecondarySurface(
             uint l1Prm  = t_RageMatHeap.Load(matTexOff + 20u) & 0x07FFFFFFu;
             uint l1Diff = t_RageMatHeap.Load(matTexOff + 28u) & 0x07FFFFFFu;
             float2 uvL1 = hasUvLayer1 ? uvLayer1 : uv;
-            float blendW = terrainBlendW;
+            float blendW = layerBlendRG.y;
             if (!outSampledTex && l0Diff >= 16u && l0Diff < heapLim)
             {
                 Texture2D<float4> l0Tex = ResourceDescriptorHeap[NonUniformResourceIndex(l0Diff)];
@@ -1513,6 +1518,359 @@ inline void RageDecodeSecondarySurface(
                             prm = lerp(prm, saturate(p1), blendW);
                     }
                     mat.roughness = clamp(prm.g, 0.10f, 0.98f);
+                    mat.diffuse *= lerp(0.45f, 1.0f, prm.b);
+                }
+            }
+        }
+    }
+
+    // BUG-17(a): Exact retail `standard_{2,3,4}lyr{_pxm,}_ground` (`be87288ad49b521b`, `74f02289c9df5432`,
+    // `138715fe4ad3f11a`, `264c19e1f1c9ae60`) multi-layer road/asphalt/wall resolve from live GPU
+    // `t_RageMatHeap[R[+0x40]]` (textures) & `t_RageMatHeap[R[+0x60]]` (`cbv0` UV tiling + blend mask)!
+    bool resolvedLayeredGround = false;
+    if (layeredKind >= 1u && layeredKind <= 4u && hasUv && heapLim > 1024u)
+    {
+        uint matHeapBytes = 0u;
+        t_RageMatHeap.GetDimensions(matHeapBytes);
+        uint matTexOff = t_RageRouting.Load(routeBase + 64u);
+        uint matCbv0Off = t_RageRouting.Load(routeBase + 96u);
+        uint reqTex = (layeredKind <= 2u) ? 0x30u : ((layeredKind == 3u) ? 0x44u : 0x58u);
+        uint reqCbv = (layeredKind == 1u) ? 0x104u : ((layeredKind == 2u) ? 0x118u : ((layeredKind == 3u) ? 0x154u : 0x1A4u));
+        if (matTexOff + reqTex <= matHeapBytes && matCbv0Off + reqCbv <= matHeapBytes)
+        {
+            uint loDiffOff = 0x00u, loPrmOff = 0x24u, loBumpOff = 0x18u;
+            uint hiDiffOff = 0x10u, hiPrmOff = 0x08u, hiBumpOff = 0x28u;
+            uint maskOff = 0x2Cu;
+            uint loUvSelOff = 0x14u, hiUvSelOff = 0x48u, hiTileOff = 0x50u;
+            uint maskUvSelOff = 0x74u, maskInvOff = 0x78u, maskWOff = 0x80u, sharpOff = 0x90u, biasOff = 0x9Cu;
+            uint useAlphaOff = 0x100u;
+            float loTileU = 1.0f, loTileV = 1.0f;
+            float segW = layerBlendRG.x;
+
+            if (layeredKind == 2u) // standard_2lyr_pxm*
+            {
+                hiUvSelOff = 0x50u; hiTileOff = 0x54u;
+                maskUvSelOff = 0x80u; maskInvOff = 0x84u; maskWOff = 0x90u; sharpOff = 0xA0u; biasOff = 0xACu;
+                useAlphaOff = 0x114u;
+            }
+            else if (layeredKind == 3u) // standard_3lyr*
+            {
+                useAlphaOff = 0x150u;
+                float bias3 = asfloat(t_RageMatHeap.Load(matCbv0Off + 0xECu));
+                float w3 = saturate(layerBlendRG.x + (isfinite(bias3) ? bias3 : 0.0f));
+                if (w3 <= 0.5f)
+                {
+                    segW = saturate(w3 * 2.0f);
+                    loDiffOff = 0x00u; loPrmOff = 0x34u; loBumpOff = 0x1Cu;
+                    hiDiffOff = 0x10u; hiPrmOff = 0x08u; hiBumpOff = 0x38u;
+                    maskOff = 0x3Cu;
+                    loUvSelOff = 0x14u; hiUvSelOff = 0x48u; hiTileOff = 0x50u;
+                    maskUvSelOff = 0x74u; maskInvOff = 0x78u; maskWOff = 0x80u; sharpOff = 0x90u; biasOff = 0x9Cu;
+                }
+                else
+                {
+                    segW = saturate((w3 - 0.51f) * 2.04f);
+                    float2 t1 = asfloat(t_RageMatHeap.Load2(matCbv0Off + 0x50u));
+                    if (all(isfinite(t1)) && abs(t1.x) > 1e-4f && abs(t1.y) > 1e-4f) { loTileU = t1.x; loTileV = t1.y; }
+                    loDiffOff = 0x10u; loPrmOff = 0x08u; loBumpOff = 0x38u;
+                    hiDiffOff = 0x40u; hiPrmOff = 0x30u; hiBumpOff = 0x20u;
+                    maskOff = 0x2Cu;
+                    loUvSelOff = 0x48u; hiUvSelOff = 0xA0u; hiTileOff = 0xA4u;
+                    maskUvSelOff = 0xC8u; maskInvOff = 0xCCu; maskWOff = 0xD0u; sharpOff = 0xE0u; biasOff = 0xECu;
+                }
+            }
+            else if (layeredKind == 4u) // standard_4lyr*
+            {
+                useAlphaOff = 0x1A0u;
+                float w4 = saturate(layerBlendRG.x) * 3.0f;
+                if (w4 <= 1.0f)
+                {
+                    segW = saturate(w4);
+                    loDiffOff = 0x00u; loPrmOff = 0x48u; loBumpOff = 0x2Cu;
+                    hiDiffOff = 0x1Cu; hiPrmOff = 0x08u; hiBumpOff = 0x4Cu;
+                    maskOff = 0x50u;
+                    loUvSelOff = 0x14u; hiUvSelOff = 0x48u; hiTileOff = 0x50u;
+                    maskUvSelOff = 0x74u; maskInvOff = 0x78u; maskWOff = 0x80u; sharpOff = 0x90u; biasOff = 0x9Cu;
+                }
+                else if (w4 <= 2.0f)
+                {
+                    segW = saturate(w4 - 1.0f);
+                    float2 t1 = asfloat(t_RageMatHeap.Load2(matCbv0Off + 0x50u));
+                    if (all(isfinite(t1)) && abs(t1.x) > 1e-4f && abs(t1.y) > 1e-4f) { loTileU = t1.x; loTileV = t1.y; }
+                    loDiffOff = 0x1Cu; loPrmOff = 0x08u; loBumpOff = 0x4Cu;
+                    hiDiffOff = 0x54u; hiPrmOff = 0x40u; hiBumpOff = 0x30u;
+                    maskOff = 0x3Cu;
+                    loUvSelOff = 0x48u; hiUvSelOff = 0xA0u; hiTileOff = 0xA4u;
+                    maskUvSelOff = 0xC8u; maskInvOff = 0xCCu; maskWOff = 0xD0u; sharpOff = 0xE0u; biasOff = 0xECu;
+                }
+                else
+                {
+                    segW = saturate(w4 - 2.0f);
+                    float2 t2 = asfloat(t_RageMatHeap.Load2(matCbv0Off + 0xA4u));
+                    if (all(isfinite(t2)) && abs(t2.x) > 1e-4f && abs(t2.y) > 1e-4f) { loTileU = t2.x; loTileV = t2.y; }
+                    loDiffOff = 0x54u; loPrmOff = 0x40u; loBumpOff = 0x30u;
+                    hiDiffOff = 0x20u; hiPrmOff = 0x14u; hiBumpOff = 0x44u;
+                    maskOff = 0x18u;
+                    loUvSelOff = 0xA0u; hiUvSelOff = 0xF0u; hiTileOff = 0xF4u;
+                    maskUvSelOff = 0x118u; maskInvOff = 0x11Cu; maskWOff = 0x120u; sharpOff = 0x130u; biasOff = 0x13Cu;
+                }
+            }
+
+            float2 uv1Or0 = hasUvLayer1 ? uvLayer1 : uv;
+            float loSel = asfloat(t_RageMatHeap.Load(matCbv0Off + loUvSelOff));
+            float hiSel = asfloat(t_RageMatHeap.Load(matCbv0Off + hiUvSelOff));
+            float mkSel = asfloat(t_RageMatHeap.Load(matCbv0Off + maskUvSelOff));
+            float2 rawLoUv = (loSel == 1.0f || !hasUvLayer1) ? uv : uv1Or0;
+            float2 rawHiUv = (hiSel == 1.0f || !hasUvLayer1) ? uv : uv1Or0;
+            float2 uvMask  = (mkSel == 1.0f || !hasUvLayer1) ? uv : uv1Or0;
+
+            float2 uvLo = float2(loTileU * rawLoUv.x, 1.0f - loTileV * (1.0f - rawLoUv.y));
+            float2 hiTile = asfloat(t_RageMatHeap.Load2(matCbv0Off + hiTileOff));
+            if (!all(isfinite(hiTile)) || abs(hiTile.x) < 1e-4f || abs(hiTile.y) < 1e-4f || abs(hiTile.x) > 256.0f || abs(hiTile.y) > 256.0f)
+                hiTile = float2(1.0f, 1.0f);
+            float2 uvHi = float2(hiTile.x * rawHiUv.x, 1.0f - hiTile.y * (1.0f - rawHiUv.y));
+            float sharpMip = min(mipLevel, wantDetail ? 0.5f : 3.0f);
+
+            uint maskSrv = t_RageMatHeap.Load(matTexOff + maskOff) & 0x07FFFFFFu;
+            float maskDot = 0.0f;
+            if (maskSrv >= 16u && maskSrv < heapLim)
+            {
+                Texture2D<float4> mTex = ResourceDescriptorHeap[NonUniformResourceIndex(maskSrv)];
+                float4 mS = mTex.SampleLevel(s_MaterialSampler, uvMask, sharpMip);
+                float4 mW = asfloat(t_RageMatHeap.Load4(matCbv0Off + maskWOff));
+                if (all(isfinite(mS)) && all(isfinite(mW)))
+                {
+                    maskDot = saturate(dot(mS, mW));
+                    float mInv = asfloat(t_RageMatHeap.Load(matCbv0Off + maskInvOff));
+                    if (isfinite(mInv) && mInv != 0.0f)
+                        maskDot = 1.0f - maskDot;
+                }
+            }
+            float w = saturate(segW + maskDot * segW);
+            float sh = asfloat(t_RageMatHeap.Load(matCbv0Off + sharpOff));
+            if (isfinite(sh) && sh > 1e-3f && sh < 64.0f)
+            {
+                float invS = rcp(max(1e-3f, sh * sh));
+                w = saturate(w / max(0.04f, lerp(invS, 1.0f, w)));
+            }
+            float bBias = asfloat(t_RageMatHeap.Load(matCbv0Off + biasOff));
+            if (isfinite(bBias) && abs(bBias) <= 1.0f)
+                w = saturate(w + bBias);
+
+            uint loDiffSrv = t_RageMatHeap.Load(matTexOff + loDiffOff) & 0x07FFFFFFu;
+            uint hiDiffSrv = t_RageMatHeap.Load(matTexOff + hiDiffOff) & 0x07FFFFFFu;
+            float3 loRgb = mat.diffuse;
+            bool hasLo = false;
+            if (w < 0.996f && loDiffSrv >= 16u && loDiffSrv < heapLim)
+            {
+                Texture2D<float4> tLo = ResourceDescriptorHeap[NonUniformResourceIndex(loDiffSrv)];
+                float4 sLo = tLo.SampleLevel(s_MaterialSampler, uvLo, sharpMip);
+                if (all(isfinite(sLo.rgb))) { loRgb = saturate(sLo.rgb); hasLo = true; }
+            }
+            float3 hiRgb = loRgb;
+            bool hasHi = false;
+            if (w > 0.004f && hiDiffSrv >= 16u && hiDiffSrv < heapLim)
+            {
+                Texture2D<float4> tHi = ResourceDescriptorHeap[NonUniformResourceIndex(hiDiffSrv)];
+                float4 sHi = tHi.SampleLevel(s_MaterialSampler, uvHi, sharpMip);
+                if (all(isfinite(sHi)))
+                {
+                    hiRgb = saturate(sHi.rgb);
+                    hasHi = true;
+                    float useAFlag = asfloat(t_RageMatHeap.Load(matCbv0Off + useAlphaOff));
+                    if (isfinite(useAFlag) && useAFlag == 0.0f)
+                        w *= saturate(sHi.a);
+                }
+            }
+            if (hasLo || hasHi)
+            {
+                mat.diffuse = hasLo ? (hasHi ? lerp(loRgb, hiRgb, w) : loRgb) : hiRgb;
+                if (hasVtxTint)
+                    mat.diffuse = saturate(mat.diffuse * vtxTint);
+                outSampledTex = true;
+                resolvedLayeredGround = true;
+
+                // Blend Layer PRM (R=metallic, G=roughness, B=AO)
+                uint loPrmSrv = t_RageMatHeap.Load(matTexOff + loPrmOff) & 0x07FFFFFFu;
+                uint hiPrmSrv = t_RageMatHeap.Load(matTexOff + hiPrmOff) & 0x07FFFFFFu;
+                float3 prmSum = float3(0.0f, 0.55f, 1.0f);
+                bool hasPrm = false;
+                if (w < 0.996f && loPrmSrv >= 16u && loPrmSrv < heapLim)
+                {
+                    Texture2D<float4> pLo = ResourceDescriptorHeap[NonUniformResourceIndex(loPrmSrv)];
+                    float3 sp = pLo.SampleLevel(s_MaterialSampler, uvLo, max(sharpMip, 1.0f)).rgb;
+                    if (all(isfinite(sp))) { prmSum = saturate(sp); hasPrm = true; }
+                }
+                if (w > 0.004f && hiPrmSrv >= 16u && hiPrmSrv < heapLim)
+                {
+                    Texture2D<float4> pHi = ResourceDescriptorHeap[NonUniformResourceIndex(hiPrmSrv)];
+                    float3 sp = pHi.SampleLevel(s_MaterialSampler, uvHi, max(sharpMip, 1.0f)).rgb;
+                    if (all(isfinite(sp))) { prmSum = hasPrm ? lerp(prmSum, saturate(sp), w) : saturate(sp); hasPrm = true; }
+                }
+                if (hasPrm)
+                {
+                    mat.metallic = (prmSum.r > 0.5f) ? prmSum.r : 0.0f;
+                    mat.roughness = clamp(prmSum.g, 0.12f, 0.98f);
+                    mat.diffuse *= lerp(0.45f, 1.0f, prmSum.b);
+                }
+
+                // Tiled micro-normal pebble bump on sharp reflection hits (`wantDetail`).
+                if (wantDetail && hasTriVerts)
+                {
+                    uint loBumpSrv = t_RageMatHeap.Load(matTexOff + loBumpOff) & 0x07FFFFFFu;
+                    uint hiBumpSrv = t_RageMatHeap.Load(matTexOff + hiBumpOff) & 0x07FFFFFFu;
+                    float2 bxy = float2(0.0f, 0.0f);
+                    bool hasB = false;
+                    if (w < 0.996f && loBumpSrv >= 16u && loBumpSrv < heapLim)
+                    {
+                        Texture2D<float4> bLo = ResourceDescriptorHeap[NonUniformResourceIndex(loBumpSrv)];
+                        float2 bs = bLo.SampleLevel(s_MaterialSampler, uvLo, sharpMip).rg;
+                        if (all(isfinite(bs))) { bxy = bs * 2.0f - 1.0f; hasB = true; }
+                    }
+                    if (w > 0.004f && hiBumpSrv >= 16u && hiBumpSrv < heapLim)
+                    {
+                        Texture2D<float4> bHi = ResourceDescriptorHeap[NonUniformResourceIndex(hiBumpSrv)];
+                        float2 bs = bHi.SampleLevel(s_MaterialSampler, uvHi, sharpMip).rg;
+                        if (all(isfinite(bs))) { float2 hxy = bs * 2.0f - 1.0f; bxy = hasB ? lerp(bxy, hxy, w) : hxy; hasB = true; }
+                    }
+                    if (hasB)
+                    {
+                        float3 e1 = w1 - w0, e2 = w2 - w0;
+                        float2 d1 = uv1 - uv0, d2 = uv2 - uv0;
+                        float det = d1.x * d2.y - d1.y * d2.x;
+                        if (abs(det) > 1e-8f)
+                        {
+                            float invDet = rcp(det);
+                            float3 T = (e1 * d2.y - e2 * d1.y) * invDet;
+                            float3 B = (e2 * d1.x - e1 * d2.x) * invDet;
+                            float3 baseN = mat.normalW;
+                            T -= baseN * dot(T, baseN);
+                            B -= baseN * dot(B, baseN);
+                            float tl2 = dot(T, T), bl2 = dot(B, B);
+                            if (tl2 > 1e-10f && bl2 > 1e-10f)
+                            {
+                                T *= rsqrt(tl2); B *= rsqrt(bl2);
+                                float bz = sqrt(max(1.0f - saturate(dot(bxy, bxy)), 0.05f));
+                                float3 pN = normalize(T * bxy.x + B * bxy.y + baseN * bz);
+                                if (all(isfinite(pN)) && dot(pN, faceN) > 0.15f && dot(pN, V) > 0.02f)
+                                    mat.normalW = pN;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // BUG-17(a): Exact retail `standard_uber_{2,4,8}lyr*` (`f140b29a240488c8`, `8b566eecfb71cacc`,
+    // `1e05feba773151c1`, `f7a5d494c618be5d`, `1378934c8174f649`, `matId == 26` pebbled parking-lot
+    // asphalt!) resolve from live GPU `t_RageMatHeap[R[+0x40]]` (`matTexOff`) & `t_RageMatHeap[R[+0x38]]`
+    // (`matCbv1Off`: `uv0ScaleBias`, `uv1ScaleBias`, `layerUvSel`, `splatUvSel`) + Splat/`vc1` blend!
+    if ((layeredKind == 5u || layeredKind == 6u) && hasUv && heapLim > 1024u)
+    {
+        uint matHeapBytes = 0u;
+        t_RageMatHeap.GetDimensions(matHeapBytes);
+        uint matTexOff = t_RageRouting.Load(routeBase + 64u);
+        uint matCbv1Off = t_RageRouting.Load(routeBase + 56u);
+        uint reqTex = (layeredKind == 5u) ? 0x2Cu : 0x44u;
+        if (matTexOff + reqTex <= matHeapBytes && matCbv1Off + 0x80u <= matHeapBytes)
+        {
+            float4 uv0SB = asfloat(t_RageMatHeap.Load4(matCbv1Off + 0x00u));
+            float4 uv1SB = asfloat(t_RageMatHeap.Load4(matCbv1Off + 0x10u));
+            float4 lyrSel = asfloat(t_RageMatHeap.Load4(matCbv1Off + 0x20u));
+            float splatSel = asfloat(t_RageMatHeap.Load(matCbv1Off + 0x70u));
+            if (!all(isfinite(uv0SB)) || (abs(uv0SB.x) < 1e-4f && abs(uv0SB.y) < 1e-4f) || abs(uv0SB.x) > 512.0f || abs(uv0SB.y) > 512.0f)
+                uv0SB = float4(1.0f, 1.0f, 0.0f, 0.0f);
+            if (!all(isfinite(uv1SB)) || (abs(uv1SB.x) < 1e-4f && abs(uv1SB.y) < 1e-4f) || abs(uv1SB.x) > 512.0f || abs(uv1SB.y) > 512.0f)
+                uv1SB = uv0SB;
+            float2 uv1Or0 = hasUvLayer1 ? uvLayer1 : uv;
+            float2 uvSet0 = uv * uv0SB.xy + uv0SB.zw;
+            float2 uvSet1 = uv1Or0 * uv1SB.xy + uv1SB.zw;
+            float2 uvSplat = (splatSel == 1.0f || !hasUvLayer1) ? uv : uv1Or0;
+            float sharpMip = min(mipLevel, wantDetail ? 0.0f : 2.5f);
+
+            uint splatSrv = t_RageMatHeap.Load(matTexOff + ((layeredKind == 5u) ? 0x04u : 0x08u)) & 0x07FFFFFFu;
+            float4 sMask = float4(1.0f, 0.0f, 0.0f, 0.0f);
+            if (splatSrv >= 16u && splatSrv < heapLim)
+            {
+                Texture2D<float4> sTex = ResourceDescriptorHeap[NonUniformResourceIndex(splatSrv)];
+                float3 sRgb = sTex.SampleLevel(s_MaterialSampler, uvSplat, max(sharpMip, 0.5f)).rgb;
+                if (all(isfinite(sRgb)))
+                {
+                    sRgb = saturate(sRgb);
+                    sMask = float4(sRgb, saturate(1.0f - sRgb.r - sRgb.g - sRgb.b));
+                }
+            }
+            float vc3 = saturate(1.0f - layerBlendRGBA.r - layerBlendRGBA.g - layerBlendRGBA.b);
+            float4 vcW = float4(layerBlendRGBA.rgb, vc3);
+            float4 wL = (layeredKind == 5u)
+                ? float4(lerp(sMask.r, layerBlendRGBA.r, layerBlendRGBA.a), 0.0f, 0.0f, 0.0f)
+                : lerp(sMask, vcW, layerBlendRGBA.a);
+            if (layeredKind == 5u)
+                wL.y = saturate(1.0f - wL.x);
+
+            uint dOffs[4] = {
+                (layeredKind == 5u) ? 0x20u : 0x38u,
+                (layeredKind == 5u) ? 0x1Cu : 0x30u,
+                0x24u,
+                0x34u
+            };
+            uint pOffs[4] = {
+                (layeredKind == 5u) ? 0x0Cu : 0x10u,
+                0x00u,
+                0x14u,
+                0x04u
+            };
+            float wArr[4] = { wL.x, wL.y, (layeredKind == 6u) ? wL.z : 0.0f, (layeredKind == 6u) ? wL.w : 0.0f };
+            float selArr[4] = { lyrSel.x, lyrSel.y, lyrSel.z, lyrSel.w };
+
+            float3 albAcc = float3(0.0f, 0.0f, 0.0f);
+            float albW = 0.0f;
+            float3 prmAcc = float3(0.0f, 0.0f, 0.0f);
+            float prmW = 0.0f;
+            [unroll]
+            for (uint li = 0u; li < 4u; ++li)
+            {
+                float wl = wArr[li];
+                if (wl > 0.004f)
+                {
+                    float2 lUv = (selArr[li] == 1.0f) ? uvSet0 : uvSet1;
+                    uint dSrv = t_RageMatHeap.Load(matTexOff + dOffs[li]) & 0x07FFFFFFu;
+                    if (dSrv >= 16u && dSrv < heapLim)
+                    {
+                        Texture2D<float4> dTex = ResourceDescriptorHeap[NonUniformResourceIndex(dSrv)];
+                        float3 dr = dTex.SampleLevel(s_MaterialSampler, lUv, sharpMip).rgb;
+                        if (all(isfinite(dr)))
+                        {
+                            albAcc += saturate(dr) * wl;
+                            albW += wl;
+                        }
+                    }
+                    uint pSrv = t_RageMatHeap.Load(matTexOff + pOffs[li]) & 0x07FFFFFFu;
+                    if (pSrv >= 16u && pSrv < heapLim)
+                    {
+                        Texture2D<float4> pTex = ResourceDescriptorHeap[NonUniformResourceIndex(pSrv)];
+                        float3 pr = pTex.SampleLevel(s_MaterialSampler, lUv, max(sharpMip, 0.5f)).rgb;
+                        if (all(isfinite(pr)))
+                        {
+                            prmAcc += saturate(pr) * wl;
+                            prmW += wl;
+                        }
+                    }
+                }
+            }
+            if (albW > 1e-4f)
+            {
+                mat.diffuse = saturate(albAcc / albW);
+                if (hasVtxTint)
+                    mat.diffuse = saturate(mat.diffuse * vtxTint);
+                outSampledTex = true;
+                resolvedLayeredGround = true;
+                if (prmW > 1e-4f)
+                {
+                    float3 prm = saturate(prmAcc / prmW);
+                    mat.metallic = (prm.r > 0.5f) ? prm.r : 0.0f;
+                    mat.roughness = clamp(prm.g, 0.12f, 0.98f);
                     mat.diffuse *= lerp(0.45f, 1.0f, prm.b);
                 }
             }
@@ -1616,7 +1974,7 @@ inline void RageDecodeSecondarySurface(
 
     // Sidecar PBR detail (`BumpTex`, `SpecularTex` PRM, `EmissiveTex`) on sharp/reflection hits.
     bool isFoliage = !isPedEntity && !isPedHair && !hasStudioPed && !hasPedTint && hasCutoff;
-    if (hasSidecar && hasUv)
+    if (hasSidecar && hasUv && !resolvedLayeredGround)
     {
         if (wantDetail && hasTriVerts && sidecar.bumpSrv >= 16u && sidecar.bumpSrv < heapLim)
         {

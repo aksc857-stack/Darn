@@ -341,19 +341,35 @@ try {
     }
 
     if ($scene -eq "ch1-sarc0010" -and $bmpStock -and $bmpNeeat) {
-        # BUG-20: Kitchen culled-backwall blue sky leak (purple windowsill cup + bright ClockWallBot)
-        $mCup10S = Get-BoxMetrics $bmpStock 0.900 0.500 0.040 0.130
-        $mCup10N = Get-BoxMetrics $bmpNeeat 0.900 0.500 0.040 0.130
-        $mCup10R = if ($bmpRef) { Get-BoxMetrics $bmpRef 0.900 0.500 0.040 0.130 } else { $null }
-        $cupBgN = $mCup10N.B / [Math]::Max(1.0, $mCup10N.G)
-        $cupBgS = $mCup10S.B / [Math]::Max(1.0, $mCup10S.G)
-        $mClkS = Get-BoxMetrics $bmpStock 0.770 0.500 0.060 0.150
-        $mClkN = Get-BoxMetrics $bmpNeeat 0.770 0.500 0.060 0.150
-        $clkDelta = $mClkN.Luma - $mClkS.Luma
-        Add-Check -Id "sarc0010_kitchen_no_blue_sky_leak" -Name "Kitchen Zero Culled-Backwall Blue Sky Leak" -Category "lighting" `
-            -Pass ($cupBgN -le 0.98 -and $clkDelta -le 22.0) -Actual $cupBgN -Expected "Cup B/G <= 0.98 & ClockWall <= +22" -Unit "B/G" `
-            -StockVal $cupBgS -NeeatVal $cupBgN -RefVal $(if ($mCup10R) { $mCup10R.B / [Math]::Max(1.0, $mCup10R.G) } else { $null }) `
-            -Detail ("Cup B/G N={0:F3} vs S={1:F3} | ClockWallBot N={2:F1} vs S={3:F1} (d=+{4:F1})" -f $cupBgN, $cupBgS, $mClkN.Luma, $mClkS.Luma, $clkDelta)
+        # Auto-detect kitchen spawn (bright window at right edge) vs bathroom oval mirror spawn (BUG-20 vs BUG-21)
+        $mWinProbe = Get-BoxMetrics $bmpStock 0.940 0.420 0.055 0.140
+        if ($mWinProbe.Luma -gt 140.0) {
+            # BUG-20: Kitchen culled-backwall blue sky leak (purple windowsill cup + bright ClockWallBot)
+            $mCup10S = Get-BoxMetrics $bmpStock 0.900 0.500 0.040 0.130
+            $mCup10N = Get-BoxMetrics $bmpNeeat 0.900 0.500 0.040 0.130
+            $mCup10R = if ($bmpRef) { Get-BoxMetrics $bmpRef 0.900 0.500 0.040 0.130 } else { $null }
+            $cupBgN = $mCup10N.B / [Math]::Max(1.0, $mCup10N.G)
+            $cupBgS = $mCup10S.B / [Math]::Max(1.0, $mCup10S.G)
+            $mClkS = Get-BoxMetrics $bmpStock 0.770 0.500 0.060 0.150
+            $mClkN = Get-BoxMetrics $bmpNeeat 0.770 0.500 0.060 0.150
+            $clkDelta = $mClkN.Luma - $mClkS.Luma
+            Add-Check -Id "sarc0010_kitchen_no_blue_sky_leak" -Name "Kitchen Zero Culled-Backwall Blue Sky Leak" -Category "lighting" `
+                -Pass ($cupBgN -le 0.98 -and $clkDelta -le 22.0) -Actual $cupBgN -Expected "Cup B/G <= 0.98 & ClockWall <= +22" -Unit "B/G" `
+                -StockVal $cupBgS -NeeatVal $cupBgN -RefVal $(if ($mCup10R) { $mCup10R.B / [Math]::Max(1.0, $mCup10R.G) } else { $null }) `
+                -Detail ("Cup B/G N={0:F3} vs S={1:F3} | ClockWallBot N={2:F1} vs S={3:F1} (d=+{4:F1})" -f $cupBgN, $cupBgS, $mClkN.Luma, $mClkS.Luma, $clkDelta)
+        } elseif ($bmpRef) {
+            # BUG-21: Bathroom oval mirror (x=0.74..0.89, y=0.11..0.38): Reference must never blow out to white sky/ocean,
+            # and NEE-AT mirror must show crisp contrast (not flat blurry grey)!
+            $mMirS = Get-BoxMetrics $bmpStock 0.740 0.110 0.150 0.270
+            $mMirN = Get-BoxMetrics $bmpNeeat 0.740 0.110 0.150 0.270
+            $mMirR = Get-BoxMetrics $bmpRef   0.740 0.110 0.150 0.270
+            $refDelta = [Math]::Abs($mMirR.Luma - $mMirN.Luma)
+            Add-Check -Id "sarc0010_bathroom_mirror_no_sky_leak" -Name "Bathroom Oval Mirror Zero Sky Leak (Ref/NEE-AT)" -Category "reflection" `
+                -Pass ($mMirR.Luma -le 130.0 -and $mMirR.PctSat250 -le 1.0 -and $refDelta -le 25.0) `
+                -Actual $mMirR.Luma -Expected "Ref<=130, sat<=1%, |Ref-N|<=25" -Unit "luma" `
+                -StockVal $mMirS.Luma -NeeatVal $mMirN.Luma -RefVal $mMirR.Luma `
+                -Detail ("MirrorTop Luma: Ref={0:F1} (sat={1:F1}%), NEE-AT={2:F1}, Stock={3:F1}" -f $mMirR.Luma, $mMirR.PctSat250, $mMirN.Luma, $mMirS.Luma)
+        }
     }
 
     if (($scene -eq "ch1-sarc0000" -or $scene -eq "ch2-sarc0003") -and $bmpStock -and $bmpNeeat) {

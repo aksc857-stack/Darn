@@ -1637,13 +1637,12 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
         else if (pMatId == 5u && t_RageSpecular[pixelPos].a > 0.004f && !g_DarnerPathInMloRoom)
         {
             // Wind-swayed outdoor translucent foliage (`matId == 5`): GTA VI's vertex-shader wind
-            // displaces rasterized `gbufPosW` 1..15 cm relative to static `SceneBVH` triangles!
-            // Clear BOTH front-lit and backlit sun/sky rays past local blade displacement (`8 cm`)
-            // and skip immediate `< 22 cm` `0x10` self-blade hits below while preserving crisp cast
-            // shadows from trunks, buildings, and neighboring fronds (`>= 22 cm`, zero stochastic noise!).
+            // BUG-22: Match retail `1250dc06` closer (`0.03 m` front bias & `< 0.08 m` self-blade
+            // skip instead of `0.08 m` / `0.22 m` blind zone) so nearby ferns/bushes/fronds cast
+            // real direct-sun shadows while still clearing local wind-swayed blade jitter.
             isFoliageReceiver = true;
             if (ray.TMax > 250.0f)
-                ray.TMin = max(ray.TMin, 0.08f);
+                ray.TMin = max(ray.TMin, 0.03f);
         }
         else if (RageIsThinTranslucentMat(pMatId) && (pMatId == 28u || t_RageSpecular[pixelPos].a > 0.004f))
         {
@@ -1818,7 +1817,7 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
             // NEVER solid opaque concrete sidewalks/curbs/walls beneath outdoor fallen leaves!
             bool skipThinSelf = isBacklitThinVis && hitIsThinOrFoliage && hitT < 0.16f;
             bool skipFoliageSelf = false;
-            if (isFoliageReceiver && !skipBit13 && !skipGlass && !skipThinSelf && hitT < 0.22f)
+            if (isFoliageReceiver && !skipBit13 && !skipGlass && !skipThinSelf && hitT < 0.08f)
             {
                 if ((hitMask & 0x10u) != 0u)
                     skipFoliageSelf = true;
@@ -1978,7 +1977,7 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
     bool isPrimary = (path.getVertexIndex() == 0);
 #if !NON_PATH_TRACING_PASS && !RTXPT_SHARC_TRAIN && !DARNER_RTXDI_PASS
     g_DarnerLastScatterOrigin = ray.Origin;
-    g_DarnerLastScatterOceanMiss = (!isPrimary && isSpec
+    g_DarnerLastScatterOceanMiss = (!isPrimary && isSpec && !g_DarnerPathInMloRoom
         && (g_MiniConst.params2.z & 2052u) != 0u
         && ray.Origin.z > asfloat(g_MiniConst.params3.x) + 1e-4f);
 #endif
@@ -2417,6 +2416,85 @@ void Bridge::traceScatterRay(const PathState path, inout RayQuery<RAY_FLAG_SKIP_
 bool Bridge::HasEnvMap()
 {
     return g_Const.envMapSceneParams.Enabled > 0.5f;
+}
+
+// BUG-22: Exact retail `CS_FinalGather` (`20b29129` / `940c2635` / `2dc364df`, `001ce0..002190`)
+// 5-tap normal-gated cross filter on full-res `t_RageBentCones` (`t67`, `*scene+0x10C0`) + live
+// pass CBV `t_CloudShadowParams[508]` (`[opaqueStr, transStr, expNear, expFar]`) -> spherical-cap
+// L0 diffuse irradiance visibility `1 - (1 - aoEff)^2 = aoEff * (2 - aoEff)`.
+// Restores physically exact sub-10 cm fur/tessellated lawn grass & stair/under-deck micro-crevice
+// self-shadowing across BOTH `NEE-AT` and `Mode::Reference` while keeping Direct Sun, Direct Local
+// Lights, Specular, Characters/Skin/Hair/Eyes, Pure Mirrors, and POM Grate Cavities 100% untouched!
+inline float RageEvalBentConeDiffuseMicroVis(uint2 pixelPos, float3 N, uint matId, float transEff, float linearDepth)
+{
+#if RTXPT_SHARC_TRAIN || defined(DARNER_RTXDI_PASS) || defined(NON_PATH_TRACING_PASS)
+    return 1.0f;
+#else
+    float4 bcP = t_CloudShadowParams[508u];
+    uint packedStr = asuint(bcP.x);
+    if (packedStr == 0u)
+        return 1.0f;
+    float opaqueStr = (float)(packedStr & 0xFFFFu) * (4.0f / 65535.0f);
+    float transStr  = (float)((packedStr >> 16u) & 0xFFFFu) * (4.0f / 65535.0f);
+    if (opaqueStr <= 1e-4f && transStr <= 1e-4f)
+        return 1.0f;
+    if (matId == 6u || matId == 21u || matId == 22u || matId == 29u)
+        return 1.0f;
+    if (pixelPos.x >= g_Const.ptConsts.imageWidth || pixelPos.y >= g_Const.ptConsts.imageHeight)
+        return 1.0f;
+    uint stVal = t_RageStencil[pixelPos].g;
+    if ((stVal & 7u) == 6u)
+        return 1.0f;
+    // Skip pure delta mirrors (PSR replaces Vertex 1 with the reflected surface, not `pixelPos`).
+    if (t_RageNormals[pixelPos].r > 0.96f)
+    {
+        float3 sp = t_RageSpecular[pixelPos].rgb;
+        if (max(sp.r, max(sp.g, sp.b)) > 0.70f)
+            return 1.0f;
+    }
+    // Skip recessed POM grate cavities where `loadSurface` already applied `pomSubOcc` onto albedo.
+    float2 pomP = t_CloudShadowParams[510u].xy;
+    if (pomP.y > 0.5f && isfinite(pomP.x) && pomP.x > 1e-4f)
+    {
+        int2 maxPx = int2(int(g_Const.ptConsts.imageWidth) - 1, int(g_Const.ptConsts.imageHeight) - 1);
+        if (RageEvalPomDepthOffset(clamp(int2(pixelPos), int2(0, 0), maxPx), maxPx, pomP.x) > 0.008f)
+            return 1.0f;
+    }
+    uint bcW = 0u, bcH = 0u;
+    t_RageBentCones.GetDimensions(bcW, bcH);
+    if (bcW <= 1u || bcH <= 1u)
+        return 1.0f;
+    int2 bcMax = max(int2(int(bcW), int(bcH)) - int2(1, 1), int2(0, 0));
+    int2 bcPx = clamp(int2((float2(pixelPos) + 0.5f.xx) * g_Const.view.viewportSizeInv * float2(bcW, bcH)), int2(0, 0), bcMax);
+    float3 b0 = t_RageBentCones[bcPx].rgb * 2.0f - 1.0f;
+    float wSum = 1.0f;
+    float lenSum = length(b0);
+    static const int2 kBcOff[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+    [unroll]
+    for (uint i = 0u; i < 4u; ++i)
+    {
+        float3 bi = t_RageBentCones[clamp(bcPx + kBcOff[i], int2(0, 0), bcMax)].rgb * 2.0f - 1.0f;
+        if (dot(bi, N) > 0.0f)
+        {
+            wSum += 0.8f;
+            lenSum += 0.8f * length(bi);
+        }
+    }
+    float lenAvg = saturate(lenSum / wSum);
+    if (lenAvg >= 0.995f)
+        return 1.0f;
+    // Exact retail `20b29129:000374..000398, 001fa8..001ff0`:
+    // `s0 = (stencil >> 3) & 1` (`isInterior`) selects `cb[+0xE4]` (2.0) indoors vs `cb[+0x1FC]` (3.0) outdoors!
+    float projY = abs(g_Const.view.matViewToClip[1][1]);
+    float distFade = saturate(0.05f * projY * (float)g_Const.ptConsts.imageHeight / max(linearDepth, 0.1f));
+    float expClose = ((stVal & 8u) != 0u) ? bcP.z : bcP.w;
+    float expVal = clamp(lerp(bcP.y, expClose, distFade), 0.1f, 8.0f);
+    float aoPow = pow(max(lenAvg, 1e-4f), expVal);
+    bool isTrans = (matId == 5u);
+    float strength = isTrans ? lerp(opaqueStr, transStr, saturate(2.0f * transEff)) : opaqueStr;
+    float aoEff = lerp(1.0f, aoPow, saturate(strength));
+    return saturate(aoEff * (2.0f - aoEff));
+#endif
 }
 
 // Exact retail sky ray-miss modifiers (`b48d48f8:0x2504..0x2574, 0x6334..0x6394`; `06bb6e72:0x0cf0, 0x3b0c`):

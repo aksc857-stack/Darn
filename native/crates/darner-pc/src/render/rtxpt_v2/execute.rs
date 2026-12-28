@@ -606,6 +606,7 @@ struct Engine {
     finalize_ring_base_slots: [u32; RING_SLOTS],
     finalize_ring_per_res_gen: [u64; RING_SLOTS],
     stage3_carry: std::collections::VecDeque<Stage3CarryState>,
+    ref_accum_is_stage3: bool,
     cam_mlo_probe_ready: bool,
     gbuf_slot_extra3: Option<usize>,
     gbuf_slot_extra4: Option<usize>,
@@ -2499,6 +2500,7 @@ fn run_frame_inner(
                 finalize_ring_base_slots: [0; RING_SLOTS],
                 finalize_ring_per_res_gen: [0; RING_SLOTS],
                 stage3_carry: std::collections::VecDeque::with_capacity(4),
+                ref_accum_is_stage3: true,
                 cam_mlo_probe_ready: false,
                 gbuf_slot_extra3: None,
                 gbuf_slot_extra4: None,
@@ -3006,17 +3008,25 @@ fn run_frame_inner(
         let dir_dot = cam_data.direction_w[0] * engine.ref_prev_cam_dir[0]
             + cam_data.direction_w[1] * engine.ref_prev_cam_dir[1]
             + cam_data.direction_w[2] * engine.ref_prev_cam_dir[2];
-        // Allow subtle idle character camera sway (< 5 cm / < 1.8 deg) without resetting accumulation.
-        if engine.ref_accum_count == 0 || pos_d2 > 0.0025 || dir_dot < 0.9995 {
+        // Allow subtle idle character camera sway (< 5 cm / < 1.8 deg) without resetting accumulation,
+        // but ALWAYS reset if switching between Arch 1 (`!is_stage3`) and Arch 2A (`is_stage3`) (BUG-21)!
+        if engine.ref_accum_count == 0
+            || engine.ref_accum_is_stage3 != is_stage3
+            || pos_d2 > 0.0025
+            || dir_dot < 0.9995
+        {
             if engine.ref_accum_count > 0 {
                 tracing::info!(
                     prev_accum = engine.ref_accum_count,
+                    prev_stage3 = engine.ref_accum_is_stage3,
+                    cur_stage3 = is_stage3,
                     pos_d = pos_d2.sqrt(),
                     dir_dot,
-                    "RTXPT v2 Reference accumulation reset (camera moved)"
+                    "RTXPT v2 Reference accumulation reset (camera or path changed)"
                 );
             }
             engine.ref_accum_count = 0;
+            engine.ref_accum_is_stage3 = is_stage3;
             engine.ref_prev_cam_pos = eye_world;
             engine.ref_prev_cam_dir = cam_data.direction_w;
         }
@@ -3603,11 +3613,17 @@ fn run_frame_inner(
     } else {
         [0.0, 0.0, 0.0, 1.0]
     };
+    let bent_cone_diff_params = if snap.has_bent_cone_diff_params {
+        snap.bent_cone_diff_params
+    } else {
+        [0.0, 0.0, 1.0, 1.0]
+    };
     let (cloud_params_off, _cloud_params_count) = engine
         .persistent
         .write_cloud_params(
             ring,
             &engine.light_scratch.distant_cloud_params,
+            bent_cone_diff_params,
             bent_cone_params,
             pom_params,
             mat_tuning,
@@ -3652,6 +3668,16 @@ fn run_frame_inner(
     };
     let mut ff_thresh = (ff_ui_scale * gray_luma * FF_GRAY_SCALE).clamp(40.0, 4000.0);
     let mut sharc_ff_thresh = (0.12 * gray_luma * FF_GRAY_SCALE).clamp(25.0, 2500.0);
+    // BUG-21(a): In bright daytime interiors (e.g. `ch1-sarc0010`, `pre_exp` 5.5x higher while
+    // `gray_luma` drops 37x to 0.11), `sharc_ff_thresh` collapsed to 31.2 (`192x` below
+    // `sun_pre_exp = 1,966`), amputating 89-98% of sunlit doorway bounce in SHaRC/NEE-AT while
+    // ReSTIR-PT & Reference stayed unclamped (`+29.6 luma` divergence!). Apply a modest bounded
+    // sun-aware floor (`<= 450/600`, 40x below BUG-07's 19,330 explosion, 0 at night!).
+    let sun_pre_exp = sun_irrad_4[0].max(sun_irrad_4[1]).max(sun_irrad_4[2]) * cloud_base;
+    if !cam_cut && sun_pre_exp > 10.0 && matches!(preset_cfg.sub_sampling, SubSamplingMode::Off) {
+        ff_thresh = ff_thresh.max((0.25 * sun_pre_exp).min(600.0));
+        sharc_ff_thresh = sharc_ff_thresh.max((0.18 * sun_pre_exp).min(450.0));
+    }
     // On the exact camera-cut teleport frame (where DLSS-RR resets and NEE-AT local feedback is
     // empty while GTA VI's auto-exposure still reflects the previous scene), tightly clamp 1/pdf
     // un-denoised spikes so dark interiors never flash rainbow confetti on frame 0 of the cut!
@@ -4133,7 +4159,12 @@ fn run_frame_inner(
     let probe_px = super::probe_pixel();
     let use_gbuf = super::primary_source() == PrimarySource::GBuffer && gbuf0.is_some();
     let has_water = water_surface.is_some();
-    let has_analytic_ocean = has_water || (eye_world[2].is_finite() && eye_world[2] > 0.25);
+    // BUG-21: Match `record_glass_reflections` (`line 7282`): require a live water surface so indoor
+    // MLO rooms without ocean water (like `ch1-sarc0010` bathroom) never intersect an imaginary sea plane!
+    let has_analytic_ocean = has_water
+        || (eye_world[2].is_finite()
+            && eye_world[2] > 0.25
+            && rr::water::latest_surface(6).is_some());
     let water_rough_bias = water_surface.as_ref().map_or(0.0f32, |(_, _, b)| *b);
     let pt_water_refl = has_water && super::skip_rage_rt_mode() != 0;
     const MAT_AUDIT_CAPTURE_FRAME: u32 = 12;
@@ -5941,6 +5972,7 @@ pub(crate) fn record_water_reflections(
                 finalize_ring_base_slots: [0; RING_SLOTS],
                 finalize_ring_per_res_gen: [0; RING_SLOTS],
                 stage3_carry: std::collections::VecDeque::with_capacity(4),
+                ref_accum_is_stage3: true,
                 cam_mlo_probe_ready: false,
                 gbuf_slot_extra3: None,
                 gbuf_slot_extra4: None,

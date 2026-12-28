@@ -408,6 +408,24 @@ void V2Stage3OpaqueOutCS(
                 sAlb = saturate(max(sAlb, sAlb * (1.0f - coatF0Add) + coatF0Add.xxx));
                 u_RRSpecAlbedo[px] = float4(sAlb, 1.0f);
             }
+            else if ((flags & 16u) == 0u && curNR.w < 0.045f)
+            {
+                // BUG-17(b) + BUG-21: Keep flat planar mirrors (`curv <= 0.025`, e.g. bathroom oval
+                // mirror & flat chrome sides) razor-sharp in DLSS-RR, while flooring curved bevels
+                // (`curv > 0.025`, e.g. curved car rocker underside) to `0.045f` using immutable
+                // G-buffer `t_RageNormals` (zero UAV race!) so 1-spp shadow edges denoise cleanly.
+                int2 nrMax = int2(int(g_Const.ptConsts.imageWidth) - 1, int(g_Const.ptConsts.imageHeight) - 1);
+                int2 ipx = int2(px);
+                float3 gN  = RageDecodeOct24(t_RageNormals[px].gba);
+                float3 gNL = RageDecodeOct24(t_RageNormals[clamp(ipx + int2(-1, 0), int2(0, 0), nrMax)].gba);
+                float3 gNR = RageDecodeOct24(t_RageNormals[clamp(ipx + int2( 1, 0), int2(0, 0), nrMax)].gba);
+                float3 gNU = RageDecodeOct24(t_RageNormals[clamp(ipx + int2(0, -1), int2(0, 0), nrMax)].gba);
+                float3 gND = RageDecodeOct24(t_RageNormals[clamp(ipx + int2(0,  1), int2(0, 0), nrMax)].gba);
+                float curv = max(max(length(gN - gNL), length(gN - gNR)),
+                                 max(length(gN - gNU), length(gN - gND)));
+                if (curv > 0.025f)
+                    u_RRNormalsAndRoughness[px] = float4(curNR.xyz, 0.045f);
+            }
             // Exact retail GTA VI `CS_ScreenSpaceBentCones` (`fd6bee808eca9976` -> `*scene+0x10C0` `t67`)
             // cone-cone micro-crevice & POM specular/cavity occlusion (`1cd9bc63:004a30` / `d45b2b89:0055f0`):
             // applies to BOTH `NEE-AT` and `Mode::Reference` on glossy/metallic/clearcoat surfaces

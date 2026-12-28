@@ -208,12 +208,13 @@ inline bool RageComputeUV1(uint vbSlot, uint vbShift, uint v0, uint v1, uint v2,
     return true;
 }
 
-// BUG-17(a): Barycentric terrain layer-1 blend weight (`b01e713adfd1b66a:001a08..001ba8`):
-// reads `vb[+48]` (`+0x30`) `ubyte1 / 255.0` across all 3 vertices `(v0, v1, v2)` (falling back to
-// `vb[+4]` `ubyte1` if `+0x30` is absent).
-inline bool RageLoadTerrainBlendWeight(uint vbSlot, uint vbShift, uint v0, uint v1, uint v2, float2 bary, out float outW)
+// BUG-17(a): Barycentric `vb[+48]` (`+0x30`) vertex color `.rgba / 255.0` (falling back to `vb[+4]`):
+//   - `standard_{2,3,4}lyr*`: `.r` = primary layer blend weight, `.g` = normal blend offset
+//   - `terrain_lod_2lyr_*`:   `.g` = layer-1 blend weight
+//   - `standard_uber_{2,4,8}lyr*`: `.rgb` = layer vertex weights, `.a` = splat-vs-vertex blend factor
+inline bool RageLoadLayerBlendRGBA(uint vbSlot, uint vbShift, uint v0, uint v1, uint v2, float2 bary, out float4 outRGBA)
 {
-    outW = 0.0f;
+    outRGBA = float4(0.0f, 0.0f, 0.0f, 0.0f);
     ByteAddressBuffer vb = ResourceDescriptorHeap[NonUniformResourceIndex(vbSlot)];
     uint colHdr = vb.Load(48u + vbShift);
     uint colStride = (colHdr >> 3u) & 60u;
@@ -227,11 +228,32 @@ inline bool RageLoadTerrainBlendWeight(uint vbSlot, uint vbShift, uint v0, uint 
             return false;
     }
     uint bShift = colBase + vbShift;
-    float g0 = (float)((vb.Load(bShift + v0 * colStride) >> 8u) & 0xFFu);
-    float g1 = (float)((vb.Load(bShift + v1 * colStride) >> 8u) & 0xFFu);
-    float g2 = (float)((vb.Load(bShift + v2 * colStride) >> 8u) & 0xFFu);
-    outW = saturate((g0 * (1.0f - bary.x - bary.y) + g1 * bary.x + g2 * bary.y) * (1.0f / 255.0f));
+    uint c0 = vb.Load(bShift + v0 * colStride);
+    uint c1 = vb.Load(bShift + v1 * colStride);
+    uint c2 = vb.Load(bShift + v2 * colStride);
+    float w0 = 1.0f - bary.x - bary.y;
+    float r = (float)(c0 & 0xFFu) * w0 + (float)(c1 & 0xFFu) * bary.x + (float)(c2 & 0xFFu) * bary.y;
+    float g = (float)((c0 >> 8u) & 0xFFu) * w0 + (float)((c1 >> 8u) & 0xFFu) * bary.x + (float)((c2 >> 8u) & 0xFFu) * bary.y;
+    float b = (float)((c0 >> 16u) & 0xFFu) * w0 + (float)((c1 >> 16u) & 0xFFu) * bary.x + (float)((c2 >> 16u) & 0xFFu) * bary.y;
+    float a = (float)((c0 >> 24u) & 0xFFu) * w0 + (float)((c1 >> 24u) & 0xFFu) * bary.x + (float)((c2 >> 24u) & 0xFFu) * bary.y;
+    outRGBA = saturate(float4(r, g, b, a) * (1.0f / 255.0f));
     return true;
+}
+
+inline bool RageLoadLayerBlendRG(uint vbSlot, uint vbShift, uint v0, uint v1, uint v2, float2 bary, out float2 outRG)
+{
+    float4 rgba;
+    bool ok = RageLoadLayerBlendRGBA(vbSlot, vbShift, v0, v1, v2, bary, rgba);
+    outRG = rgba.rg;
+    return ok;
+}
+
+inline bool RageLoadTerrainBlendWeight(uint vbSlot, uint vbShift, uint v0, uint v1, uint v2, float2 bary, out float outW)
+{
+    float2 rg;
+    bool ok = RageLoadLayerBlendRG(vbSlot, vbShift, v0, v1, v2, bary, rg);
+    outW = rg.y;
+    return ok;
 }
 
 // Decode packed GTA VI vertex normal from RAGE VB byte-8 descriptor (`b96880482a17f632:163-190`):

@@ -633,7 +633,12 @@ fn commit_profile_values(m: u8, r: u8, n: u8, new_preset: u8, new_sub: u8, log_s
     }
     if m == 0 || prev.0 != m {
         frame_inputs::clear_rtxpt_avg_lum();
-        execute::reset_stage3_pending();
+        // BUG-21: Only clear in-flight `stage3_carry` when crossing Stock <-> RTXPT v2;
+        // clearing it on live RTXPT->Reference switches forced Frame 0 onto Arch-1 `run_frame()`
+        // (with `has_glass_layer=true` + `has_analytic_ocean=true`), contaminating `ref_accum`!
+        if (prev.0 == 0) != (m == 0) {
+            execute::reset_stage3_pending();
+        }
     }
     if (prev.0 == 0) != (m == 0) {
         // Switching Stock <-> RTXPT v2: flush stale pre-switch OMM queues and rebuild TLAS bottom table
@@ -1161,6 +1166,17 @@ pub(crate) fn classify_rage_shader(
                     | "cad2edef5ecea3ba"
                     | "577248728544d74b"
                     | "e9f044cc2135ac16"
+                    // BUG-22: All 8 `CS_FinalGather_*_1_*_*` variants (`t_RageBentCones` diffuse micro-occlusion):
+                    // must carry `DECOMM_COMPUTE_CAPTURE` so `can_fast_skip_compute` does not bypass
+                    // `intercept_dispatch` before we read `roots[1]+0x240` (`+0xDC/+0xE0/+0xE4/+0xF8/+0x1FC`)!
+                    | "50d8d611c254e5ed"
+                    | "d0e2a82c01b3fdf1"
+                    | "2dc364df5d3278b8"
+                    | "d19c3febe49c9d35"
+                    | "1990de5f0da40d2e"
+                    | "c940b98b5601d7a8"
+                    | "940c2635dc1312f4"
+                    | "20b29129b7ef19a1"
             ))
     {
         DECOMM_COMPUTE_CAPTURE

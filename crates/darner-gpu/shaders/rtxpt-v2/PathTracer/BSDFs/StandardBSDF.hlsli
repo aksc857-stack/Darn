@@ -48,6 +48,10 @@ static float g_DarnerNeeTrueRadius = 0.0f;
 static float g_DarnerNeeProxyRadius = 0.0f;
 // Exact retail `a9a0b814:@004870` & `78a7a69c:@005048` per-light backlit translucency scale (`rec[+0x3C][23:16] / 255`).
 static float g_DarnerNeeTranslucentScale = 1.0f;
+// BUG-22: Exact retail `CS_FinalGather` (`20b29129` / `940c2635` / `2dc364df`) `t_RageBentCones`
+// spherical-cap diffuse micro-occlusion `L0 = aoEff * (2 - aoEff)` for Vertex-1 indirect diffuse ONLY
+// (leaves Direct Sun, Direct Local Lights, Specular, and Bounce 2+ 100% untouched!).
+static float g_DarnerV1BentConeDiffVis = 1.0f;
 
 // `ShadingFlags.packedData` uses bits 0..18 in unmodified upstream RTXPT-v2 (`kTotalHeaderBitsX = 19`).
 // Pack 3-bit `matClass` in bits [19..21], 4-bit `aux01` in [22..25], 6-bit `param6_01` in [26..31].
@@ -1176,7 +1180,17 @@ struct StandardBSDF
         return bsdf.eval(wiLocal, woLocal);
 #else
         DarnerFalcorBSDF bsdf = DarnerFalcorBSDF::make(shadingData, data);
-        return bsdf.eval(wiLocal, woLocal);
+        float4 ev = bsdf.eval(wiLocal, woLocal);
+        // BUG-22: Apply retail `CS_FinalGather` `t_RageBentCones` diffuse micro-occlusion ONLY to
+        // Vertex-1 indirect sky NEE (`!g_DarnerNeeIsDirectLight`), keeping specular (`ev.a`) and
+        // all analytic Direct Sun / Local Lights 100% untouched (100% MIS-consistent with `sample()`).
+        if (!g_DarnerNeeIsDirectLight && g_DarnerV1BentConeDiffVis < 0.999f)
+        {
+            float totAvg = max(Average(ev.rgb), 1e-6f);
+            float specFrac = saturate(ev.a / totAvg);
+            ev.rgb *= lerp(g_DarnerV1BentConeDiffVis, 1.0f, specFrac);
+        }
+        return ev;
 #endif
     }
 
@@ -1202,6 +1216,13 @@ struct StandardBSDF
         valid = bsdf.sample(wiLocal, woLocal, result.pdf, result.weight, result.lobe, result.lobeP, preGeneratedSamples.xyz);
 #else
         valid = bsdf.sample(wiLocal, woLocal, result.pdf, result.weight, result.lobe, result.lobeP, preGeneratedSamples.xyzw);
+#endif
+#if !RTXPT_SHARC_TRAIN
+        if (valid && g_DarnerV1BentConeDiffVis < 0.999f
+            && ((result.lobe & ((uint)LobeType::DiffuseReflection | (uint)LobeType::DiffuseTransmission)) != 0u))
+        {
+            result.weight *= g_DarnerV1BentConeDiffVis;
+        }
 #endif
         result.wo = shadingData.FromLocal(woLocal);
         return valid;
@@ -1291,10 +1312,16 @@ struct StandardBSDF
 
         DarnerFalcorBSDF bsdf = DarnerFalcorBSDF::make(shadingData, data);
         result.wo = shadingData.FromLocal(woLocal);
-        float3 refEval = (bsdf.darnerClass == DARNER_BSDF_CLASS_HAIR)
-            ? bsdf.evalHairIndirect(wiLocal, woLocal).rgb
-            : bsdf.eval(wiLocal, woLocal).rgb;
-        result.weight = min(refEval / result.pdf, float3(16.0f, 16.0f, 16.0f));
+        float4 refEv = (bsdf.darnerClass == DARNER_BSDF_CLASS_HAIR)
+            ? bsdf.evalHairIndirect(wiLocal, woLocal)
+            : bsdf.eval(wiLocal, woLocal);
+        if (g_DarnerV1BentConeDiffVis < 0.999f)
+        {
+            float totAvg = max(Average(refEv.rgb), 1e-6f);
+            float specFrac = saturate(refEv.a / totAvg);
+            refEv.rgb *= lerp(g_DarnerV1BentConeDiffVis, 1.0f, specFrac);
+        }
+        result.weight = min(refEv.rgb / result.pdf, float3(16.0f, 16.0f, 16.0f));
         result.lobe = (uint)(woLocal.z > 0.f ? (uint)LobeType::DiffuseReflection : (uint)LobeType::DiffuseTransmission);
         return true;
     }

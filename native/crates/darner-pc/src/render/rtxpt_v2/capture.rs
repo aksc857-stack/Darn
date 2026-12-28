@@ -502,6 +502,53 @@ pub(crate) unsafe fn intercept_dispatch(
     // keep camera/water/glass metadata capture alive, and skip redundant console RTGI/shadow passes!
     let bits = super::decomm_bits_for(hash);
     if (bits & super::DECOMM_COMPUTE_REDUNDANT) != 0 && super::skip_rage_rt_mode() != 0 {
+        // BUG-22: Capture live retail `CS_FinalGather_*_1_*_*` `t_RageBentCones` diffuse micro-occlusion
+        // CBV (`roots[1]+0x240` = entry 18) before skipping the pass.
+        if matches!(
+            hash,
+            0x50d8_d611_c254_e5ed
+                | 0xd0e2_a82c_01b3_fdf1
+                | 0x2dc3_64df_5d32_78b8
+                | 0xd19c_3feb_e49c_9d35
+                | 0x1990_de5f_0da4_0d2e
+                | 0xc940_b98b_5601_d7a8
+                | 0x940c_2635_dc13_12f4
+                | 0x20b2_9129_b7ef_19a1
+        ) {
+            let mut fg_buf = [0u8; 0x200];
+            // SAFETY: caller's contract (`roots[1]` entry 18 = `+0x240` pass CBV).
+            let ok = unsafe { read_cbv_bytes(rec, pipe, 1, 18, &mut fg_buf) };
+            static ONCE_FG_PROBE: std::sync::Once = std::sync::Once::new();
+            if ok {
+                let opaque_str = f32::from_le_bytes(fg_buf[0xDC..0xE0].try_into().unwrap());
+                let exp_near = f32::from_le_bytes(fg_buf[0xE0..0xE4].try_into().unwrap());
+                let exp_far = f32::from_le_bytes(fg_buf[0xE4..0xE8].try_into().unwrap());
+                let trans_str = f32::from_le_bytes(fg_buf[0xF8..0xFC].try_into().unwrap());
+                let exp_far_alt = f32::from_le_bytes(fg_buf[0x1FC..0x200].try_into().unwrap());
+                ONCE_FG_PROBE.call_once(|| {
+                    tracing::info!(
+                        hash = format_args!("{hash:016x}"),
+                        opaque_str,
+                        trans_str,
+                        exp_near,
+                        exp_far,
+                        exp_far_alt,
+                        "RTXPT v2 CS_FinalGather CBV raw read (roots[1]+0x240)"
+                    );
+                });
+                frame_inputs::note_bent_cone_diff_params(opaque_str, trans_str, exp_near, exp_far, exp_far_alt);
+            } else {
+                ONCE_FG_PROBE.call_once(|| {
+                    // SAFETY: diagnostic check of slot 1 entry 18 descriptor size.
+                    let sz = unsafe { rec.bytes_said(pipe, 1, 18) };
+                    tracing::warn!(
+                        hash = format_args!("{hash:016x}"),
+                        bytes_said = ?sz,
+                        "RTXPT v2 CS_FinalGather CBV read failed at roots[1] entry 18"
+                    );
+                });
+            }
+        }
         // Keep Native `rr.rs` camera / water / glass notes alive even when skipping the pass.
         if matches!(
             hash,

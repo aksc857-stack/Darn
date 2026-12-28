@@ -273,6 +273,11 @@ pub struct FrameSnapshot {
     pub has_bent_cone_spec_strength: bool,
     pub bent_cone_spec_curve: [f32; 3],
     pub has_bent_cone_spec_curve: bool,
+    /// Live GTA VI retail `CS_FinalGather` (`20b29129` / `940c2635` / `2dc364df`) `t_RageBentCones`
+    /// diffuse micro-occlusion parameters from `roots[1]+0x240`:
+    /// `[packed(opaqueStr +0xDC, transStr +0xF8), expNear (+0xE0), expIndoor (+0xE4), expOutdoor (+0x1FC)]`.
+    pub bent_cone_diff_params: [f32; 4],
+    pub has_bent_cone_diff_params: bool,
 }
 
 static SNAPSHOT: OnceLock<Mutex<Arc<FrameSnapshot>>> = OnceLock::new();
@@ -1208,6 +1213,54 @@ pub(crate) fn note_bent_cone_spec_curve(rough_slope: f32, vis_min: f32, vis_max:
     with_state_mut(|s| {
         s.bent_cone_spec_curve = [rough_slope, vis_min, vis_max];
         s.has_bent_cone_spec_curve = true;
+    });
+}
+
+/// Captures retail `CS_FinalGather` (`20b29129` / `940c2635` / `2dc364df`) `t_RageBentCones`
+/// diffuse micro-occlusion CBV parameters from `roots[1]+0x240`:
+/// `+0xDC` opaque strength, `+0xF8` translucent (`matId == 5`) strength, `+0xE0` near exp,
+/// `+0xE4` far exp, `+0x1FC` alt far exp.
+pub(crate) fn note_bent_cone_diff_params(
+    opaque_str: f32,
+    trans_str: f32,
+    exp_near: f32,
+    exp_far: f32,
+    exp_far_alt: f32,
+) {
+    if super::freeze::is_frozen()
+        || !opaque_str.is_finite()
+        || !trans_str.is_finite()
+        || !exp_near.is_finite()
+        || !exp_far.is_finite()
+        || !(0.0..=4.0).contains(&opaque_str)
+        || !(0.0..=4.0).contains(&trans_str)
+        || !(0.05..=8.0).contains(&exp_near)
+        || !(0.05..=8.0).contains(&exp_far)
+    {
+        return;
+    }
+    static ONCE_DIFF_BC: std::sync::Once = std::sync::Once::new();
+    ONCE_DIFF_BC.call_once(|| {
+        tracing::info!(
+            opaque_str,
+            trans_str,
+            exp_near,
+            exp_far,
+            exp_far_alt,
+            "RTXPT v2 captured live CS_FinalGather (roots[1]+0x240) BentCones diffuse micro-occlusion CBV"
+        );
+    });
+    let exp_out = if exp_far_alt.is_finite() && (0.05..=8.0).contains(&exp_far_alt) {
+        exp_far_alt
+    } else {
+        exp_far
+    };
+    let op_u16 = ((opaque_str.clamp(0.0, 4.0) / 4.0) * 65535.0).round() as u32;
+    let tr_u16 = ((trans_str.clamp(0.0, 4.0) / 4.0) * 65535.0).round() as u32;
+    let packed_str = f32::from_bits((op_u16 & 0xFFFF) | ((tr_u16 & 0xFFFF) << 16));
+    with_state_mut(|s| {
+        s.bent_cone_diff_params = [packed_str, exp_near, exp_far, exp_out];
+        s.has_bent_cone_diff_params = true;
     });
 }
 

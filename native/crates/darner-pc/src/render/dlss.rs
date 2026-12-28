@@ -723,6 +723,13 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     None
                 }
                 .or_else(|| {
+                    // BUG-21: Under Arch 2A `Mode::Reference`, never fall back to Arch-1 `run_frame`
+                    // (which binds `has_glass_layer=true` and would contaminate `ref_accum`!).
+                    if super::rtxpt_v2::arch2a_enabled()
+                        && super::rtxpt_v2::mode() == super::rtxpt_v2::Mode::Reference
+                    {
+                        return None;
+                    }
                     super::rtxpt_v2::execute::run_frame(
                         &v2_list,
                         render,

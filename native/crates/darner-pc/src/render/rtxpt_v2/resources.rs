@@ -752,14 +752,16 @@ impl PersistentResources {
         &self,
         ring: usize,
         data: &[f32],
+        bent_cone_diff_params: [f32; 4],
         bent_cone_params: [f32; 4],
         pom_params: [f32; 4],
         mat_tuning: [f32; 4],
     ) -> (u64, u32) {
         let slot = ring % RING_SLOTS;
         let off = (slot as u64) * 8192;
-        // Reserve [509] for BentCones specOcc, [510] for POM/s0, [511] for *scene+0x2C0 mat tuning.
-        let max_floats = (8192 - 48) / std::mem::size_of::<f32>();
+        // Reserve [508] for BentCones diffuse (CS_FinalGather), [509] for BentCones specOcc,
+        // [510] for POM/s0, [511] for *scene+0x2C0 mat tuning.
+        let max_floats = (8192 - 64) / std::mem::size_of::<f32>();
         let count_f32 = data.len().min(max_floats);
         // SAFETY: `cloud_params_ptr` is permanently mapped for `RING_SLOTS * 8192` bytes.
         unsafe {
@@ -767,6 +769,11 @@ impl PersistentResources {
                 data.as_ptr().cast::<u8>(),
                 self.cloud_params_ptr.add(off as usize),
                 count_f32 * std::mem::size_of::<f32>(),
+            );
+            std::ptr::copy_nonoverlapping(
+                bent_cone_diff_params.as_ptr().cast::<u8>(),
+                self.cloud_params_ptr.add((off as usize) + 508 * 16),
+                16,
             );
             std::ptr::copy_nonoverlapping(
                 bent_cone_params.as_ptr().cast::<u8>(),

@@ -2,7 +2,7 @@
 //! 360-degree + adjacent-MLO-room local lights (DARNER_LIGHT_OMNI=1), MLO roomId tagging
 //! (DARNER_MLO_ROOMID=1), HD BVH LOD0 + < 10 cm clutter promotion, and 100% vanilla Stock auto-revert.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 pub(crate) fn install(base: usize, hooks: &darner_game::hooks::Hooks) {
     darner_input::set_virtual_sticks_provider(|| {
@@ -23,6 +23,173 @@ static MAT_SHADER_TABLE_GLOBAL: AtomicUsize = AtomicUsize::new(0);
 static MAT_TEX_HEAP_BASE_GLOBAL: AtomicUsize = AtomicUsize::new(0);
 static MAT_ROUTE_IDX_GLOBAL: AtomicUsize = AtomicUsize::new(0);
 static MAT_HIT_RECORDS_GLOBAL: AtomicUsize = AtomicUsize::new(0);
+static MAT_SHADER_REG_COUNT_GLOBAL: AtomicUsize = AtomicUsize::new(0);
+static MAT_SHADER_REG_SLOTS_GLOBAL: AtomicUsize = AtomicUsize::new(0);
+static MAT_SHADER_DEF_POOL_GLOBAL: AtomicUsize = AtomicUsize::new(0);
+
+// BUG-17(a): Lock-free type_id -> layered_kind lookup populated once from GTA VI's retail
+// shader registry (sub_14325D710: 0x8420AA0, 0x8420AA8, 0xAB83EC0).
+//   0 = standard single-layer
+//   1 = standard_2lyr* (cbv0 +0x50 = L1 tile)
+//   2 = standard_2lyr_pxm* (cbv0 +0x54 = L1 tile)
+//   3 = standard_3lyr* (cbv0 +0x50/+0xA4 = L1/L2 tiles)
+//   4 = standard_4lyr* (cbv0 +0x50/+0xA4/+0xF4 = L1/L2/L3 tiles)
+static SHADER_LAYERED_INIT: AtomicU8 = AtomicU8::new(0);
+static SHADER_LAYERED_TABLE: [AtomicU8; 2048] = {
+    const ZERO: AtomicU8 = AtomicU8::new(0);
+    [ZERO; 2048]
+};
+
+#[inline]
+fn classify_shader_layered_kind(joaat: u32) -> u8 {
+    match joaat {
+        // Family 1: standard_2lyr* (non-PXM, cbv0 +0x50 = L1 tile)
+        0xCD8C_EB5E // standard_2lyr_ground
+        | 0x77D8_AB27 // standard_2lyr
+        | 0x002D_A175 // standard_2lyr_secmo
+        | 0x4CE5_3879 // standard_2lyr_cutout_hbb_ground
+        | 0xB734_9A95 // standard_2lyr_cutout_hbb
+        | 0x6F58_E927 // standard_2lyr_cutout_hbb_secmo
+        | 0x0736_A81C // standard_2lyr_doublesided
+        | 0xDCEF_5C09 // standard_2lyr_doublesided_secmo
+        | 0x8829_80F7 // standard_2lyr_fabric
+        | 0xE467_AC43 // standard_2lyr_fabric_secmo
+        | 0xBB92_642A // standard_2lyr_anisotropy
+        | 0x9A78_7B8E // standard_2lyr_fabric_anisotropy
+        | 0x91FA_3873 // standard_2lyr_fabric_anisotropy_secmo
+        | 0x731F_750D // standard_2lyr_iridescence
+        | 0x281E_9287 // standard_2lyr_interior
+        | 0x6D8B_28B2 // standard_2lyr_curved_interior
+        | 0x7F04_A63A // standard_2lyr_roadsign
+        | 0xB618_26E9 // trunk_2lyr
+        | 0xE1B1_44EC // prop_2lyr_procedural_batch
+        | 0x0F5E_3253 // prop_batch_2lyr_cutout_hbb
+        | 0xB9C1_59DA // prop_batch_2lyr_roadsign
+        => 1,
+        // Family 2: standard_2lyr_pxm* (PXM-shifted cbv0 +0x54 = L1 tile)
+        0x1251_CAE5 // standard_2lyr_pxm_ground
+        | 0xB217_B263 // standard_2lyr_pxm
+        | 0x4DBC_AECB // standard_2lyr_pxm_interior
+        | 0x0C4E_8082 // standard_2lyr_fabric_pxm
+        | 0xF4E4_9239 // prop_batch_standard_2lyr_pxm
+        => 2,
+        // Family 3: standard_3lyr*
+        0x1485_1398 // standard_3lyr_ground
+        | 0x60CA_0367 // standard_3lyr
+        | 0x81BC_C254 // standard_3lyr_secmo
+        | 0x2B95_17C6 // prop_batch_3lyr
+        | 0xFFAF_9417 // standard_3lyr_pxm
+        | 0x7C2E_18F4 // standard_3lyr_pxm_ground
+        => 3,
+        // Family 4: standard_4lyr*
+        0x4C8A_2879 // standard_4lyr_ground
+        | 0xBD5A_AE59 // standard_4lyr
+        | 0xA799_F95A // standard_4lyr_secmo
+        | 0x824A_AB32 // standard_4lyr_iridescence
+        | 0x7628_E141 // standard_4lyr_pxm
+        | 0xC197_E6A3 // standard_4lyr_pxm_ground
+        => 4,
+        // Family 5: standard_uber_2lyr* (R[+0x40] tex + R[+0x38] cbv1 UV tiling + splat/vc1)
+        0x86C1_26F5 // standard_uber_2lyr_pxm_hbb
+        => 5,
+        // Family 6: standard_uber_4lyr* / 8lyr (matId == 26 pebbled parking-lot asphalt!)
+        0x88A3_2075 // standard_uber_4lyr
+        | 0x388F_8FB6 // standard_uber_4lyr_dfm_dm_hbb
+        | 0xF8E1_F225 // standard_uber_4lyr_dfm_dm_hbb_uv3
+        | 0x61FA_D45C // standard_uber_4lyr_dpm_dfm_dm_hbb
+        | 0x4049_7278 // standard_uber_4lyr_dpm_dfm_dm_hbb_uv3
+        | 0x61E0_9DF7 // standard_uber_4lyr_dpm_dm_hbb
+        | 0x0AD5_4CB9 // standard_uber_4lyr_dpm_dm_hbb_uv3
+        | 0xD5BD_C029 // standard_uber_4lyr_hbo_dm_hbb
+        | 0x6F96_8246 // standard_uber_4lyr_mud_dm_hbb
+        | 0x1AE1_7FD6 // standard_uber_4lyr_mud_dm_hbb_uv3
+        | 0x5A71_E7E1 // standard_uber_4lyr_pxm
+        | 0x4A57_9BBF // standard_uber_4lyr_pxm_hbb
+        | 0xB21F_1BA5 // standard_uber_4lyr_pxm_hbb_fixuv1
+        | 0x27E5_C49D // standard_uber_4lyr_pxm_hbb_uv3
+        | 0x1009_8C2C // standard_uber_4lyr_pxm_uv3
+        | 0x360E_396B // standard_uber_4lyr_spx_dm_hbb
+        | 0x76FC_FF28 // standard_uber_4lyr_spx_dm_hbb_uv3
+        | 0x7543_CEFC // standard_uber_4lyr_uv3
+        | 0x509A_2E3C // standard_uber_8lyr_pxm_hbb
+        => 6,
+        _ => 0,
+    }
+}
+
+/// Lazily scans GTA VI's live shader registry once and returns layered_kind (0..=4) for 	ype_id.
+///
+/// # Safety
+/// Reads validated retail global pointers populated by sub_14325D710.
+#[inline]
+unsafe fn lookup_shader_layered_kind(type_id: u16) -> u8 {
+    if SHADER_LAYERED_INIT.load(Ordering::Acquire) == 0
+        && SHADER_LAYERED_INIT.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    {
+        let cnt_g = MAT_SHADER_REG_COUNT_GLOBAL.load(Ordering::Acquire);
+        let slots_g = MAT_SHADER_REG_SLOTS_GLOBAL.load(Ordering::Acquire);
+        let pool_g = MAT_SHADER_DEF_POOL_GLOBAL.load(Ordering::Acquire);
+        if cnt_g != 0 && slots_g != 0 && pool_g != 0 {
+            // SAFETY: retail globals initialized before any 0x4EE0570 call.
+            let count = unsafe { *(cnt_g as *const u32) } as usize;
+            // SAFETY: retail pointer to { joaat: u32, def_off: u32 }[count].
+            let slots_ptr = unsafe { *(slots_g as *const usize) };
+            // SAFETY: retail shader def pool base pointer.
+            let pool_base = unsafe { *(pool_g as *const usize) };
+            if count > 0 && count <= 16_384 && is_valid_user_ptr(slots_ptr) && is_valid_user_ptr(pool_base) {
+                let mut matched = 0u32;
+                let mut f_counts = [0u32; 7];
+                for i in 0..count {
+                    // SAFETY: i < count within live retail registry array.
+                    let pair = unsafe { *((slots_ptr + i * 8) as *const [u32; 2]) };
+                    let joaat = pair[0];
+                    let def_off = pair[1] as usize;
+                    if joaat == 0 || def_off == 0 {
+                        continue;
+                    }
+                    let kind = classify_shader_layered_kind(joaat);
+                    if kind == 0 {
+                        continue;
+                    }
+                    let def_addr = pool_base.wrapping_add(def_off);
+                    if !is_valid_user_ptr(def_addr) {
+                        continue;
+                    }
+                    // SAFETY: def + 0xCFC active flag & def + 0xD14 	ype_id per sub_14325D710.
+                    let active = unsafe { *((def_addr + 0xCFC) as *const u8) };
+                    if active == 0 {
+                        continue;
+                    }
+                    // SAFETY: def + 0xD14 holds u16 	ype_id.
+                    let tid = unsafe { *((def_addr + 0xD14) as *const u16) } as usize;
+                    if tid < SHADER_LAYERED_TABLE.len() {
+                        SHADER_LAYERED_TABLE[tid].store(kind, Ordering::Relaxed);
+                        matched += 1;
+                        f_counts[kind as usize] += 1;
+                    }
+                }
+                tracing::info!(
+                    registry_count = count,
+                    matched_layered = matched,
+                    f2 = f_counts[1],
+                    f2_pxm = f_counts[2],
+                    f3 = f_counts[3],
+                    f4 = f_counts[4],
+                    f5_uber2 = f_counts[5],
+                    f6_uber4 = f_counts[6],
+                    "hook: initialized retail multi-layer ground/road shader registry (BUG-17a)"
+                );
+            }
+        }
+        SHADER_LAYERED_INIT.store(2, Ordering::Release);
+    }
+    let idx = usize::from(type_id);
+    if idx < SHADER_LAYERED_TABLE.len() {
+        SHADER_LAYERED_TABLE[idx].load(Ordering::Relaxed)
+    } else {
+        0
+    }
+}
 static MAT_GET_VEH_SHADER_FX_FN: AtomicUsize = AtomicUsize::new(0);
 static MAT_GET_VEH_MOD_BY_CAT_FN: AtomicUsize = AtomicUsize::new(0);
 static MAT_VEH_GET_PAINT_RGB_FN: AtomicUsize = AtomicUsize::new(0);
@@ -752,7 +919,8 @@ extern "system" fn mat_build_hit_record_detour(
                     | ((schema_kind & 3) << 16)
                     | (u32::from(is_alpha_glass) << 18)
                     | (u32::from(diff_is_non_albedo) << 19)
-                    | (u32::from(has_diffuse_alpha) << 20),
+                    | (u32::from(has_diffuse_alpha) << 20)
+                    | (u32::from(if schema_kind == 0 || schema_kind == 2 { lookup_shader_layered_kind(type_id) & 7 } else { 0 }) << 21),
                 pbr_packed0: flags,
                 diffuse_srv_check: diffuse_srv,
             },
@@ -873,6 +1041,9 @@ fn material_sidecar(base: usize, hooks: &darner_game::hooks::Hooks) {
     MAT_TEX_HEAP_BASE_GLOBAL.store(base + m.tex_heap_base_global, Ordering::Release);
     MAT_ROUTE_IDX_GLOBAL.store(base + m.route_idx_global, Ordering::Release);
     MAT_HIT_RECORDS_GLOBAL.store(base + m.hit_records_global, Ordering::Release);
+    MAT_SHADER_REG_COUNT_GLOBAL.store(base + m.shader_registry_count_global, Ordering::Release);
+    MAT_SHADER_REG_SLOTS_GLOBAL.store(base + m.shader_registry_slots_global, Ordering::Release);
+    MAT_SHADER_DEF_POOL_GLOBAL.store(base + m.shader_def_pool_base_global, Ordering::Release);
     MAT_GET_VEH_SHADER_FX_FN.store(base + m.get_veh_shader_effect_rva, Ordering::Release);
     MAT_GET_VEH_MOD_BY_CAT_FN.store(base + m.get_veh_mod_by_cat_rva, Ordering::Release);
     MAT_VEH_GET_PAINT_RGB_FN.store(base + m.veh_get_paint_item_rgb_rva, Ordering::Release);
@@ -952,6 +1123,12 @@ static BVH_PROXY_FLAGS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU
 static BVH_IMPOSTOR_CULL_DEG_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
 static BVH_DYN_CULL_DEG_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
 static BVH_INTERIOR_CULL_DEG_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+static BVH_OUTDOOR_BATCH_DEG_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+static BVH_OUTDOOR_PROP_DEG_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+static BVH_GRASS_M_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+static BVH_GRASS_CULL_DEG_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+static BVH_WIND_FOLIAGE_M_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+static BVH_CLOTH_M_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
 static BVH_INTERIOR_CULL_FLAG_ADDR: AtomicUsize = AtomicUsize::new(0);
 static BVH_MAIN_SCENE_PTR: AtomicUsize = AtomicUsize::new(0);
 static BVH_CONFIG_AT: AtomicUsize = AtomicUsize::new(0);
@@ -964,6 +1141,11 @@ static BVH_LOD0_VEHICLE: AtomicU64 = AtomicU64::new(0);
 static BVH_LOD0_PED: AtomicU64 = AtomicU64::new(0);
 static BVH_LOD0_COMP: AtomicU64 = AtomicU64::new(0);
 static BVH_VEH_COLLECT_LOD0: AtomicU64 = AtomicU64::new(0);
+static BVH_GRASS_BATCH_ADDED: AtomicU64 = AtomicU64::new(0);
+static BVH_ENTITY_BATCH_ADDED: AtomicU64 = AtomicU64::new(0);
+static BVH_CLOTH_ADDED: AtomicU64 = AtomicU64::new(0);
+static BVH_GRASS_PHASE_VIS_PROMOTED: AtomicU64 = AtomicU64::new(0);
+static BVH_TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
 static BVH_CLUTTER_PROMOTE_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static BVH_CLUTTER_INIT_RT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static BVH_CLUTTER_PHASE_VIS_ORIG: AtomicUsize = AtomicUsize::new(0);
@@ -1117,11 +1299,25 @@ extern "system" fn clutter_init_phase_vis_detour(entity: *mut u8, a2: u32, a3: u
     let original: Orig = unsafe { std::mem::transmute(BVH_CLUTTER_PHASE_VIS_ORIG.load(Ordering::Acquire)) };
     original(entity, a2, a3, a4);
     if BVH_CLUTTER_PROMOTE_ENABLED.load(Ordering::Relaxed) && !entity.is_null() {
-        // SAFETY: `entity` is a live `CEntity*`; `+0x20` is `CBaseModelInfo*` (`0x52912A0`) and
-        // `+0x98` is `u16 m_phaseVisFlags` (`0x529153E`).
+        // SAFETY: `entity` is a live `CEntity*`; `+0x20` is `CBaseModelInfo*` (`0x52912A0`),
+        // `+0x30` is `eEntityType` (`13 = CGrassBatch`), and `+0x98` is `u16 m_phaseVisFlags` (`0x529153E`).
         unsafe {
             let vis = entity.add(0x98).cast::<u16>().read();
-            if vis != 0 && (vis & 0x0080) == 0 {
+            let ent_type = entity.add(0x30).read();
+            if ent_type == 13 && vis != 0 && (vis & 0x0080) == 0 {
+                entity.add(0x98).cast::<u16>().write(vis | 0x0080);
+                let n = BVH_GRASS_PHASE_VIS_PROMOTED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n == 32 || n.is_multiple_of(512) {
+                    let mi = entity.add(0x20).cast::<*const u8>().read();
+                    let mi_ba = if !mi.is_null() { mi.add(0xBA).read() } else { 0 };
+                    tracing::info!(
+                        promoted_grass = n,
+                        old_vis = format_args!("{vis:#06x}"),
+                        mi_ba = format_args!("{mi_ba:#04x}"),
+                        "hook: preserved VIS_PHASE_MASK_RAYTRACING on CGrassBatch entity (0x5291290)"
+                    );
+                }
+            } else if vis != 0 && (vis & 0x0080) == 0 {
                 let model_info = entity.add(0x20).cast::<*const u8>().read();
                 if !model_info.is_null() && (model_info.add(0xBA).read() & 0x80) != 0 {
                     let radius = model_info.add(0x2C).cast::<f32>().read();
@@ -1372,17 +1568,57 @@ extern "system" fn bvh_scene_apply_detour(quality: u32) {
         // SAFETY: offset +0x74 holds the primary BVH range in metres.
         unsafe { cfg.add(0x74).cast::<f32>().write(range_m) };
     }
-    if let Some(dyn_m) = parse_bvh_f32_env("DARNER_BVH_DYN_BLAS_M", 16.0, 512.0) {
-        // SAFETY: offset +0x48 holds the dynamic/instanced high-detail BLAS range in metres.
-        unsafe { cfg.add(0x48).cast::<f32>().write(dyn_m) };
+    if let Some(wind_m) = parse_bvh_f32_env("DARNER_BVH_WIND_FOLIAGE_M", 0.0, 256.0)
+        .or_else(|| parse_bvh_f32_env("DARNER_BVH_DYN_BLAS_M", 0.0, 512.0))
+        .or_else(|| unified.then_some(0.0))
+    {
+        BVH_WIND_FOLIAGE_M_BITS.store(wind_m.to_bits(), Ordering::Release);
+        // SAFETY: Retail Tier 4 PC-Max (`0x145C137B0` / `0x143269CD0`): `+0x44` enables wind-animated
+        // foliage BLASes (`InstanceMask=0x60`) and `+0x48` sets max radius in metres (Tier 4 = 48m).
+        unsafe {
+            cfg.add(0x44).write(u8::from(wind_m > 0.0));
+            cfg.add(0x48).cast::<f32>().write(wind_m);
+        }
     }
-    if let Some(detail_m) = parse_bvh_f32_env("DARNER_BVH_DETAIL_M", 8.0, 256.0) {
-        // SAFETY: offset +0x54 holds the animated BVH skinning distance threshold in metres.
-        unsafe { cfg.add(0x54).cast::<f32>().write(detail_m) };
+    if let Some(grass_m) = parse_bvh_f32_env("DARNER_BVH_GRASS_M", 0.0, 128.0)
+        .or_else(|| parse_bvh_f32_env("DARNER_BVH_DETAIL_M", 0.0, 256.0))
+        .or_else(|| unified.then_some(48.0))
+    {
+        BVH_GRASS_M_BITS.store(grass_m.to_bits(), Ordering::Release);
+        // SAFETY: Retail Tier 4 PC-Max (`0x140A1EDD1` `scanDesc+0x790` & `0x143268480` `rt_grass_batch_collect`):
+        // `+0x54` sets the native `CGrassBatch` (`eEntityType 13`) BVH radius in metres (default 18m with 0 deg
+        // angular cull puts 100% of foreground/near grass clumps into `SceneBVH` without overflowing 8192 TLAS cap).
+        unsafe { cfg.add(0x54).cast::<f32>().write(grass_m) };
     }
-    if let Some(near_m) = parse_bvh_f32_env("DARNER_BVH_NEAR_M", 32.0, 256.0) {
-        // SAFETY: offset +0x5C holds the near high-detail BVH threshold in metres.
-        unsafe { cfg.add(0x5C).cast::<f32>().write(near_m) };
+    if let Some(grass_deg) = parse_bvh_f32_env("DARNER_BVH_GRASS_CULL_DEG", 0.0, 5.0)
+        .or_else(|| unified.then_some(0.0))
+    {
+        BVH_GRASS_CULL_DEG_BITS.store(grass_deg.to_bits(), Ordering::Release);
+        // SAFETY: `cfg + 0x2C` (slot 11 = `CGrassBatch`): `0.0` bypasses timecycle-inflated angular cull (`tcMult * 0 == 0`).
+        unsafe { cfg.add(0x2C).cast::<f32>().write(grass_deg) };
+    }
+    if let Some(cloth_m) = parse_bvh_f32_env("DARNER_BVH_CLOTH_M", 0.0, 256.0)
+        .or_else(|| parse_bvh_f32_env("DARNER_BVH_NEAR_M", 0.0, 256.0))
+        .or_else(|| unified.then_some(64.0))
+    {
+        BVH_CLOTH_M_BITS.store(cloth_m.to_bits(), Ordering::Release);
+        // SAFETY: Retail Tier 4 PC-Max (`0x143268D30` / `0x1432694E0`): `+0x58` enables dynamic cloth /
+        // flags / Verlet soft-body BLASes (`InstanceMask=0x04`) and `+0x5C` sets radius (Tier 4 = 64m).
+        unsafe {
+            cfg.add(0x58).write(u8::from(cloth_m > 0.0));
+            cfg.add(0x5C).cast::<f32>().write(cloth_m);
+        }
+    }
+    if unified {
+        let out_batch_deg = parse_bvh_f32_env("DARNER_BVH_OUTDOOR_BATCH_DEG", 0.15, 5.0).unwrap_or(1.25);
+        let out_prop_deg = parse_bvh_f32_env("DARNER_BVH_OUTDOOR_PROP_DEG", 0.15, 5.0).unwrap_or(1.35);
+        BVH_OUTDOOR_BATCH_DEG_BITS.store(out_batch_deg.to_bits(), Ordering::Release);
+        BVH_OUTDOOR_PROP_DEG_BITS.store(out_prop_deg.to_bits(), Ordering::Release);
+        // SAFETY: `cfg + 0x28` (slot 10 = `CEntityBatch` ferns/bushes/weeds) & `cfg + 0x30` (slot 12 = small props).
+        unsafe {
+            cfg.add(0x28).cast::<f32>().write(out_batch_deg);
+            cfg.add(0x30).cast::<f32>().write(out_prop_deg);
+        }
     }
     if let Some(fol_m) = parse_bvh_f32_env("DARNER_BVH_FOLIAGE_M", 16.0, 512.0) {
         // SAFETY: offset +0x164 holds the instanced foliage near-detail threshold in metres.
@@ -1472,6 +1708,12 @@ extern "system" fn bvh_scene_add_entity_detour(
     }
     // SAFETY: `cd` is a valid non-null `CDrawableEntity*`; `+0x138` is its `u8` entity type.
     let etype = unsafe { cd.add(0x138).read() };
+    match etype {
+        0x08 => { BVH_GRASS_BATCH_ADDED.fetch_add(1, Ordering::Relaxed); }
+        0x06 => { BVH_ENTITY_BATCH_ADDED.fetch_add(1, Ordering::Relaxed); }
+        0x02 | 0x17 => { BVH_CLOTH_ADDED.fetch_add(1, Ordering::Relaxed); }
+        _ => {}
+    }
     // Fast-path: 95%+ of `0x22C3E0` calls are static world props (`etype` not ped/vehicle/MLO-comp).
     // Tail-call immediately without touching `main_scene`, `soft_cap`, or atomic counters.
     if !matches!(etype, 0 | 1 | 0x15 | 0x19) {
@@ -1600,14 +1842,38 @@ extern "system" fn bvh_scene_collect_detour(scene: *mut u8) {
                     // Only apply tight `cfg + 0x28` (slot 10) & `cfg + 0x30` (slot 12) thresholds while
                     // the camera is actually inside an interior (`0x148527E00 != 0`), keeping outdoor
                     // `entity_count` flat (~2000, zero 8192-attribute overflow or CPU stall!).
+                    let out_batch_bits = BVH_OUTDOOR_BATCH_DEG_BITS.load(Ordering::Relaxed);
+                    let out_prop_bits = BVH_OUTDOOR_PROP_DEG_BITS.load(Ordering::Relaxed);
                     if dyn_cull_bits != u32::MAX {
-                        let v = if in_interior { f32::from_bits(dyn_cull_bits) } else { 1.50 };
+                        let out_v = if out_batch_bits != u32::MAX { f32::from_bits(out_batch_bits) } else { 1.50 };
+                        let v = if in_interior { f32::from_bits(dyn_cull_bits) } else { out_v };
                         scene.add(0x2D8).cast::<f32>().write(v);
                     }
                     if int_cull_bits != u32::MAX {
                         let int_cull_f = f32::from_bits(int_cull_bits);
-                        scene.add(0x2E0).cast::<f32>().write(if in_interior { int_cull_f } else { 1.50 });
+                        let out_v = if out_prop_bits != u32::MAX { f32::from_bits(out_prop_bits) } else { 1.50 };
+                        scene.add(0x2E0).cast::<f32>().write(if in_interior { int_cull_f } else { out_v });
                         scene.add(0x2EC).cast::<f32>().write(int_cull_f.min(0.15));
+                    }
+                    let grass_deg_bits = BVH_GRASS_CULL_DEG_BITS.load(Ordering::Relaxed);
+                    if grass_deg_bits != u32::MAX {
+                        scene.add(0x2DC).cast::<f32>().write(f32::from_bits(grass_deg_bits));
+                    }
+                    let grass_m_bits = BVH_GRASS_M_BITS.load(Ordering::Relaxed);
+                    if grass_m_bits != u32::MAX {
+                        scene.add(0x304).cast::<f32>().write(f32::from_bits(grass_m_bits));
+                    }
+                    let wind_m_bits = BVH_WIND_FOLIAGE_M_BITS.load(Ordering::Relaxed);
+                    if wind_m_bits != u32::MAX {
+                        let wind_m = f32::from_bits(wind_m_bits);
+                        scene.add(0x2F4).write(u8::from(wind_m > 0.0));
+                        scene.add(0x2F8).cast::<f32>().write(wind_m);
+                    }
+                    let cloth_m_bits = BVH_CLOTH_M_BITS.load(Ordering::Relaxed);
+                    if cloth_m_bits != u32::MAX {
+                        let cloth_m = f32::from_bits(cloth_m_bits);
+                        scene.add(0x308).write(u8::from(cloth_m > 0.0));
+                        scene.add(0x30C).cast::<f32>().write(cloth_m);
                     }
                     let grid_bits = BVH_GRID_CELL_M_BITS.load(Ordering::Relaxed);
                     if grid_bits != u32::MAX {
@@ -1636,6 +1902,9 @@ extern "system" fn bvh_scene_collect_detour(scene: *mut u8) {
                             promoted_comp = BVH_LOD0_COMP.load(Ordering::Relaxed),
                             promoted_vehicle = BVH_LOD0_VEHICLE.load(Ordering::Relaxed),
                             veh_collect_lod0 = BVH_VEH_COLLECT_LOD0.load(Ordering::Relaxed),
+                            grass_batches = BVH_GRASS_BATCH_ADDED.load(Ordering::Relaxed),
+                            entity_batches = BVH_ENTITY_BATCH_ADDED.load(Ordering::Relaxed),
+                            cloth_entities = BVH_CLOTH_ADDED.load(Ordering::Relaxed),
                             clutter_models = BVH_CLUTTER_PROMOTED_MODELS.load(Ordering::Relaxed),
                             clutter_entities = BVH_CLUTTER_PROMOTED_ENTITIES.load(Ordering::Relaxed),
                             "hook: live SceneBVH render config overridden (0x3261FD0)"
@@ -1704,6 +1973,7 @@ fn bvh_quality(base: usize, hooks: &darner_game::hooks::Hooks) {
     BVH_TARGET_TIER.store(target, Ordering::Release);
     BVH_PASS1_GLASS.store(pass1_glass, Ordering::Release);
     BVH_ENTITY_CAP.store(parse_bvh_u32_env("DARNER_BVH_ENTITY_CAP", 4096, 16384).unwrap_or(0), Ordering::Release);
+    BVH_TITLE_BASE.store(base, Ordering::Release);
     BVH_MAIN_SCENE_PTR.store(base + b.main_scene_ptr, Ordering::Release);
     BVH_CONFIG_AT.store(b.config_at, Ordering::Release);
     BVH_PREBUILT_ENABLE.store(base + b.prebuilt_enable, Ordering::Release);
@@ -1745,6 +2015,11 @@ fn bvh_quality(base: usize, hooks: &darner_game::hooks::Hooks) {
             // `SceneBVH` (killing 22x cyan floor leaks & 45x unshadowed exterior porch sun) and auto-reverts
             // to 100% vanilla Stock on mode switch!
             (base + 0x050ED210, &[0x0F, 0x84, 0x0E, 0x01, 0x00, 0x00], &[0x90, 0x90, 0x90, 0x90, 0x90, 0x90]),
+            // Retail `CRenderPhaseRaytracing::GetEntityVisibilityMask` (`0x1406CE00C`: `lea eax, [rcx+rax*2+0x57EC]`):
+            // Bit 11 (`0x0800` = `CGrassBatch`, `m_visEntityType == 11`) was hardcoded to 0 even on Tier 4!
+            // Flipping `0x57EC -> 0x5FEC` (`+0x006CE010: 0x57 -> 0x5F`) enables native `CGrassBatch` scanning
+            // into `0x143268480` (`rt_grass_batch_collect`) while auto-reverting cleanly to `0x57` on Stock!
+            (base + 0x006C_E010, &[0x57], &[0x5F]),
         ];
         BVH_INTERIOR_CULL_FLAG_ADDR.store(base + 0x08527E00, Ordering::Release);
         // Keep `near_tree_outer_cull` (`0x3264C25`) disabled by default when `proxy_flags = 0` so real

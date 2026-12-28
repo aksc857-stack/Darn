@@ -2540,6 +2540,9 @@ const HOOKS: &[Hooks] = &[Hooks {
         get_veh_shader_effect_rva: 0x4F5_6F90,
         get_veh_mod_by_cat_rva: 0x124_4DC0,
         veh_get_paint_item_rgb_rva: 0x4AA_DA80,
+        shader_registry_count_global: 0x842_0AA0,
+        shader_registry_slots_global: 0x842_0AA8,
+        shader_def_pool_base_global: 0xAB8_3EC0,
     }),
     bvh_quality: Some(BvhQuality {
         // sub rsp, 28h; cmp ecx, 3.
@@ -2608,6 +2611,9 @@ pub struct MaterialSidecarHooks {
     pub get_veh_shader_effect_rva: usize,
     pub get_veh_mod_by_cat_rva: usize,
     pub veh_get_paint_item_rgb_rva: usize,
+    pub shader_registry_count_global: usize,
+    pub shader_registry_slots_global: usize,
+    pub shader_def_pool_base_global: usize,
 }
 
 /// Retail RVAs for promoting GTA VI's native `SceneBVH` to PC-Max Tier 4 / HD LOD0.

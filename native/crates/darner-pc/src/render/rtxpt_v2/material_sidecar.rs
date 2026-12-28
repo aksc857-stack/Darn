@@ -171,7 +171,7 @@ pub fn publish(route_idx: usize, mut entry: RageMaterialSidecar) {
             || entry.tint_srv != 0
             || entry_has_studio_ped
             || (entry.pbr_packed0 & 0xC0) != 0
-            || (diff >= 36 && (entry.shader_type_flags & (7 << 18)) != 0)
+            || (diff >= 36 && (entry.shader_type_flags & (0x3F << 18)) != 0)
         {
             // Strip per-vehicle instance paint `cbv_tint` before storing into the shared `diffuse_srv`
             // hash table so PBR bump/spec/schema flags remain available without poisoning other cars' colors.

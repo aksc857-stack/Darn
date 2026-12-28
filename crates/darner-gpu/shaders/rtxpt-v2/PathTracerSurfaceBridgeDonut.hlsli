@@ -67,6 +67,8 @@ PathTracer::Surface Bridge::loadSurface(
     const bool enableMatAudit = (flags & 32u) != 0u;
     const bool hasGlassLayer = (flags & 128u) != 0u;
     const bool hasGlassTrans = (flags & 256u) != 0u;
+    // Always reset Vertex-1 BentCones diffuse micro-visibility so Bounce 2+ / glass never inherit stale values.
+    g_DarnerV1BentConeDiffVis = 1.0f;
 
     // Native Transparent Glass Tracing in unmodified RTXPT:
     // GTA VI renders forward RT-reflective glass (car windshields, side windows, sliding glass doors,
@@ -85,9 +87,18 @@ PathTracer::Surface Bridge::loadSurface(
         if ((gl.x & 0xFFFFFFu) != 0u && glassDepth > 0.0f && isfinite(glassDepth)
             && (!(hwDepth > 0.0f) || glassDepth >= hwDepth * 0.995f))
         {
+            // BUG-21: Never replace a coplanar opaque pure metallic mirror (e.g. `ch1-sarc0010`
+            // oval bathroom mirror!) with 96%-transmissive thin glass on Arch-1 fallback!
+            bool coplanarPureMirror = false;
+            if (hwDepth > 0.0f && abs(glassDepth - hwDepth) <= hwDepth * 0.004f)
+            {
+                float4 mg1 = t_RageNormals[pixelPos];
+                float4 mg2 = t_RageSpecular[pixelPos];
+                coplanarPureMirror = (mg1.r >= 0.985f && mg2.r > 0.85f && mg2.g > 0.85f && mg2.b > 0.85f);
+            }
             float3 glassPosW;
             float glassDist;
-            if (RageReconstructDepthPosW(pixelPos, glassDepth, glassPosW, glassDist))
+            if (!coplanarPureMirror && RageReconstructDepthPosW(pixelPos, glassDepth, glassPosW, glassDist))
             {
                 float3 glassN = RageDecodeGlassOct24(gl.x & 0xFFFFFFu);
                 if (dot(glassN, V) < 0.0f)
@@ -596,8 +607,9 @@ PathTracer::Surface Bridge::loadSurface(
         // world-locked wave normal, and deep-turquoise volume scatter in `emissive`) lets `V2Build`
         // (`max_denoising_layer_vertex_depth >= 3`) trace `Glass -> Water -> Sky/Island` cleanly into
         // `StableRadiance` / `Plane 2` with ZERO 40x Russian-Roulette/sub-sampling grain in Low & Balanced!
+        // BUG-21: Never intersect an analytic ocean plane inside a sealed MLO room!
         float minSecWaterT = hasWaterTex ? 1e-4f : 1.5f;
-        if (hasAnalyticOcean && rayOrigW.z > waterZRel + 1e-4f && posW.z < waterZRel - 1e-4f && rayDir.z < -1e-4f)
+        if (hasAnalyticOcean && !g_DarnerPathInMloRoom && rayOrigW.z > waterZRel + 1e-4f && posW.z < waterZRel - 1e-4f && rayDir.z < -1e-4f)
         {
             float tWater = (waterZRel - rayOrigW.z) / rayDir.z;
             if (tWater > minSecWaterT && tWater < hitT)
@@ -978,6 +990,15 @@ PathTracer::Surface Bridge::loadSurface(
 
     if (any(mat.emissive > 0.0f))
         sd.SetEmission(ToLpRadiance(mat.emissive));
+
+#if !RTXPT_SHARC_TRAIN && !defined(DARNER_RTXDI_PASS)
+    if (usedGBuffer && pathVertexIndex == 1 && !hitAnalyticWater
+        && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
+    {
+        float transEff = saturate(t_RageSpecular[pixelPos].a * (1.0f - saturate(t_RageExtra3[pixelPos].g)));
+        g_DarnerV1BentConeDiffVis = RageEvalBentConeDiffuseMicroVis(pixelPos, mat.normalW, mat.matId, transEff, gbufDist);
+    }
+#endif
 
     StandardBSDF bsdf = StandardBSDF::make(RageMakeStandardBSDF(mat));
 

@@ -306,6 +306,16 @@ void RayGen_DarnerV2()
     // Single unified path-tracing loop (eliminates 3x code duplication & cuts Fill RGS DXIL by ~60%).
     const uint startLi = splitDeltaGlass ? 1u : 0u;
     const uint endLi   = splitDeltaGlass ? 2u : 0u;
+    g_DarnerV1BentConeDiffVis = 1.0f;
+    if (!splitDeltaGlass && hasOriginW && (g_MiniConst.params2.z & 1u) != 0u
+        && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
+    {
+        uint bcMatId = (uint)round(saturate(t_RageAlbedo[pixelPos].a) * 255.0f) & 31u;
+        float3 bcN = RageDecodeGbufOct24Local(t_RageNormals[pixelPos].gba);
+        float bcTransEff = saturate(t_RageSpecular[pixelPos].a * (1.0f - saturate(t_RageExtra3[pixelPos].g)));
+        float bcDist = length(g_DarnerPathOriginW - camRay.origin);
+        g_DarnerV1BentConeDiffVis = RageEvalBentConeDiffuseMicroVis(pixelPos, bcN, bcMatId, bcTransEff, bcDist);
+    }
     [loop]
     for (uint li = startLi; li <= endLi; ++li)
     {
