@@ -229,6 +229,11 @@ pub(crate) fn card_traces() -> bool {
     card::traces()
 }
 
+/// Rays find something in this run ([`light::rays`]; the settings and the card are there).
+pub(crate) fn rays() -> bool {
+    light::rays()
+}
+
 /// The graphics cards of this PC by name, the fastest first.
 pub(crate) fn card_names() -> Vec<String> {
     card::names()
