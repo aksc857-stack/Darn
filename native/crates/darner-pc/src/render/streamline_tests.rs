@@ -307,3 +307,10 @@ fn without_it_nothing_is_wanted_of_it_and_nothing_changes() {
     retire("a test");
     assert!(!is_over());
 }
+
+#[test]
+fn half_a_second_of_waiting_is_told_however_much_it_complained_before() {
+    let failed = "commonEntry.cpp:899[evaluateNGXFeature] [sl.dlss_g] NGX evaluate feature failed 0xbad00001";
+    assert_eq!([0, 199, 200, 999, 1000].map(|n| is_told(n, failed)), [true, true, false, false, true]);
+    assert!(is_told(5001, "d3d12.cpp:1427[waitCPUFence] Wait on gpu fence timed out after 500ms value 16825"));
+}

@@ -460,9 +460,15 @@ unsafe extern "C" fn says(kind: u32, text: *const c_char) {
     }
     // (Unhappy, it says the same with every frame.)
     let n = SAID.fetch_add(1, Relaxed);
-    if n < 200 || n.is_multiple_of(1000) {
+    if is_told(n, &text) {
         tracing::warn!(target: "streamline", "{text}");
     }
+}
+
+/// Whether the log has its complaint `n` too. (That it waited half a second always: else a feature that fails with every frame uses up the room, and nothing tells
+/// what the freezes later on were.)
+fn is_told(n: u64, text: &str) -> bool {
+    n < 200 || n.is_multiple_of(1000) || text.contains(GAVE_UP_WAITING)
 }
 
 /// Loads it and asks whether it can on the card with this number.
