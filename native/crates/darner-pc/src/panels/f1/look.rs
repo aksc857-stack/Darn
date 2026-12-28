@@ -1138,7 +1138,7 @@ fn tabs(s: &State) -> Vec<Tab> {
     tabs.insert(after_picture, Tab {
         name: "DLSS 5",
         sections: vec![Section {
-            title: "Neural rendering",
+            title: "neural.section",
             items: neural::rows().map(Item::Neural).collect(),
         }],
     });
@@ -3371,8 +3371,9 @@ fn view(s: &State) -> View {
                 }
                 Item::Neural(k) => {
                     let r = neural::row(k);
+                    let values: Vec<String> = r.values.iter().map(|v| neural::choice_label(v)).collect();
                     Line::Row {
-                        label: neural::label(k), value: r.values[r.at].clone(), values: r.values,
+                        label: neural::label(k), value: values[r.at].clone(), values,
                         control: if matches!(k, "enabled" | "mask" | "ui") { Control::Switch(r.at == 1) } else { Control::Choice }, dim: false, pending: false,
                     }
                 }
@@ -3645,7 +3646,7 @@ fn view(s: &State) -> View {
         }
         Some(&Item::Neural(k)) => {
             let r = neural::row(k);
-            let options = r.values.into_iter().enumerate().map(|(i,v)| (v, i == r.at)).collect();
+            let options = r.values.into_iter().enumerate().map(|(i,v)| (neural::choice_label(&v), i == r.at)).collect();
             (neural::label(k), r.help, options, vec![crate::panels::f1::base::gpu::dlss::neural::status()])
         }
         Some(Item::Heap) => {
