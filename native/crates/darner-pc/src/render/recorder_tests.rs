@@ -1706,6 +1706,10 @@ fn constants_stay_the_cards_own_until_a_program_is_given_the_means_to_write_ther
         let Some(mut d) = Desk::with(&format!("frames-whole-{how}"), &programs, &objects, true) else { return };
         const HEAP: u64 = 0x8_0000;
         d.r.space.cards_heap_is(d.arena as u64 + HEAP, 0x2_0000);
+        // What lies in it is read where the card writes it, also while it has no memory of its own. What ends or begins beside it is brought.
+        let brought = |at: u64, len: u64| d.r.space.list_brings(ARENA + at, len).is_some();
+        let inside = [(HEAP, 256), (HEAP + 0x1_ff00, 256), (HEAP - 256, 512), (HEAP + 0x1_ff00, 512)].map(|(at, len)| brought(at, len));
+        assert_eq!((inside, brought(HEAP - 256, 256), brought(HEAP + 0x2_0000, 256)), ([false; 4], true, true), "{how}");
         let view = |address, bytes: u32| BufferView { unordered: true, form: Form::Raw, address, count: bytes / 4, shift: 0, stride: 1 };
         for (place, address, bytes) in [(40, ARENA, 0x11_0000), (41, HIGH, 256), (42, ARENA + HEAP + 512, 0x1_0000), (43, ARENA + 0x100, 256)] {
             assert!(d.r.views.buffer(place, &view(address, bytes)));

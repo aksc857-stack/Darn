@@ -188,6 +188,11 @@ impl Back {
         unsafe { self.queue.Wait(gate, 1) }.unwrap();
     }
 
+    #[cfg(test)]
+    pub(super) fn queue(&self) -> &ID3D12CommandQueue {
+        &self.queue
+    }
+
     fn list(&self) -> Result<List, String> {
         // SAFETY: plain creations. (Closed, as one that comes back is.)
         unsafe {

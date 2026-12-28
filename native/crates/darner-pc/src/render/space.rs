@@ -2166,8 +2166,9 @@ impl Space {
         let b = self.arena.get()?;
         let needed = b.needed.as_ref()?;
         let off = address.checked_sub(b.address)?;
-        // (The processor has nothing of what only the card writes.)
-        if self.is_alone(address, len) {
+        // (The processor has nothing of what only the card writes, wherever that lies. Without memory of the card's own it is in the ordinary memory, and a
+        // list that brought it from there would hand the card what stood there at its end: the counts of a frame before.)
+        if b.cards.get().is_some_and(|c| off < c.end && off.saturating_add(len.max(1)) > c.start) {
             return None;
         }
         let there = off < b.len && needed.has(off, len, card::full, |piece| self.piece_of(needed, piece).inspect_err(|why| tracing::warn!(why, "PC renderer: draws' constants stay in ordinary memory")).is_ok());
