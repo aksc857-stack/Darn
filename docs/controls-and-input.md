@@ -102,6 +102,8 @@ With TrueKeys, a plane or helicopter is flown with `W` / `S` for the engine, `A`
 
 With TrueKeys the trunk's menu is on `U`: a tap stores the long guns, holding it clears the trunk. A bag goes into a trunk that has something in it with `U` too. `R` keeps its punches and kicks. To change the key, move `ID_2A7` and `ID_2B7` to another one under `[native]` in `truekeys.ini`.
 
+Some lines of `truekeys.ini` press a key no keyboard has (`F13` to `F24`), and `[native]` says what the game does on it: `E` on foot presses `F21`, which picks a weapon up. Where your file has such a line but nothing for that key in `[native]`, Darner puts the usual line back at the start. A line you emptied (`F21 =`), took out with a `#` or replaced with a key of your own stays as you have it.
+
 ### Gradual gas on the keyboard (`F1 → Controls → Gradual gas on keyboard`)
 The gas key gives full gas at once by default. With this row the gas rises over the time you choose while the key is held, so a car pulls away with less wheelspin. It works at once and with both keyboard layouts, and is kept in `truekeys.ini` (`gas_rise_ms`) or `bindings.ini` (`GasRiseMs`), in thousandths of a second: `0` is off. Controllers are not changed.
 

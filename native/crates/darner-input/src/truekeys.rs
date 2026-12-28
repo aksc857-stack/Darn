@@ -97,7 +97,13 @@ fn begin(game: &Path) -> std::io::Result<()> {
         if stows.is_some() {
             tracing::info!(file = %file.display(), "keyboard and mouse: a bag goes into a trunk with something in it with U now, not with R");
         }
-        if let Some(text) = stows.or(kicks).or(trunk).or(now) {
+        let now = stows.or(kicks).or(trunk).or(now);
+        let back = pressed(now.as_ref().unwrap_or(&theirs)).map(|(text, keys)| {
+            let keys = keys.join(", ");
+            tracing::info!(file = %file.display(), "keyboard and mouse: other lines press {keys}, which [native] did not have: put back");
+            text
+        });
+        if let Some(text) = back.or(now) {
             crate::mnk::save_atomic(&file, &text)?;
         }
         return Ok(());
@@ -365,6 +371,43 @@ fn kicking(text: &str) -> Option<String> {
     lines.splice(at..at, ["# A short press kicks, held it is only R, for prompts that want it held; put in by Darner.", "R = short:key:F23"]);
     let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
     Some(lines.join(end) + end)
+}
+
+/// A file in which a line presses one of the keys no keyboard has (F13 to F24), which are there for the game's own actions, while `[native]` does not say
+/// what that key is: with the usual one's lines for it, and which keys these were. `None`: there is none such, or the player has it another way.
+fn pressed(text: &str) -> Option<(String, Vec<&'static str>)> {
+    const KEYS: [&str; 12] = ["F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24"];
+    fn native(text: &str) -> impl Iterator<Item = &str> {
+        text.lines().skip_while(|line| !line.trim().eq_ignore_ascii_case("[native]")).skip(1).take_while(|line| !line.trim().starts_with('['))
+    }
+    let says = |line: &str| line.split('#').next().unwrap_or("").to_owned();
+    let actions = |what: &str| what.split_whitespace().map(str::to_ascii_uppercase).collect::<Vec<_>>();
+    let theirs: Vec<String> = native(text).filter_map(|line| says(line).split_once('=').map(|(_, what)| actions(what))).flatten().collect();
+    let (mut keys, mut new) = (Vec::new(), Vec::new());
+    for key in KEYS {
+        let presses = |line: &str| {
+            let line = says(line);
+            let what = line.split_once('=').map_or("", |(_, what)| what);
+            what.split_whitespace().any(|w| w.to_ascii_lowercase().rsplit_once("key:").is_some_and(|(_, its)| its.eq_ignore_ascii_case(key)))
+        };
+        // (Taken out with a `#` is said as well.)
+        let said = native(text).any(|line| named(line.trim_start_matches(['#', ' ', '\t']), key).is_some());
+        if said || !text.lines().any(presses) {
+            continue;
+        }
+        let usual: Vec<&str> = native(USUAL).filter(|line| named(&says(line), key).is_some()).collect();
+        let elsewhere = usual.iter().filter_map(|line| named(line, key)).flat_map(actions).any(|action| theirs.contains(&action));
+        if !usual.is_empty() && !elsewhere {
+            keys.push(key);
+            new.extend(usual);
+        }
+    }
+    let mut lines: Vec<&str> = text.lines().collect();
+    let at = lines.iter().position(|line| line.trim().eq_ignore_ascii_case("[native]")).filter(|_| !keys.is_empty())? + 1;
+    new.insert(0, "# Pressed by other lines of this file, but missing here; put back by Darner.");
+    lines.splice(at..at, new);
+    let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    Some((lines.join(end) + end, keys))
 }
 
 /// Whether a key of the file's section `[native]` has an action.
@@ -683,6 +726,35 @@ mod tests {
         for (was, theirs) in [("U = ID_2A7", "U = ID_2A7 PHONE"), ("U = ID_2A7", "K = ID_2A7"), ("R = ID_2AB ", "R = PHONE ")] {
             assert_eq!(stowing(&before.replace(was, theirs)), None, "{theirs}");
         }
+    }
+
+    #[test]
+    fn a_key_that_a_line_presses_gets_its_own_line_back() {
+        let own = with(USUAL, "sensitivity", "2.50");
+        let is = |line: &str, key: &str| named(line.split('#').next().unwrap_or(""), key).is_some();
+        let without = |text: &str, key: &str| text.lines().filter(|l| !is(l, key)).map(|l| format!("{l}\r\n")).collect::<String>();
+        // E presses F21 on foot, and nothing says what that is.
+        let before = without(&own, "F21");
+        let (after, keys) = pressed(&before).expect("it is put back");
+        assert_eq!(keys, ["F21"]);
+        assert!(native_has(&after, "F21", "PICKUP") && !after.replace("\r\n", "").contains('\n'));
+        assert_eq!((after.lines().count(), value(&after, "sensitivity")), (before.lines().count() + 2, Some("2.50")));
+        // All lines of a key that has several, and of two keys.
+        let (after, keys) = pressed(&without(&before, "F22")).expect("both");
+        assert_eq!(keys, ["F21", "F22"]);
+        assert_eq!(lines_of(&after), lines_of(&own));
+        // Once, and not in the usual one.
+        assert_eq!((pressed(&after), pressed(USUAL)), (None, None));
+        // Not where nobody presses it, where the player emptied it or took it out with a #, or has what it does on another key.
+        assert_eq!(pressed("[native]\nE = PHONE\n[foot]\nE = PICKUP # key:F21\n"), None);
+        for theirs in ["F21 =", "f21 = PHONE", "# F21 = PICKUP", "Y = PICKUP"] {
+            assert_eq!(pressed(&before.replacen("\n[native]\r\n", &format!("\n[native]\r\n{theirs}\r\n"), 1)), None, "{theirs}");
+        }
+        // Nor without that section, or for a key the usual one has nothing on.
+        assert_eq!(pressed("[foot]\nE = key:F21\n"), None);
+        assert_eq!(pressed("[native]\nQ = PHONE\n[foot]\nE = key:F12\n"), None);
+        let (after, _) = pressed("[native]\nQ = PHONE\n[foot]\nE = short(0-80):key:f21 hold:key:F12\n").unwrap();
+        assert!(after.ends_with("\nF21 = PICKUP\nQ = PHONE\n[foot]\nE = short(0-80):key:f21 hold:key:F12\n"), "{after}");
     }
 
     #[test]
