@@ -5,6 +5,8 @@
         "pl-PL"
     ],
     "messages": {
+        "start.choose_game": "Wybierz folder gry, w którym jest {0}",
+        "start.not_there": "W {1} nie ma {0}. Wybierz folder gry.",
         "start.no_game": "Brak {0} obok tego programu ({1}). Umieść darner.exe w folderze gry, obok {0}, i uruchom go ponownie.",
         "start.press_enter_to_close": "Naciśnij Enter, aby zamknąć to okno.",
         "start.cannot": "Nie udało się uruchomić gry: {0}",

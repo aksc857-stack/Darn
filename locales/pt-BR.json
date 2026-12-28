@@ -5,6 +5,8 @@
         "pt"
     ],
     "messages": {
+        "start.choose_game": "Escolha a pasta do jogo, onde está {0}",
+        "start.not_there": "Não há {0} em {1}. Escolha a pasta do jogo.",
         "start.no_game": "Nenhum {0} encontrado ao lado deste programa ({1}). Coloque o darner.exe na pasta do jogo, junto com {0}, e abra novamente.",
         "start.press_enter_to_close": "Pressione Enter para fechar esta janela.",
         "start.cannot": "Não foi possível iniciar o jogo: {0}",

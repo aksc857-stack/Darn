@@ -6,6 +6,8 @@
         "tr-CY"
     ],
     "messages": {
+        "start.choose_game": "Oyunun klasörünü seçin, içinde {0} olan",
+        "start.not_there": "{1} içinde {0} yok. Oyunun klasörünü seçin.",
         "start.no_game": "Bu programın yanında {0} yok ({1}). darner.exe dosyasını oyunun klasörüne, {0} dosyasının yanına koyun ve yeniden başlatın.",
         "start.press_enter_to_close": "Bu pencereyi kapatmak için Enter tuşuna basın.",
         "start.cannot": "Oyun başlatılamadı: {0}",

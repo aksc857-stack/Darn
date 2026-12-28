@@ -8,6 +8,8 @@
         "zh-CHT"
     ],
     "messages": {
+        "start.choose_game": "請選擇遊戲資料夾（其中有 {0}）",
+        "start.not_there": "{1} 中沒有 {0}。請選擇遊戲資料夾。",
         "start.no_game": "此程式旁沒有 {0}（{1}）。請把 darner.exe 放進遊戲資料夾，與 {0} 放在一起，然後重新啟動。",
         "start.press_enter_to_close": "按 Enter 關閉此視窗。",
         "start.cannot": "遊戲無法啟動：{0}",

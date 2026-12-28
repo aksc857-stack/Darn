@@ -5,6 +5,8 @@
         "cs-CZ"
     ],
     "messages": {
+        "start.choose_game": "Vyberte složku hry, ve které je {0}",
+        "start.not_there": "Ve složce {1} není {0}. Vyberte složku hry.",
         "start.no_game": "Ve složce tohoto programu ({1}) chybí {0}. Přesuňte darner.exe do složky hry vedle souboru {0} a spusťte jej znovu.",
         "start.press_enter_to_close": "Stisknutím klávesy Enter zavřete toto okno.",
         "start.cannot": "Hru se nepodařilo spustit: {0}",

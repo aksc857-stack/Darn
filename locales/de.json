@@ -9,6 +9,8 @@
         "de-LU"
     ],
     "messages": {
+        "start.choose_game": "Wähle den Ordner des Spiels, in dem {0} liegt",
+        "start.not_there": "In {1} liegt keine {0}. Wähle den Ordner des Spiels.",
         "start.no_game": "Keine {0} neben diesem Programm ({1}). Lege darner.exe in den Ordner des Spiels, neben {0}, und starte es erneut.",
         "start.press_enter_to_close": "Drücke die Eingabetaste, um dieses Fenster zu schließen.",
         "start.cannot": "Das Spiel konnte nicht starten: {0}",

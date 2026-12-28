@@ -6,6 +6,8 @@
         "it-CH"
     ],
     "messages": {
+        "start.choose_game": "Scegli la cartella del gioco, quella con {0}",
+        "start.not_there": "Non c'è {0} in {1}. Scegli la cartella del gioco.",
         "start.no_game": "Nessun {0} accanto a questo programma ({1}). Metti darner.exe nella cartella del gioco, accanto a {0}, e avvialo di nuovo.",
         "start.press_enter_to_close": "Premi Invio per chiudere questa finestra.",
         "start.cannot": "Impossibile avviare il gioco: {0}",

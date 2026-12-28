@@ -75,8 +75,8 @@ Both are in the Darner folder: `%LOCALAPPDATA%\darner`, unless you picked anothe
 - **Fix:** make sure the Darner folder can be written (free space, no antivirus block), and remove `DARNER_SHADER_REPLACE` from your environment unless you mean to use your own folder. A `shader-replace` folder beside `darner.exe` (an older package's) is not used. To run a source build's `target\release\darner.exe` in place, see [Running a source build in place](../README.md#running-a-source-build-in-place).
 
 ### E. The Window Opens and Closes Immediately
-- **Cause:** usually `darner.exe` is not beside `game_scarlett_master.exe`. Started with nothing after its name, darner looks for the game there (else in the folder `DARNER_GAME_DIR` names).
-- **Fix:** put `darner.exe` into the game's folder, beside `game_scarlett_master.exe`, and start it again. On a double click the window stays open with the error (`No game_scarlett_master.exe beside this program ...`) until you press Enter. To read any other start error, run `darner.exe` from an open Command Prompt window in the game folder.
+- **Cause:** usually `darner.exe` is not beside `game_scarlett_master.exe`. Started with nothing after its name, darner looks for the game there (else in the folder `DARNER_GAME_DIR` names), then asks for the game's folder once.
+- **Fix:** put `darner.exe` into the game's folder, beside `game_scarlett_master.exe`, and start it again, or choose the game's folder when the start asks for it. On a double click the window stays open with the error (`No game_scarlett_master.exe beside this program ...`) until you press Enter. To read any other start error, run `darner.exe` from an open Command Prompt window in the game folder.
 
 ---
 

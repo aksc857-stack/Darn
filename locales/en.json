@@ -6,6 +6,8 @@
         "en-GB"
     ],
     "messages": {
+        "start.choose_game": "Choose the game's folder, the one with {0} in it",
+        "start.not_there": "There is no {0} in {1}. Choose the game's folder.",
         "start.no_game": "No {0} beside this program ({1}). Put darner.exe into the game's folder, beside {0}, and start it again.",
         "start.press_enter_to_close": "Press Enter to close this window.",
         "start.cannot": "The game could not start: {0}",

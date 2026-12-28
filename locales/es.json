@@ -7,6 +7,8 @@
         "es-419"
     ],
     "messages": {
+        "start.choose_game": "Elige la carpeta del juego, donde está {0}",
+        "start.not_there": "No hay {0} en {1}. Elige la carpeta del juego.",
         "start.no_game": "No hay {0} junto a este programa ({1}). Pon darner.exe en la carpeta del juego, junto a {0}, y vuelve a iniciarlo.",
         "start.press_enter_to_close": "Pulsa Intro para cerrar esta ventana.",
         "start.cannot": "El juego no pudo iniciarse: {0}",

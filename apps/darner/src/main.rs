@@ -243,6 +243,7 @@ fn training_snapshot() -> Result<()> {
 
 #[cfg(windows)]
 mod embedded_dlss;
+mod game_pick;
 
 fn main() -> Result<()> {
     #[cfg(darner_profile_train)]
