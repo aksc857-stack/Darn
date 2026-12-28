@@ -74,6 +74,8 @@ const PER: u64 = STEP / GRANULE;
 const HEAP: u64 = 1 << 20;
 /// Under Wine they are as large as they were before: with the small ones about 1 GiB of the buffers lay beside the card's memory, not in it.
 const HEAP_ON_WINE: u64 = 4 << 20;
+/// ... and so they are for cards that are not NVIDIA's: with the small ones a Radeon drew 6 frames a second where it had drawn 26.
+const HEAP_ELSEWHERE: u64 = 4 << 20;
 /// Frames such a heap stays with nothing in it.
 const KEPT: u64 = 300;
 /// With fewer free granules than this, heaps are made ahead of need ...
@@ -135,12 +137,13 @@ struct Heap {
 }
 
 /// How large the heaps are whose granules are dealt out: `DARNER_PC_RENDER_BUFFER_HEAP=1` or `4` (MiB), or what fits the system. (Mandy, 27f063eb: on
-/// one card under Windows 10.8 fps with 1 MiB and 25 with 4.)
-fn dealt_from(wine: bool, said: Option<&str>) -> u64 {
+/// one card under Windows 10.8 fps with 1 MiB and 25 with 4.) `maker` is the card's, if it is known.
+fn dealt_from(wine: bool, maker: Option<u32>, said: Option<&str>) -> u64 {
     match said.map(str::trim) {
         Some("1") => 1 << 20,
         Some("4") => 4 << 20,
         _ if wine => HEAP_ON_WINE,
+        _ if maker.is_some_and(|m| m != super::driver_profile::NVIDIA) => HEAP_ELSEWHERE,
         _ => HEAP,
     }
 }
@@ -725,7 +728,7 @@ impl Space {
             mapper: if copies { Mapper::with_copies(device) } else { Mapper::new(device) }?,
             copies,
             frames_by_copies: copies || cvv::buffers_alone(),
-            dealt: dealt_from(crate::panels::on_wine(), std::env::var("DARNER_PC_RENDER_BUFFER_HEAP").ok().as_deref()),
+            dealt: dealt_from(crate::panels::on_wine(), super::figures::card_ids().map(|(maker, ..)| maker), std::env::var("DARNER_PC_RENDER_BUFFER_HEAP").ok().as_deref()),
             worker: AtomicBool::new(false),
             called: Condvar::new(),
             frame: AtomicU64::new(0),
@@ -3288,10 +3291,12 @@ mod tests {
 
     /// ... and the reserve is as large with either.
     #[test]
-    fn heaps_are_larger_under_wine() {
-        assert_eq!([false, true].map(|wine| dealt_from(wine, None)), [1 << 20, 4 << 20]);
-        assert_eq!([(false, "4"), (true, "1"), (false, "x")].map(|(wine, said)| dealt_from(wine, Some(said))), [4 << 20, 1 << 20, 1 << 20]);
-        assert_eq!([false, true].map(|wine| excess_heaps(50, dealt_from(wine, None))), [2, 38]);
+    fn heaps_are_larger_under_wine_and_for_other_makers_cards() {
+        assert_eq!([false, true].map(|wine| dealt_from(wine, None, None)), [1 << 20, 4 << 20]);
+        assert_eq!([0x10de, 0x1002, 0x8086].map(|maker| dealt_from(false, Some(maker), None)), [1 << 20, 4 << 20, 4 << 20]);
+        assert_eq!(dealt_from(false, Some(0x1002), Some("1")), 1 << 20);
+        assert_eq!([(false, "4"), (true, "1"), (false, "x")].map(|(wine, said)| dealt_from(wine, None, Some(said))), [4 << 20, 1 << 20, 1 << 20]);
+        assert_eq!([false, true].map(|wine| excess_heaps(50, dealt_from(wine, None, None))), [2, 38]);
     }
 
     #[test]

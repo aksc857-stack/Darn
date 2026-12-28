@@ -208,7 +208,7 @@ six frames after the last one went (frames that count, see below). It is card me
 * Until 12-23 the whole piece stayed shown for good: after a few changes of the lighting's settings its work buffers lay behind the bus, or partly nowhere,
   and the picture was blurred, dark, and took up to five times as long. The log's `space:` line counts what is named and which buffers lie with
   others; `DARNER_PC_RENDER_SPACE=1` writes down each (`vtest\named_memory.py` reads that).
-* **Memory goes back.** Granules are dealt out of 1 MiB heaps, the first heaps first. Up to 48 MiB of empty heaps stay for reuse. The rest
+* **Memory goes back.** Granules are dealt out of 1 MiB heaps (4 MiB under Wine and on cards that are not NVIDIA's), the first heaps first. Up to 48 MiB of empty heaps stay for reuse. The rest
   go back to the card after 300 empty frames or five seconds, or at once when the card's memory is short. Places in the windows still show a
   heap's tiles after their buffers went, so before a heap goes those are pointed at
   nothing: they read as noughts, and no stray read finds memory that is somebody else's or nobody's. The field that structures for rays lie in
@@ -1167,7 +1167,7 @@ was lost, so the log can still name them then.
 | `DARNER_PC_RENDER_LATE_FILES=<ms>` | every texture of the files comes so much later (to find work that does not wait for one) |
 | `DARNER_PC_RENDER_LATE_FRAMES=<ms>` | the data of every frame is copied so much later (to find work that does not wait for it) |
 | `DARNER_PC_RENDER_LOOKS=1` | while a long frame goes on, the log gets the stacks of all threads ("Long frames") |
-| `DARNER_PC_RENDER_BUFFER_HEAP=4` (or `1`) | the buffers' memory comes in heaps of that many MiB, not 1 (4 under Wine). For a card that is slow with many small ones |
+| `DARNER_PC_RENDER_BUFFER_HEAP=4` (or `1`) | the buffers' memory comes in heaps of that many MiB, not 1 (4 under Wine and on cards that are not NVIDIA's). For a card that is slow with many small ones |
 | `DARNER_PC_RENDER_TEXTURE_HEAP=8` (or `16`) | the files' larger textures lie in heaps of that many MiB, not 32 ("The files' textures") |
 | `DARNER_PC_RENDER_WATCH=<width>x<height>x<format>` | logs every call, in every frame, that writes a texture of this size and format of the card's |
 
