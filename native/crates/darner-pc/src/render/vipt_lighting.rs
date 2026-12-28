@@ -1,6 +1,6 @@
-//! One-bounce local experiment for the Native DLSS-RR path. Only bindings
-//! are captured at screen probe trace; writes and consumption are on the
-//! very same aside list as NGX. No CPU readback or per-frame diagnostics.
+//! Experimental diffuse paths for Native DLSS-RR. The private trace
+//! and resolve run on the same list as NGX. Only an explicit witness
+//! requests a readback. See secondary.rs for producer ordering.
 use super::*;
 use crate::render::{
     desc::Stage,

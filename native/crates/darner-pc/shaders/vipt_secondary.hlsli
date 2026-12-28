@@ -144,12 +144,14 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
     }
     float3 reflectance = hit.reflectance;
     float3 outgoing = direct ? reflectance * energy * (cosine / 3.14159265) : 0;
-    bool two = (mode & 6u) == 6u;
-    Continuation extra = (Continuation)0;
-    // A shadow at the first hit extinguishes only its own direct term.
-    // The path can still reach a surface in the sun.
-    [branch] if (two) extra = continueDiffuse(pixel, p, hit, l, energy);
-    float3 exposed = (outgoing + extra.radiance) * pair.y;
+    // Bit 0 selects controls, bit 1 the material table. The remaining
+    // bits count additional surfaces after the first validated hit.
+    uint steps = (mode & 2u) ? min(mode >> 2, MAX_DEPTH - 1) : 0;
+    Continuation path = (Continuation)0;
+    path.radiance = outgoing;
+    [branch] if (steps)
+        path = continueDiffuse(pixel,p,hit,material,l,energy,outgoing,steps,false);
+    float3 exposed = path.radiance * pair.y;
     if (!all(isfinite(exposed)) || !any(exposed > 0)) return 0;
 #ifdef PROOF_TRACE
     {
@@ -158,30 +160,19 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
             snapshot.InterlockedAdd(bin+16+4*hit.sceneIndex,1,previous);
             snapshot.InterlockedAdd(64,1,previous);
         }
-        if (any(extra.radiance > 0)) {
-            if (extra.outside && !direct) countPath(7);
-            countPath(direct ? 8 : 9);
-            if (hit.record != extra.surface2.record) countPath(12);
-            if (material != extra.material) countPath(13);
-            if (extra.projection.z < 0) countPath(14);
-            if (z > 0.1 && extra.projection.z > 0.1 && extra.outside) countPath(15);
-        }
-        // Select a real off-screen second hit, including a path whose
-        // first surface has no direct sun. The alternate mode retains
-        // the one-bounce selection and file format.
         uint pick = (tick / 240) % 3;
-        bool selectHit = !(mode & 2u) ||
-            (pick == 0 ? material == 98 : pick == 1 ? material == 36 : hit.tag == 0);
-        if (two) {
-            // Rotate the individual controls, never the population counters.
-            selectHit = extra.outside && (pick == 0 ? !direct && material != extra.material :
-                pick == 1 ? direct : z > 0.1 && extra.projection.z > 0.1);
-        }
-        bool projected = z > 0.1 || (two && z < 0);
+        bool selectHit = steps ? path.selectHit : (!(mode & 2u) ||
+            (pick == 0 ? material == 98 : pick == 1 ? material == 36 : hit.tag == 0));
+        bool projected = z > 0.1 || (steps && z < 0);
         if (selectHit && projected && all(pixel >= 2) && all(pixel+2 < size)) {
             snapshot.InterlockedCompareExchange(76,0,1,previous);
             if (!previous) {
-                if (two) savePath(extra,p,hit,direct);
+                if (steps) {
+                    Continuation saved = continueDiffuse(pixel,p,hit,material,l,energy,outgoing,steps,true);
+                    // The reported terms must match the path that was actually used.
+                    if (saved.reached == path.reached && all(asuint(saved.radiance) == asuint(path.radiance)))
+                        snapshot.Store(156,saved.reached);
+                }
                 snapshot.Store(12,asuint(preExposure));
                 snapshot.Store4(80,uint4(pixel,material,hit.sceneIndex));
                 snapshot.Store4(96,uint4(hit.instance,hit.geometry,hit.primitive,hit.record));

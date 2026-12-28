@@ -2,8 +2,11 @@
 // Private capture layout, in bytes. See render/secondary.rs.
 static const uint MEASUREMENTS = 256;
 static const uint PATH = MEASUREMENTS + 25 * 32;
-static const uint PATH_COUNTS = PATH + 192;
-static const uint METRICS = PATH + 256;
+// Depth includes the first off-screen hit. Counters occupy the last
+// 64 bytes of each optional continuation record in the control buffer.
+static const uint MAX_DEPTH = 8;
+static const uint PATH_BYTES = 256;
+static const uint METRICS = PATH + (MAX_DEPTH - 1) * PATH_BYTES;
 static const uint MATERIAL_IDS = METRICS + 512 * 28;
 
 uint metricRow(uint id) { return METRICS + id * 28; }

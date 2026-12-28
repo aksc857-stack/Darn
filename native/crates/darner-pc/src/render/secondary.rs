@@ -15,12 +15,13 @@ const MAX_RECORDS: u32 = 32768;
 // 64 header words followed by the two colors of the 25 pixels affected
 // by one diffuse ray. Counters and private materials follow on the GPU.
 const PROOF: usize = 256 + 25 * 32;
-// Per material (0..512): selected, geometry matched, facing the sun,
-// visible to it, visible in near scene zero and in near scene one,
-// then the number of lit second hits on this material.
+// Same layout as vipt_frame.hlsli. Fixed space per optional segment,
+// followed by seven counters per material (the last counts lit hit twos).
+const MAX_DEPTH: usize = 8;
 const PATH_BYTES: usize = 256;
-const PATH_PROOF: usize = PROOF + PATH_BYTES;
-pub(super) const MEASURED: usize = PATH_PROOF + 512 * 28;
+const SEGMENT_WORDS: usize = PATH_BYTES / 4;
+const PATH_END: usize = PROOF + (MAX_DEPTH - 1) * PATH_BYTES;
+pub(super) const MEASURED: usize = PATH_END + 512 * 28;
 const MAX_SLOTS: usize = 4;
 const RECORD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_RECORDS.dxil"));
 const LIGHT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SUN.dxil"));
@@ -63,8 +64,17 @@ impl Kernel {
     }
 }
 
+// The existing switch selects one path length. Unknown values and the
+// compact tyre-only mode retain the original one-bounce behaviour.
+fn continuations(opaque: bool, value: Option<&str>) -> usize {
+    match value.and_then(|s| s.parse::<usize>().ok()) {
+        Some(depth @ 2..=MAX_DEPTH) if opaque => depth - 1,
+        _ => 0,
+    }
+}
+
 struct Witness {
-    two: bool,
+    steps: usize,
     file: std::path::PathBuf,
     writer: Mutex<Writer>,
 }
@@ -338,16 +348,18 @@ impl Hold {
             back.Unmap(0, Some(&D3D12_RANGE::default()));
         }
         let (words, rest) = report.split_first_chunk::<{ PROOF / 4 }>().expect("measurement header");
-        let (path, metrics) = rest.split_at(PATH_BYTES / 4);
+        let (paths, metrics) = rest.split_at((MAX_DEPTH - 1) * SEGMENT_WORDS);
+        let path = &paths[..m.witness.steps * SEGMENT_WORDS];
         if [words[0], words[1]] != [self.frame as u32, (self.frame >> 32) as u32] {
             return;
         }
         if self.frame % 60 == 0 {
-            if m.witness.two {
+            for (step, segment) in path.chunks_exact(SEGMENT_WORDS).enumerate() {
                 tracing::info!(
-                    "VIPT path frame={} launched/hit/material/geometry/facing/lit/offscreen/dark_off/lit_first/dark_first/near0/near1/distinct_record/distinct_material/behind/both_ahead_outside={:?}",
+                    "VIPT path frame={} launched/hit/material/geometry/facing/lit/offscreen/dark_off/prior_lit/prior_dark/near0/near1/distinct_record/distinct_material/behind/both_ahead_outside={:?} depth={}",
                     self.frame,
-                    &path[48..64]
+                    &segment[48..64],
+                    step + 2
                 );
             }
             use std::fmt::Write;
@@ -375,24 +387,24 @@ impl Hold {
                 words[18]
             );
         }
-        if !valid_witness(words, if m.witness.two { path } else { &[] }) {
+        if !valid_witness(words, path) {
             return;
         }
         let mut writer = m.witness.writer.lock().unwrap_or_else(|e| e.into_inner());
         if !writer.due(self.frame) {
             return;
         }
-        let bytes = if m.witness.two { PATH_PROOF } else { PROOF };
-        match writer.append(&m.witness.file, self.frame, &report[..bytes / 4]) {
+        match writer.append(&m.witness.file, self.frame, &report[..PROOF / 4 + path.len()]) {
             Ok(()) => tracing::info!(
-                "VIPT secondary witness RR accepted frame={} pixel=({}, {}) material={} near={} changed={} guides_equal=true next={}",
+                "VIPT secondary witness RR accepted frame={} pixel=({}, {}) material={} near={} changed={} guides_equal=true next={} reached={}",
                 self.frame,
                 words[20],
                 words[21],
                 words[22],
                 words[23],
                 words[17],
-                path[1]
+                path.get(1).copied().unwrap_or(0),
+                words[39].max(1)
             ),
             Err(why) => {
                 writer.count = Writer::LIMIT;
@@ -419,55 +431,94 @@ fn outside(x: f32, y: f32, z: f32) -> bool {
     x.is_finite() && y.is_finite() && z.is_finite() && (z < 0.0 || (z > 0.1 && x.abs().max(y.abs()) > 1.0))
 }
 
-// Extension written only for a two-bounce control. Layout in vipt_bounce.hlsli:
-// hit identity, distance, cosine, geometric normal, reflectance, sampled
-// direction, throughput-weighted radiance, both points and last-hit radiance.
-// The final 16 words are per-frame counters, never inputs to the lighting.
-fn valid_continuation(w: &[u32; PROOF / 4], b: &[u32]) -> bool {
-    if b.len() != PATH_BYTES / 4
-        || b[0] != 2
-        || b[2] > 1
-        || b[4] >= w[56 + b[2] as usize]
-        || b[6].checked_add(b[8]) != Some(b[7])
-        || b[7] >= w[2]
-        || [b[2], b[4], b[8], b[9]] == [w[23], w[24], w[25], w[26]]
-        || !material_ok(b[1], b[3], &b[16..19])
-        || b[27] > 1
-        || b[39] != 1
-        || b[53] == 0
-        || b[54] == 0
-    {
-        return false;
-    }
+// One record per segment after the first. Only the selected ray fills
+// the first 48 words. The remaining 16 are population counts. Walk the
+// chain with the preceding hit's identity, normal and reflectance.
+fn valid_continuation(w: &[u32; PROOF / 4], path: &[u32]) -> bool {
     let f = |i: usize| f32::from_bits(w[i]);
-    let g = |i: usize| f32::from_bits(b[i]);
-    if !outside(g(31), g(35), g(15))
-        || !(0.03 < g(10) && g(10) <= 250.0)
-        || !(g(11) > 0.0 && g(19) > 0.0 && g(23) > 0.0)
-        || !(10..39).filter(|&i| i != 27).all(|i| g(i).is_finite())
-        || !(24..27).any(|i| g(i) > 0.0)
-    {
+    let vec3 = |a: &[u32], i: usize| [0, 1, 2].map(|j| f32::from_bits(a[i + j]));
+    let dot = |a: [f32; 3], b: [f32; 3]| (0..3).map(|i| a[i] * b[i]).sum::<f32>();
+    let light = vec3(w, 4);
+    let mut through = vec3(w, 32);
+    let mut n = vec3(w, 40);
+    let mut last = [w[23], w[24], w[25], w[26]];
+    let mut earlier = (36..39).any(|i| f(i) > 0.0);
+    let mut position = None;
+    let mut added = false;
+    let reached = w[39] as usize;
+    let limit = 1 + path.len() / SEGMENT_WORDS;
+    if !(2..=MAX_DEPTH).contains(&limit) || !(limit.min(3)..=limit).contains(&reached) {
         return false;
     }
-    let dot = |a: usize, b: usize| (0..3).map(|i| g(a + i) * g(b + i)).sum::<f32>();
-    let at_first = (0..3).map(|i| f(40 + i) * g(20 + i)).sum::<f32>();
-    let at_sun = (0..3).map(|i| f(4 + i) * g(12 + i)).sum::<f32>();
-    if (dot(12, 12) - 1.0).abs() > 1e-3
-        || (dot(20, 20) - 1.0).abs() > 1e-3
-        || (dot(12, 20) + g(23)).abs() > 1e-4
-        || (at_first - g(19)).abs() > 1e-4
-        || (at_sun - g(11)).abs() > 1e-4
-    {
-        return false;
+    for (step, b) in path.chunks_exact(SEGMENT_WORDS).enumerate() {
+        let depth = step + 2;
+        if depth > reached {
+            if b[0] != 0 {
+                return false;
+            }
+            continue;
+        }
+        let g = |i: usize| f32::from_bits(b[i]);
+        let id = [b[2], b[4], b[8], b[9]];
+        let lit = b[39] == 1;
+        if b[0] as usize != depth
+            || b[2] > 1
+            || b[4] >= w[56 + b[2] as usize]
+            || b[6].checked_add(b[8]) != Some(b[7])
+            || b[7] >= w[2]
+            || id == last
+            || !material_ok(b[1], b[3], &b[16..19])
+            || b[27] != u32::from(earlier)
+            || b[39] > 1
+            || !(0.03 < g(10) && g(10) <= 250.0)
+            || !(g(19) > 0.0 && g(23) > 0.0)
+            || (lit && g(11) <= 0.0)
+            || !(10..39).filter(|&i| i != 27).all(|i| g(i).is_finite())
+        {
+            return false;
+        }
+        let normal = vec3(b, 12);
+        let direction = vec3(b, 20);
+        let at_sun = dot(normal, light);
+        if (dot(normal, normal) - 1.0).abs() > 1e-3
+            || (dot(direction, direction) - 1.0).abs() > 1e-3
+            || (dot(normal, direction) + g(23)).abs() > 1e-4
+            || (dot(n, direction) - g(19)).abs() > 1e-4
+            || (at_sun - g(11)).abs() > 1e-4
+            || position.is_some_and(|p| p != vec3(b, 28))
+        {
+            return false;
+        }
+        for i in 0..3 {
+            let q = g(28 + i) + 0.012 * n[i] + g(10) * direction[i];
+            let sun = if lit {
+                g(16 + i) * f(8 + i) * at_sun / std::f32::consts::PI
+            } else {
+                0.0
+            };
+            let term = through[i] * sun;
+            if (q - g(32 + i)).abs() > 0.001
+                || (sun - g(36 + i)).abs() > 1e-4 * sun.abs().max(1.0)
+                || (term - g(24 + i)).abs() > 1e-4 * term.abs().max(1.0)
+            {
+                return false;
+            }
+            through[i] *= g(16 + i);
+        }
+        if (24..27).any(|i| g(i) > 0.0) {
+            if !lit || b[53] == 0 {
+                return false;
+            }
+            earlier = true;
+            if depth >= limit.min(3) && outside(g(31), g(35), g(15)) && b[54] > 0 {
+                added = true;
+            }
+        }
+        position = Some(vec3(b, 32));
+        last = id;
+        n = normal;
     }
-    (0..3).all(|i| {
-        let q = g(28 + i) + 0.012 * f(40 + i) + g(10) * g(20 + i);
-        let sun = g(16 + i) * f(8 + i) * at_sun / std::f32::consts::PI;
-        let path = f(32 + i) * sun;
-        (q - g(32 + i)).abs() <= 0.001
-            && (sun - g(36 + i)).abs() <= 1e-4 * sun.abs().max(1.0)
-            && (path - g(24 + i)).abs() <= 1e-4 * path.abs().max(1.0)
-    })
+    added
 }
 
 // Word layout shared with the private shaders:
@@ -478,11 +529,10 @@ fn valid_continuation(w: &[u32; PROOF / 4], b: &[u32]) -> bool {
 // submitted build IDs and counts. 58..64 base color and light.
 // The remaining 25 rows each contain the control and actual RR input.
 fn valid_witness(w: &[u32; PROOF / 4], path: &[u32]) -> bool {
-    let two = !path.is_empty();
-    if w[39] != (if two { 2 } else { 0 }) || (two && path.len() != PATH_BYTES / 4) {
+    if path.len() % SEGMENT_WORDS != 0 || (path.is_empty() && w[39] != 0) {
         return false;
     }
-    let direct = !two || path[27] == 1;
+    let direct = path.is_empty() || path[27] == 1;
     if w[7] != 1
         || w[14] < w[15]
         || w[15] < w[16]
@@ -496,7 +546,6 @@ fn valid_witness(w: &[u32; PROOF / 4], path: &[u32]) -> bool {
         || w[54] == 0
         || w[56] == 0
         || w[57] == 0
-        || !matches!(w[22], 16 | 147 | 36 | 98)
         || !matches!(w[43], 1 | 2)
         || w[23] > 1
         || w[47] != w[56 + w[23] as usize]
@@ -525,7 +574,7 @@ fn valid_witness(w: &[u32; PROOF / 4], path: &[u32]) -> bool {
         || (direct && f(31) <= 0.0)
         || f(46) <= 0.03
         || !outside(f(28), f(29), f(30))
-        || (!two && f(30) <= 0.1)
+        || (path.is_empty() && f(30) <= 0.1)
     {
         return false;
     }
@@ -535,7 +584,7 @@ fn valid_witness(w: &[u32; PROOF / 4], path: &[u32]) -> bool {
     {
         return false;
     }
-    if !material_ok(w[22], w[35], &w[32..35]) || (two && !valid_continuation(w, path)) {
+    if !material_ok(w[22], w[35], &w[32..35]) || (!path.is_empty() && !valid_continuation(w, path)) {
         return false;
     }
     let cosine = (0..3).map(|i| f(4 + i) * f(40 + i)).sum::<f32>();
@@ -570,7 +619,7 @@ fn valid_witness(w: &[u32; PROOF / 4], path: &[u32]) -> bool {
 #[derive(Default)]
 pub(super) struct State {
     opaque: bool,
-    two: bool,
+    steps: usize,
     pool: Vec<Arc<Slot>>,
     pending: Option<Frame>,
     pub(super) async_top: bool,
@@ -616,10 +665,10 @@ impl State {
             return None;
         }
         let opaque = std::env::var_os("DARNER_VIPT_OPAQUE").as_deref() == Some(std::ffi::OsStr::new("1"));
-        let two = opaque && std::env::var_os("DARNER_VIPT_BOUNCES").as_deref() == Some(std::ffi::OsStr::new("2"));
+        let steps = continuations(opaque, std::env::var("DARNER_VIPT_BOUNCES").ok().as_deref());
         let witness = std::env::var_os("DARNER_VIPT_WITNESS").filter(|p| !p.is_empty()).map(|file| {
             Arc::new(Witness {
-                two,
+                steps,
                 file: file.into(),
                 writer: Mutex::default(),
             })
@@ -627,12 +676,12 @@ impl State {
 
         tracing::info!(
             "VIPT secondary: Experimental opaque={opaque}, diffuse bounces={}, one sun, single-ray control={}",
-            if two { 2 } else { 1 },
+            steps + 1,
             witness.is_some()
         );
         Some(Mutex::new(Self {
             opaque,
-            two,
+            steps,
             witness,
             ..Self::default()
         }))
@@ -707,7 +756,7 @@ impl State {
                 a.records,
                 end,
                 (frame >> 32) as u32,
-                u32::from(verify) | (u32::from(a.wide) << 1) | (u32::from(self.two && a.wide) << 2),
+                u32::from(verify) | if a.wide { 2 | ((self.steps as u32) << 2) } else { 0 },
             ],
             buffers,
         })
@@ -1450,6 +1499,38 @@ mod tests {
         b[36] = 0.3f32.to_bits();
         assert!(valid_witness(&w, &b)); // a shadowed first hit is allowed
         assert!(!valid_witness(&w, &[]));
+        // A shadowed middle hit propagates reflectance, but no direct
+        // radiance. Check a third, sunlit hit and an unused fourth slot.
+        let mut long = w;
+        long[39] = 3;
+        let mut chain = [0; 3 * SEGMENT_WORDS];
+        chain[..SEGMENT_WORDS].copy_from_slice(&b);
+        for i in [24, 36, 39, 53, 54] {
+            chain[i] = 0;
+        }
+        let third = &mut chain[SEGMENT_WORDS..2 * SEGMENT_WORDS];
+        third[0] = 3;
+        third[1] = 325;
+        third[2] = 1;
+        third[3] = 0x80010400 | 325;
+        third[10..16].copy_from_slice(&[1., 1., 0., 0., 1., -1.].map(f32::to_bits));
+        third[16..20].copy_from_slice(&[0.5, 0.5, 0.5, 0.28].map(f32::to_bits));
+        third[20..24].copy_from_slice(&[-0.8, 0., -0.6, 0.6].map(f32::to_bits));
+        third[24] = 0.0125f32.to_bits();
+        third[28..31].copy_from_slice(&b[32..35]);
+        third[32..35].copy_from_slice(&[0.7904, 0., 0.6192].map(f32::to_bits));
+        third[36] = 0.5f32.to_bits();
+        for i in [39, 53, 54] {
+            third[i] = 1;
+        }
+        long[64 + 12 * 8 + 5] = third[24];
+        assert!(valid_witness(&long, &chain));
+        assert!(!valid_witness(&long, &chain[..SEGMENT_WORDS]));
+        for (i, bad) in [(0, 4), (24, 0.025f32.to_bits()), (28, 0), (39, 0)] {
+            let mut other = chain;
+            other[SEGMENT_WORDS + i] = bad;
+            assert!(!valid_witness(&long, &other));
+        }
         for (i, bad) in [
             (0, 0),
             (1, 147),
@@ -1484,6 +1565,27 @@ mod tests {
         assert!(valid_witness(&w, &b));
         b[24] = 0.065f32.to_bits();
         assert!(!valid_witness(&w, &b));
+    }
+
+    #[test]
+    fn depth_requires_opaque_and_a_bounded_opt_in() {
+        for v in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("1"),
+            Some("9"),
+            Some("99"),
+            Some("-1"),
+            Some("auto"),
+        ] {
+            assert_eq!(continuations(true, v), 0);
+        }
+        for d in 2..=MAX_DEPTH {
+            let input = d.to_string();
+            assert_eq!(continuations(false, Some(&input)), 0);
+            assert_eq!(continuations(true, Some(&input)), d - 1);
+        }
     }
 
     #[test]

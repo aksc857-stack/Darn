@@ -318,6 +318,13 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     let blocked = scene(2, &[next, wall].concat(), 2);
     let unsupported = scene(3, &[first, shape(0., 1.8, -0.9)].concat(), 0);
     let tilted = scene(4, &next.map(|[x, y, z]| [x + (y - 3.6), y, z]), 2);
+    // At pixel 0, tick 0 the independent cosine directions intersect
+    // these small patches in order. Alternate between x=2 and x=-2.
+    // Only the horizontal end cap has a nonzero cosine with the sun.
+    let cap = |x: f32, y, z| shape(z, y, x).map(|[z, y, x]| [x, y, z]);
+    let right = scene(5, &[first, shape(2., -2.078, 5.735), shape(2., 4.525, 1.599), shape(2., 10.630, 4.692)].concat(), 3);
+    let left = scene(6, &[next, shape(-2., -3.178, 1.274), shape(-2., 9.883, 0.695), cap(-2., 3.757, -0.187)].concat(), 7);
+    let third = scene(7, &[first, cap(2., -2.078, 5.735)].concat(), 3);
     let gpu = &s.d.gpu;
     let device = &gpu.device;
     let r = &s.d.r.rays;
@@ -349,14 +356,14 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     let code = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SECOND_TRACE.dxil"));
     let mut pass = passes::Pass::with_buffers(device, code, 24, 7, 2, [3, 2]).unwrap();
     let start = secondary::MEASURED / 4;
-    let mut header = vec![0u32; start + 12];
+    let mut header = vec![0u32; start + 11 * 4];
     let snapshot = rays::own_buffer(device, header.len() as u64 * 4).unwrap();
     let gate = rays::own_buffer(device, 32).unwrap();
     let mut trace = |[left, right]: [u64; 2], mode: u32, tag: u32, valid: u32, frame: u32, light: [f32; 3]| {
         let place = |top| r.beside(top).unwrap() as u32;
         gpu.write_buffer(&gate, 0, &words(&[valid, 42, 43, 0, place(left), place(right), 1, 1]));
         header[0] = frame;
-        header[2] = 3;
+        header[2] = 11;
         header[4..7].copy_from_slice(&light.map(f32::to_bits));
         header[7] = 1;
         header[8..11].copy_from_slice(&[8., 16., 4.].map(|v| (std::f32::consts::PI * v).to_bits()));
@@ -365,13 +372,17 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
         header[start + 1..start + 4].copy_from_slice(&[0.25, 0.5, 0.125].map(f32::to_bits));
         header[start + 8] = tag;
         header[start + 9..start + 12].copy_from_slice(&[0.5, 0.25, 1.].map(f32::to_bits));
+        for row in header[start + 12..].chunks_exact_mut(4) {
+            row[0] = 0x80010400 | 325;
+            row[1..].fill(0.5f32.to_bits());
+        }
         gpu.write_buffer(&snapshot, 0, &words(&header));
         let mut constants = [0u32; 24];
         constants[..4].copy_from_slice(&[1, 1, 0, 3f32.to_bits()]);
         for i in [5, 7, 10, 11, 12, 16] {
             constants[i] = 1f32.to_bits();
         }
-        constants[20..].copy_from_slice(&[3, r.pool_end(), 0, mode]);
+        constants[20..].copy_from_slice(&[11, r.pool_end(), 0, mode]);
         // SAFETY: the desk owns both TLAS and the pool through completion.
         let buffers = unsafe { [left, right, gate.GetGPUVirtualAddress(), snapshot.GetGPUVirtualAddress(), r.pool()] };
         gpu.run(|list| {
@@ -427,5 +438,21 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
         assert!((both[i] - one[i] - lit[i] * 0.2 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
     }
     assert_eq!(trace([a, tilted], 6, 0, 1, 0, oblique), one);
+
+    let down = [0., 0., -1.];
+    assert_eq!(trace([third, b], 6, tag, 1, 0, down), [0.; 4]);
+    let three = trace([third, b], 10, tag, 1, 0, down);
+    eprintln!("VIPT diffuse after third intersection {three:?}");
+    assert!(three.into_iter().zip([0.25, 0.25, 0.25, -1.]).all(|(x, y)| (x - y).abs() < 1e-5));
+    let up = [0., 0., 1.];
+    for depth in 1..8 {
+        assert_eq!(trace([left, right], 2 | ((depth - 1) << 2), tag, 1, 0, up), [0.; 4]);
+    }
+    let full_path = trace([left, right], 30, tag, 1, 0, up);
+    eprintln!("VIPT diffuse after eighth intersection {full_path:?}");
+    for (i, sun) in [8., 16., 4.].into_iter().enumerate() {
+        assert!((full_path[i] - sun * 0.25 * 0.5f32.powi(8)).abs() < 1e-6);
+    }
+    assert_eq!(full_path[3], -1.);
     s.d.quiet();
 }
