@@ -291,6 +291,8 @@ never asked for.
   that read fails or a piece is damaged, each is read by itself. (Not where a mod changes what is read, and not the textures kept unpacked.)
   All of them stand beside the game's threads (above normal) while they read, or a full processor would not let them go on when the drive has answered,
   and behind them while they unpack, the helpers behind everybody unless the read is urgent. Helpers take urgent reads too: the engine marks nearly all of its reads so.
+  So in play nearly all of them unpack at normal rank. `DARNER_PC_UNPACK_AT_ONCE=<n>` (a test, off) lets only so many unpack at once; one that has waited
+  50 ms for its turn goes all the same.
 - **What fails** because the file cannot be read just then (a drive wakes up, a cable was touched, Windows has no memory for the read) is tried again
   for two seconds, and for ten if the drive has gone. A handle to a drive that went stays dead though the drive is back, so the file is opened anew
   meanwhile, if it is still the same one. Bytes that make no sense are read once more, and
