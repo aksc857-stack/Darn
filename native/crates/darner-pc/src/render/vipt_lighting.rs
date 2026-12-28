@@ -29,7 +29,7 @@ pub(super) fn requested() -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct Scenes {
+pub(super) struct Scenes {
     frame: u64,
     addresses: [u64; 2],
     allocations: [u64; 2],
@@ -100,9 +100,87 @@ impl Mark {
     }
 }
 
+// RR and the trace dispatch can be recorded by different workers.
+// Publish only once the trace list has also registered its private slot.
+// Waiting here protects camera selection as well as the later scene claim.
+#[derive(Default)]
+struct Arrival {
+    frame: Option<u64>,
+    armed: bool,
+    parallel: bool,
+    scene: Option<Scenes>,
+}
+
+impl Arrival {
+    fn pending(&self, frame: u64) -> bool {
+        self.armed && self.frame.and_then(|n| n.checked_add(1)) == Some(frame)
+    }
+}
+
+#[derive(Default)]
+struct SceneFeed {
+    latest: Mutex<Arrival>,
+    changed: std::sync::Condvar,
+}
+
+impl SceneFeed {
+    fn publish(&self, frame: u64, scene: Option<Scenes>) {
+        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        if latest.frame.is_some_and(|seen| seen > frame) {
+            return;
+        }
+        let scene = scene.filter(|s| s.frame == frame && !s.allocations.contains(&0));
+        let parallel = latest.parallel && latest.pending(frame) && scene.is_some();
+        *latest = Arrival {
+            frame: Some(frame),
+            parallel,
+            armed: scene.is_some(),
+            scene,
+        };
+
+        self.changed.notify_all();
+    }
+
+    fn wait(&self, frame: u64) -> bool {
+        let guard = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        // Only a valid trace in the immediately preceding frame can arm
+        // this wait. It releases the feed mutex and never waits on the GPU.
+        if !guard.pending(frame) {
+            return false;
+        }
+
+        // Only a producer which previously woke this waiter for an
+        // adjacent frame can use the longer budget. Never wait on a fence.
+        let limit = if guard.parallel { 16 } else { 4 };
+        let (mut ready, timeout) = self
+            .changed
+            .wait_timeout_while(guard, std::time::Duration::from_millis(limit), |s| s.pending(frame))
+            .unwrap_or_else(|e| e.into_inner());
+
+        // If the producer cannot run yet (even on this same thread), let
+        // the normal missing-input path run. Never wait twice on one gap.
+        if timeout.timed_out() && ready.pending(frame) {
+            ready.armed = false;
+            ready.parallel = false;
+        } else if ready.frame == Some(frame) && ready.armed {
+            // The producer published while this worker had released the mutex.
+            ready.parallel = true;
+        }
+        true
+    }
+
+    fn take(&self, frame: u64) -> Option<Scenes> {
+        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        if latest.frame != Some(frame) {
+            return None;
+        }
+        latest.scene.take()
+    }
+}
+
 pub(in crate::render) struct Lighting {
     pub(super) secondary: Option<Mutex<secondary::State>>,
-    scenes: Mutex<Option<Scenes>>,
+    scenes: SceneFeed,
     pool: Mutex<Vec<Arc<Mutex<Slot>>>>,
     disabled: AtomicBool,
     reasons: AtomicU64,
@@ -118,7 +196,7 @@ impl Lighting {
             tracing::info!("VIPT lighting: requested, requires current near TLAS and RR, reset test={exercise}");
             Box::new(Self {
                 secondary: secondary::State::enabled(),
-                scenes: Mutex::default(),
+                scenes: SceneFeed::default(),
                 pool: Mutex::default(),
                 disabled: AtomicBool::new(false),
                 reasons: AtomicU64::new(0),
@@ -141,25 +219,29 @@ impl Lighting {
         }
     }
 
-    pub(super) fn capture(&self, r: &Renderer, plan: &Plan, set: &Set) {
-        let frame = r.space.frames();
-        let mut saved = self.scenes.lock().unwrap_or_else(|e| e.into_inner());
-        if saved.is_some_and(|s| s.frame > frame) {
-            return;
-        }
-        *saved = None;
-        let [stage] = &plan.stages[..] else { return };
+    pub(super) fn capture(r: &Renderer, frame: u64, plan: &Plan, set: &Set) -> Option<Scenes> {
+        let [stage] = &plan.stages[..] else { return None };
         if stage.stage != Stage::Compute || !r.rays.on() {
-            return;
+            return None;
         }
-        let Some((addresses, _)) = vipt::near(&stage.structures, set, r.rays.nothing, |address| Some(r.rays.at(address)?.1?.instances)) else {
-            return;
-        };
-        *saved = Some(Scenes {
+        let (addresses, _) = vipt::near(&stage.structures, set, r.rays.nothing, |address| {
+            Some(r.rays.at(address)?.1?.instances)
+        })?;
+        Some(Scenes {
             frame,
             addresses,
             allocations: allocation(r, addresses),
-        });
+        })
+    }
+
+    pub(super) fn publish(&self, frame: u64, scene: Option<Scenes>) {
+        self.scenes.publish(frame, scene);
+    }
+
+    pub(in crate::render) fn before_rr(&self, frame: u64) {
+        if self.secondary.is_some() && !self.disabled.load(Relaxed) {
+            self.scenes.wait(frame);
+        }
     }
 
     fn stock(&self, reason: u32, why: &str, frame: u64) -> Option<Output> {
@@ -220,7 +302,7 @@ impl Lighting {
         if self.disabled.load(Relaxed) {
             return None;
         }
-        let scene = self.scenes.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let scene = self.scenes.take(frame);
         let missing = found.missing(frame, size);
         // If a recording stamp differs, the upload gate must stay closed
         // until submission confirms new draws of those same resources.
@@ -494,6 +576,83 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn sample_scene(frame: u64) -> Scenes {
+        Scenes {
+            frame,
+            addresses: [0x1000, 0x2000],
+            allocations: [3, 5],
+        }
+    }
+
+    #[test]
+    fn only_a_valid_adjacent_trace_arms_the_wait() {
+        let feed = SceneFeed::default();
+        assert!(!feed.wait(1));
+        feed.publish(1, None);
+        assert!(!feed.wait(2));
+        feed.publish(
+            2,
+            Some(Scenes {
+                allocations: [3, 0],
+                ..sample_scene(2)
+            }),
+        );
+        assert!(!feed.wait(3));
+        feed.publish(3, Some(sample_scene(3)));
+        assert!(!feed.wait(3));
+        assert!(!feed.wait(5));
+        assert!(feed.take(2).is_none());
+        assert!(feed.take(3).unwrap().current(3, [3, 5]));
+        assert!(feed.take(3).is_none());
+        feed.publish(5, Some(sample_scene(4)));
+        assert!(feed.take(5).is_none());
+        assert!(!feed.wait(6));
+    }
+
+    #[test]
+    fn same_thread_missing_producer_times_out_without_consuming_old_input() {
+        let feed = SceneFeed::default();
+        feed.publish(40, Some(sample_scene(40)));
+        assert!(feed.wait(41));
+        assert!(feed.take(41).is_none());
+        assert!(!feed.wait(41));
+        feed.publish(42, Some(sample_scene(42)));
+        feed.publish(41, Some(sample_scene(41)));
+        assert!(feed.take(41).is_none());
+        assert!(feed.take(42).unwrap().current(42, [3, 5]));
+    }
+
+    #[test]
+    fn longer_budget_requires_a_prior_signal_and_is_disarmed_after_a_gap() {
+        let feed = SceneFeed::default();
+        feed.publish(1, Some(sample_scene(1)));
+        assert!(!feed.latest.lock().unwrap().parallel);
+        // Model the state after a successful wake from another recorder.
+        feed.latest.lock().unwrap().parallel = true;
+        feed.publish(2, Some(sample_scene(2)));
+        assert!(feed.latest.lock().unwrap().parallel);
+        feed.publish(4, Some(sample_scene(4)));
+        assert!(!feed.latest.lock().unwrap().parallel);
+        feed.latest.lock().unwrap().parallel = true;
+        feed.publish(5, None);
+        assert!(!feed.latest.lock().unwrap().parallel);
+        assert!(!feed.wait(6));
+    }
+
+    #[test]
+    fn adjacent_trace_can_be_published_by_another_recorder() {
+        let feed = SceneFeed::default();
+        feed.publish(17, Some(sample_scene(17)));
+        assert!(feed.take(17).is_some());
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| feed.publish(18, Some(sample_scene(18))));
+            feed.wait(18);
+            other.join().unwrap();
+        });
+        assert!(feed.take(18).unwrap().current(18, [3, 5]));
+        assert!(feed.take(18).is_none());
+    }
+
     #[test]
     fn only_a_new_opaque_draw_queued_between_adjacent_rr_calls_can_bridge_a_tick() {
         let mut window = Window::default();

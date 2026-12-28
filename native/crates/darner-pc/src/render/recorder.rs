@@ -1361,15 +1361,17 @@ impl Recorder {
             #[cfg(feature = "vipt")]
             if let Some(light) = &r.lighting
                 && rr::makes()
-                && self.hashes()[0] == Some(vipt::TRACE)
             {
-                light.capture(r, &made.plan, &self.sets[1]);
-            }
-            #[cfg(feature = "vipt")]
-            if let Some(s) = r.lighting.as_ref().and_then(|light| light.secondary.as_ref())
-                && rr::makes()
-            {
-                self.secondary_views(pipe, &made.plan, &list, s);
+                let trace = (self.hashes()[0] == Some(vipt::TRACE)).then(|| {
+                    let frame = r.space.frames();
+                    (frame, lighting::Lighting::capture(r, frame, &made.plan, &self.sets[1]))
+                });
+                if let Some(s) = &light.secondary {
+                    self.secondary_views(pipe, &made.plan, &list, s);
+                }
+                if let Some((frame, scene)) = trace {
+                    light.publish(frame, scene);
+                }
             }
             #[cfg(feature = "vipt-probe")]
             if let Some(probe) = &r.probe {

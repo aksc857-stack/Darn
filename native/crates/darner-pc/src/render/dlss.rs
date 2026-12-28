@@ -594,6 +594,16 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let (render, output) = (pair(0x178), pair(0x180));
     // SAFETY: as above.
     let reset = unsafe { field::<u8>(desc, 0x198) } != 0;
+    // Do not hold the DLSS context or NGX lock while the trace worker runs.
+    #[cfg(feature = "vipt")]
+    if !reset
+        && !render.contains(&0)
+        && let Some(light) = &renderer.lighting
+        && rr::on()
+        && renderer.rays.on()
+    {
+        light.before_rr(renderer.space.frames());
+    }
     let mut all = held(&CONTEXTS);
     let asked = all.as_mut().and_then(|all| all.get_mut(&name)).ok_or("the engine did not begin with it")?;
     // (Nought where the engine has no such mask. Ray Reconstruction takes the first, for raw reflections.)
