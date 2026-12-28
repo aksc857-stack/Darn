@@ -455,9 +455,15 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     let german = SETTINGS[language].choices.iter().position(|c| c.text == "de");
     menu::change(state().as_mut().unwrap(), language, german);
     assert_eq!(i18n::language(), "de");
+    // (The pause menu's entries and what is said of achievements speak it too.)
+    let entry = crate::achievements::text("achievements.pause_quit_entry");
+    let label = crate::achievements::pause::quit_label();
+    assert_eq!((entry.as_str(), label.as_str()), ("Spiel beenden", "Spiel beenden"));
     assert!(std::fs::read_to_string(folder.join("menu_style.ini")).unwrap().contains("language = de"));
     let english = SETTINGS[language].choices.iter().position(|c| c.text == "en");
     menu::change(state().as_mut().unwrap(), language, english);
+    assert_ne!(crate::achievements::text("achievements.pause_quit_entry"), "Spiel beenden");
+    assert_ne!(crate::achievements::pause::quit_label(), "Spiel beenden");
     // The trainer's rows are the trainer's.
     let trainer = crate::trainer::action_index("invincible_vehicle").unwrap();
     assert!(base::ready::not_ready(state().as_ref().unwrap(), look::Item::Trainer(trainer)).is_none());

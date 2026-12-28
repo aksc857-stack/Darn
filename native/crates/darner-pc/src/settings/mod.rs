@@ -1192,6 +1192,24 @@ mod tests {
         assert_eq!((rate.value(), rate.text(144.0), rate.text(40.0)), (Some(144.0), "144".into(), "40".into()));
     }
 
+    /// (`#2`, a screen or a card by its number, was read as the beginning of a comment.)
+    #[test]
+    fn every_choice_is_read_again_as_it_was_kept() {
+        for def in SETTINGS {
+            for (i, c) in def.choices.iter().enumerate() {
+                let mut kept = file::File::parse(&file::default_text());
+                kept.set(def.key, c.text, file::section(def.page));
+                let kept = kept.text();
+                assert_eq!(opt(&mut opts(&kept), def.key).pick, Some(i), "{} = {}", def.key, c.text);
+            }
+        }
+        let monitor = |line: &str| opt(&mut opts(line), "monitor").value();
+        assert_eq!(monitor("monitor = #2 # the left one\n"), Some(2.0));
+        assert_eq!(monitor("monitor = default # 2\n"), None);
+        // (So whoever writes it by hand may leave the sign out.)
+        assert_eq!(monitor("monitor = 2\n"), Some(2.0));
+    }
+
     #[test]
     fn a_variable_may_say_it_in_its_own_words() {
         let all = [
