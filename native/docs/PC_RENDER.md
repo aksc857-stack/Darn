@@ -304,6 +304,12 @@ One of them, `0aa7934094794dbf` (animation graphs, worked out in rounds), does s
 `ROUNDS_ON_RADV`; `card.rs` says which card it is). It is in no pack: a pack knows the card, but not Wine.
 `renewed/rounds.rs` runs it on this PC's card and on WARP against the same sums done by the processor.
 
+Another, `ab5455fc6abb804f` (the sun's shadow in the tiles that have casters which let light through in a colour), does so on NVIDIA's cards on Windows
+alone (`SUN_ON_NVIDIA`). It does what the translated program does in a third of the card's time: 0.18 ms where that took 0.56, on an RTX 3060 Ti in a frame
+of the title's at 1704x960 with 1,731 such tiles. NVIDIA's drivers 616 to 620 are said to make it wrong for Blackwell cards (by Tequila, where the program is
+from): `sun_holds` leaves the pack's there. Packs for other cards bind their views otherwise, and keep theirs too. `renewed/sun.rs` runs it on this PC's card
+with a made-up shadow map, and, given a player's pack, beside the title's own program: 16 random pictures come out the same.
+
 The sun's ray traced shadows (`RTShadowTrace32*`, twenty programs of `shaders/replace`) cut leaves out of their cards: `sun_uv_alpha.hlsli` tests the
 leaf's texture at a hit, as the lamps' pass does. They come with the pack, not from here: the lists of lighting tiles they read have another word since
 then, and a copy with the old one would undo that. `renewed/leaves.rs` runs the test itself on this PC's card.
