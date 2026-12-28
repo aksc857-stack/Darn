@@ -41,6 +41,9 @@ bool baseLayer(uint id) {
 // Opaque world surfaces measured in both Native test routes. Their
 // raster albedo includes the material masks and instance tint.
 bool maskedLayer(uint id) {
+    // Further texture-and-tint records seen on the street and under
+    // cover. Their palette and worn edges are already in the opaque MRT.
+    if (id == 34 || id == 104 || id == 161 || id == 198 || id == 257) return true;
     return id == 67 || id == 77 || id == 81 || id == 122 || id == 132 ||
            id == 203 || id == 236 || id == 278 || id == 293 || id == 331;
 }

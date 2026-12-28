@@ -532,6 +532,11 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     assert_eq!(trace([tiny, behind], 38, masked, 1, 0, sun), [0.; 4]);
     let colored = trace([tiny, aligned], 38, masked, 1, 0, sun);
     eprintln!("VIPT masked albedo {colored:?}");
+    for id in [34, 104, 161, 198, 257] {
+        let tinted = 0x40000000 | id;
+        assert_eq!(trace([tiny, aligned], 38, tinted, 1, 0, sun), colored);
+        assert_eq!(trace([tiny, behind], 38, tinted, 1, 0, sun), [0.; 4]);
+    }
     assert!(
         colored
             .into_iter()
