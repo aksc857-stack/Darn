@@ -65,6 +65,7 @@ pub(crate) const ARENA_BYTES: u64 = 0x7fff_0000;
 const LISTED: u32 = 1 << 21;
 /// Samplers of the title's heap.
 pub(crate) const SAMPLERS: u32 = 128;
+const _: () = assert!(samplers::RAYS >= SAMPLERS && samplers::DESCRIBED >= samplers::RAYS + SAMPLERS && samplers::DESCRIBED + SAMPLERS <= SAMPLER_SLOTS);
 /// Samplers of ours: programs name them by number too, some with a number of up to eleven bits.
 const SAMPLER_SLOTS: u32 = 2048;
 /// Frames after which no list reads a view that was written over, or a place that was given back.
@@ -293,8 +294,16 @@ unsafe fn sum(address: u64, size: u32) -> u64 {
 /// What a slot's view shows, alive as long as the slot says so.
 #[derive(Clone)]
 enum Keep {
-    Ours(Arc<Tex>),
+    Ours(Arc<Tex>, How),
     File(FileTexture),
+}
+
+/// How a slot shows a texture of ours: the view's words as the card takes them, and which plane they are of.
+#[derive(Clone, Copy)]
+struct How {
+    words: [u32; 10],
+    plane: u32,
+    unordered: bool,
 }
 
 /// How long work that is done only once waits for a texture whose bytes are on their way ([`Views::bring`]).
@@ -980,7 +989,7 @@ impl Views {
         // (Most show buffers, or a file's texture that is gone already.)
         match self.keeps[place as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).get(&place) {
             None => return,
-            Some(Keep::Ours(t)) if Arc::strong_count(t) == 1 => {
+            Some(Keep::Ours(t, _)) if Arc::strong_count(t) == 1 => {
                 self.counts.ended.fetch_add(1, Relaxed);
                 self.counts.ended_bytes.fetch_add(t.bytes, Relaxed);
             }
@@ -999,7 +1008,7 @@ impl Views {
     pub(crate) fn let_go_of(&self, these: &HashSet<u32>) {
         // Copies of views that were made for a draw may show them too.
         self.went.fetch_add(1, Relaxed);
-        let is = |k: &Keep| matches!(k, Keep::Ours(t) if these.contains(&t.id));
+        let is = |k: &Keep| matches!(k, Keep::Ours(t, _) if these.contains(&t.id));
         let shard = |slot: u32| self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         let slots: Vec<u32> = (0..SHARDS as u32).flat_map(|n| shard(n).iter().filter(|(_, k)| is(k)).map(|(&slot, _)| slot).collect::<Vec<_>>()).collect();
         for slot in slots {
@@ -1018,6 +1027,31 @@ impl Views {
         };
         // (Released outside the lock.)
         drop(gone);
+    }
+
+    /// These textures of ours (by their numbers) have others in their places, which are like them: what showed one shows the other from now on.
+    /// (Lists that still run may read the old one: it goes with the frames.)
+    pub(crate) fn took_places(&self, these: &HashMap<u32, Arc<Tex>>) {
+        if these.is_empty() {
+            return;
+        }
+        // Copies of views that were made for a draw show the old ones.
+        self.went.fetch_add(1, Relaxed);
+        let new = |k: &Keep| match k {
+            Keep::Ours(t, how) => these.get(&t.id).map(|new| (new.clone(), *how)),
+            Keep::File(_) => None,
+        };
+        let shard = |slot: u32| self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        let slots: Vec<u32> = (0..SHARDS as u32).flat_map(|n| shard(n).iter().filter(|(_, k)| new(k).is_some()).map(|(&slot, _)| slot).collect::<Vec<_>>()).collect();
+        for slot in slots {
+            let _making = self.places.making(slot);
+            // (Somebody may have written another view there meanwhile.)
+            let shows = shard(slot).get(&slot).and_then(new);
+            if let Some((tex, how)) = shows {
+                self.turn(slot, Some(Keep::Ours(tex.clone(), how)));
+                self.texture(slot, tex.viewed(how.unordered, how.plane), Some(&how.words), how.unordered);
+            }
+        }
     }
 
     /// Writes the view the record of `place` speaks of, at `record`, into the place's own slot.
@@ -1284,7 +1318,7 @@ impl Views {
         }
         let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         shard.get(&slot).map(|k| match k {
-            Keep::Ours(t) => format!("tex{}", t.id),
+            Keep::Ours(t, _) => format!("tex{}", t.id),
             Keep::File(t) => super::listing::file(t),
         })
     }
@@ -1418,7 +1452,7 @@ impl Views {
         match tex.as_ref().and_then(|t| t.view(words, unordered)) {
             Some((words, part)) => {
                 let tex = tex.expect("it has a view");
-                self.turn(slot, Some(Keep::Ours(tex.clone())));
+                self.turn(slot, Some(Keep::Ours(tex.clone(), How { words, plane: part.plane, unordered })));
                 self.texture(slot, tex.viewed(unordered, part.plane), Some(&words), unordered);
             }
             None => {
@@ -1555,7 +1589,11 @@ impl Views {
         self.counts.samplers.fetch_add(1, Relaxed);
         // SAFETY: the caller's.
         match self.described.read(&unsafe { get::<samplers::Record>(record as usize) }) {
-            Some(words) if slot < SAMPLERS => self.sampler(slot, words),
+            Some([seen, by_rays, described]) if slot < SAMPLERS => {
+                self.sampler(slot, seen);
+                self.sampler(slot + samplers::RAYS, by_rays);
+                self.sampler(slot + samplers::DESCRIBED, described);
+            }
             _ => self.why("a sampler record that is none"),
         }
     }
@@ -2316,6 +2354,68 @@ mod tests {
         v.describe(54, &record(at, 1));
         files.settle();
         assert_eq!((often(), reads(54)), (false, row(1)));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// The reflections' lists have three numbers for each point: 24.9 million at 3840x2160 with a ray for each pixel, 95 MiB. Each is written and read
+    /// where it belongs, also behind number 2^24 and 64 MiB.
+    #[test]
+    #[ignore = "takes 200 MB of the card's memory"]
+    fn a_long_list_of_numbers_is_whole() {
+        const LONG: u32 = 3 * 3840 * 2160;
+        const WRITES: &str = "RWBuffer<float> of : register(u1);
+            [RootSignature(\"DescriptorTable(UAV(u1)), UAV(u0)\")] [numthreads(1024, 1, 1)] void main(uint3 at : SV_DispatchThreadID) { of[at.x] = asfloat(0x3f800000 + at.x); }";
+        const READS: &str = "Buffer<float> of : register(t0); RWByteAddressBuffer o : register(u0);
+            [RootSignature(\"DescriptorTable(SRV(t0)), UAV(u0)\")] [numthreads(1024, 1, 1)] void main(uint3 at : SV_DispatchThreadID) { o.Store(4 * at.x, asuint(of[at.x])); }";
+        let (Some(gpu), Some(writes), Some(reads)) =
+            (Gpu::get(), crate::render::pipelines::tests::compiled("cs_6_6", WRITES), crate::render::pipelines::tests::compiled("cs_6_6", READS))
+        else {
+            return;
+        };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space.clone(), textures, tables, Files::new(&gpu.device).expect("the books")).expect("views");
+        let bytes = 4 * u64::from(LONG);
+        let (list, out) = ((9u64 << 30) + 0x1_0000, (20u64 << 30) + 0x1_0000);
+        for at in [list, out] {
+            space.hold(at, bytes).expect("held");
+        }
+        v.described_buffer(70, &[42, 1, 0, 0, LONG, 0, 0, 0, 0, 0], true, list, &NOTHING, false);
+        v.described_buffer(71, &[42, 1, 0, 0, 0, 0, LONG, 0, 0, 0], false, list, &NOTHING, false);
+        let (window, _) = space.place(list).expect("a window");
+        // SAFETY: programs of ours with their own signatures; heaps, views and memory that live until the list has run.
+        unsafe {
+            let made = [&writes, &reads].map(|code| {
+                let signature: ID3D12RootSignature = gpu.device.CreateRootSignature(0, code).expect("a signature");
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(signature.clone())),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                };
+                let state: ID3D12PipelineState = gpu.device.CreateComputePipelineState(&desc).expect("a pipeline");
+                (signature, state)
+            });
+            gpu.run(|l| {
+                l.SetDescriptorHeaps(&v.heaps());
+                for ((signature, state), slot) in made.iter().zip([70, 71]) {
+                    l.SetComputeRootSignature(signature);
+                    l.SetPipelineState(state);
+                    l.SetComputeRootDescriptorTable(0, v.card(slot));
+                    l.SetComputeRootUnorderedAccessView(1, space.va(out));
+                    l.Dispatch(LONG.div_ceil(1024), 1, 1);
+                    let all = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+                    l.ResourceBarrier(&[all]);
+                }
+            });
+        }
+        let wrong = |from: &ID3D12Resource, at: u64| {
+            let read = gpu.read_buffer(from, at, bytes);
+            let wrong: Vec<usize> = read.as_chunks::<4>().0.iter().enumerate().filter(|(n, b)| u32::from_le_bytes(**b) != 0x3f80_0000 + *n as u32).map(|(n, _)| n).collect();
+            (wrong.len(), wrong.first().copied())
+        };
+        let (own, at) = space.place(out).expect("memory");
+        assert_eq!((wrong(window, space.place(list).expect("memory").1), wrong(own, at)), ((0, None), (0, None)), "written, then read");
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 

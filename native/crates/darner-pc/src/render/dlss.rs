@@ -327,6 +327,8 @@ fn sweep(ngx: &Ngx) {
     held(&LEFT).retain(|&(since, handle, params)| {
         let stays = since.elapsed() < GONE;
         if !stays {
+            // (Said before it is done: a card that is lost right after it is to be told from one that is lost by the change itself.)
+            tracing::info!("the upscaler's instance left {:.1} s ago is let go", since.elapsed().as_secs_f32());
             // SAFETY: made by the library for us; the card is long through with what used them.
             unsafe {
                 (ngx.release)(handle as *mut c_void);
@@ -342,6 +344,11 @@ fn sweep(ngx: &Ngx) {
 unsafe fn field<T: Copy>(desc: *const u8, at: usize) -> T {
     // SAFETY: by contract.
     unsafe { desc.add(at).cast::<T>().read_unaligned() }
+}
+
+/// How often the engine began with its upscaler so far: at the start, and whenever a setting wants its pictures made anew.
+pub(super) fn begun() -> usize {
+    NEXT.load(Relaxed)
 }
 
 extern "system" fn create(context: *mut usize, desc: *const u8, _memory: usize) -> u32 {
@@ -645,7 +652,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         inverted: asked.flags & DEPTH_INVERTED != 0,
         vectors_jittered: asked.flags & VECTORS_JITTERED != 0,
     };
-    let record = |list: &ID3D12GraphicsCommandList7, _pair: usize| {
+    let mut record = |list: &ID3D12GraphicsCommandList7, _pair: usize| {
         turn(list, &out.resource, Is::Home, Is::Written);
         if let Some(context) = &mut asked.fsr {
             let textures = [Some(&color), Some(&depth), Some(&vectors), exposure.as_ref(), masks[0].as_ref(), masks[1].as_ref()];
@@ -830,8 +837,22 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         }
         neural = super::neural::copied(list, &depth, &vectors, said, inputs.as_ref().map(|i| &i.copies));
     };
+    let mut bundled = super::bundle::HERE.upscaling(&renderer.device, render, output);
+    let recorded_with_the_bundle = |list: &ID3D12GraphicsCommandList7, pair: usize| {
+        if let Some(bundled) = &mut bundled {
+            unsafe { bundled.copy(list, &[("color", &color.resource), ("depth", &depth.resource), ("motion", &vectors.resource)]) };
+        }
+        record(list, pair);
+        if let Some(bundled) = &mut bundled {
+            unsafe { bundled.copy(list, &[("output", &out.resource)]) };
+        }
+    };
     // SAFETY: the caller's.
-    unsafe { r.aside_numbered(&used, record) };
+    unsafe { r.aside_numbered(&used, recorded_with_the_bundle) };
+    if let Some(bundled) = bundled {
+        let (lists, began) = (renderer.lists.clone(), Instant::now());
+        bundled.recorded(r.last(), asked.last == Some(true), Box::new(move || lists.through(began)));
+    }
     if let Some(inputs) = inputs {
         super::generate::recorded(r.last(), inputs);
     }

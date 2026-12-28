@@ -725,8 +725,11 @@ pub(super) unsafe fn install_hook(base: usize, size: usize) {
     if INSTALLED.swap(true, Ordering::AcqRel) {
         return;
     }
+    crate::impulse::guns::begin(base);
     CONNECTED_NOW.store(present(), Ordering::Release);
-    if !hooks_enabled() {
+    // Keep the early return unless an Xbox pad's gunfire triggers are enabled.
+    let ds = hooks_enabled();
+    if !ds && !crate::impulse::guns::wanted() {
         tracing::debug!("adaptive triggers: disabled (DARNER_DS_TRIGGERS=0 or DARNER_DUALSENSE=0)");
         return;
     }
@@ -811,7 +814,11 @@ unsafe extern "system" fn apply_hook(
         unsafe { std::mem::transmute(original) };
     // SAFETY: forwarded from the title's call.
     let result = unsafe { original(pad, list) };
-    if (enabled() || touchpads_play()) && !RELEASING.load(Ordering::Acquire) {
+    let guns = crate::impulse::guns::wanted();
+    if (enabled() || touchpads_play() || guns) && !RELEASING.load(Ordering::Acquire) {
+        if guns {
+            crate::impulse::guns::applied();
+        }
         // SAFETY: the list is the title's, and `capture` checks every pointer.
         unsafe { capture(IMAGE.load(Ordering::Acquire), list, feedback) };
     }
@@ -896,6 +903,7 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void, feedback: super::F
         let Some(effect) = super::ps5_trigger::decode(ty, &values) else {
             continue;
         };
+        crate::impulse::guns::heard(target == 3, effect);
         // A release is no effect: the pad loop sends the pad its release.
         // One the PS5's pad library would refuse leaves the trigger as it was.
         let Some(bytes) = super::ps5_trigger::encode(effect) else {
@@ -2408,6 +2416,7 @@ mod host {
             })
         };
         let mut touchpad = super::super::touchpad::TouchpadTracker::new();
+        let mut gyro = crate::sony_gyro::Gyro::new();
         // SAFETY: unnamed manual-reset events; no security attributes.
         let (event, wrote) = unsafe {
             (
@@ -2636,6 +2645,19 @@ mod host {
                     Some(state)
                 })
             };
+            // (Asked for once, when the player wants it: its answer comes from the pad.)
+            let gain = crate::options::chosen(crate::options::ControllerOption::SonyGyroAim).unwrap_or(0.0);
+            crate::sdl::gyro::note(crate::sdl::gyro::SONY, gain != 0.0);
+            match state.flatten() {
+                Some(state) if gain != 0.0 => {
+                    if gyro.is_new() {
+                        let said = full_reports(handle, kind, &mut reports.feature);
+                        gyro.calibrate(if said { &reports.feature } else { &[] });
+                    }
+                    gyro.read(kind, report, bluetooth, state.left_trigger, gain);
+                }
+                _ => gyro.off(),
+            }
             if let Some(state) = state
                 && let Some(asked) = set(state, pulse_update)
             {

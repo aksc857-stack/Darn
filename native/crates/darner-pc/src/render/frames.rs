@@ -112,7 +112,9 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 /// A frame is over; `draws`: all since the start.
 pub(super) fn ends(draws: u64) {
     if draws.saturating_sub(DRAWN.swap(draws, Relaxed)) >= WORLD {
-        IN_THE_WORLD.store(true, Relaxed);
+        if !IN_THE_WORLD.swap(true, Relaxed) {
+            crate::settings::world_came();
+        }
     }
 }
 
@@ -219,6 +221,7 @@ pub(super) fn shown() {
         slow.iter().for_each(|long| tracing::info!("{long}"));
         let mut times: Vec<_> = SHOWN.back().take(past.frames as usize).map(ms).collect();
         crate::session::figures(&mut times, past.gone, past.draws, memory);
+        super::others::looked_at();
     }
 }
 

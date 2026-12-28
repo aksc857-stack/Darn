@@ -67,6 +67,8 @@ pub enum Target {
     /// The title's first-person view (`darner_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// The game's own prompt for it among its prompts.
+    FirstPersonPrompt,
     /// Display language for the layer's menu, overlay and advisor
     /// (`crate::panels::f1::base::core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -99,7 +101,7 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
-            Target::UpscalerScale => Some("quality"),
+            Target::UpscalerScale => Some("native with DLSS, quality with FSR"),
             Target::Sharpening => Some("0.2"),
             Target::Exposure => Some("0.0 EV"),
             Target::Warmth => Some("0%"),
@@ -115,7 +117,7 @@ impl Target {
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9°"),
             Target::Language => Some("auto"),
-            Target::FirstPerson => Some("off"),
+            Target::FirstPerson | Target::FirstPersonPrompt => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity | Target::CarDetailDistance | Target::DrawDistance => Some("100%"),
             Target::Other(usual) => Some(usual),
         }
@@ -143,6 +145,7 @@ impl Target {
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::FirstPerson
+            | Target::FirstPersonPrompt
             | Target::Language
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -395,6 +398,8 @@ const DARNERS: &[Setting] = &[
             c("3840x2160", size(3840, 2160)),
             c("5120x1440", size(5120, 1440)),
             c("3840x1600", size(3840, 1600)),
+            c("3840x1200", size(3840, 1200)),
+            c("3840x1080", size(3840, 1080)),
             c("3440x1440", size(3440, 1440)),
             c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
@@ -661,6 +666,16 @@ const DARNERS: &[Setting] = &[
         env: Some("DARNER_FIRST_PERSON"),
     },
     Setting {
+        key: "first_person_prompt",
+        page: Page::Picture,
+        label: "First-person button in the game",
+        about: "Puts the game's own button for first and third person among its on-screen prompts. It may take the place of another prompt on the same button, such as the one that calls the other character over. Off: F7 or a controller button bound to it still switches the view. Game build b99f876b only.",
+        target: Target::FirstPersonPrompt,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("DARNER_FIRST_PERSON_PROMPT"),
+    },
+    Setting {
         key: "crowd_density",
         page: Page::Picture,
         label: "Crowd density",
@@ -808,7 +823,7 @@ const DARNERS: &[Setting] = &[
     untested("reflection_quality", "Reflection quality", "Quality of reflections. With Ray Reconstruction: full-grid per-pixel adaptive rays (low 1/16-1/4, medium 1/8-1/2 with 1/4 glass, high 1/4-1, ultra all).", 0x4c4, Kind::I32, QUALITY, When::Reset),
     untested("subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and the like).", 0x4c8, Kind::I32, QUALITY, When::Reset),
     untested("tessellation", "Tessellation", "Tessellation level.", 0x4d0, Kind::I32, QUALITY, When::Now),
-    untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
+    untested("texture_quality", "Texture quality (no effect)", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
     untested("volumetrics_quality", "Volumetrics quality", "Fog and light shafts as a whole. The game leaves this one unused and goes by \"Volumetric lighting quality\" and \"Volumetric ray marching quality\": change those.", 0x4d8, Kind::I32, QUALITY, When::Now),
     untested("water_quality", "Water quality", "Water as a whole. The game leaves this one unused and goes by \"Water lighting quality\" and \"Water simulation quality\": change those.", 0x4dc, Kind::I32, QUALITY, When::Now),
     untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
@@ -950,8 +965,9 @@ mod unsaid {
     #[test]
     fn what_the_upscaler_draws_unasked_is_what_f1_names() {
         let row = super::SETTINGS.iter().find(|s| s.key == "upscaler_mode").unwrap();
-        let named = row.target.layer_default().and_then(|name| row.choices.iter().find(|c| c.text == name)).unwrap();
-        assert!((named.value - crate::render::upscaler::part_unsaid()).abs() < 1e-6);
+        let unasked = crate::render::upscaler::part_unsaid();
+        let named = row.choices.iter().find(|c| (c.value - unasked).abs() < 1e-6).unwrap();
+        assert!(row.target.layer_default().unwrap().contains(named.text));
         let row = super::SETTINGS.iter().find(|s| s.key == "upscaler_sharpening").unwrap();
         let named = row.target.layer_default().and_then(|name| row.choices.iter().find(|c| c.text == name)).unwrap();
         assert!((named.value - f64::from(crate::render::sharpen::USUAL)).abs() < 1e-6);

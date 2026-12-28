@@ -21,9 +21,11 @@
 //!   [`broken`]: those its compiler crashes on.
 mod ahead;
 mod alike;
+mod away;
 pub mod bindings;
 mod broken;
 pub(crate) mod buffers;
+pub(crate) mod bundle;
 mod cached;
 mod carry;
 pub(crate) mod canvas;
@@ -34,6 +36,7 @@ mod crash;
 pub(crate) mod crawl;
 pub(crate) use crash::after_loss as watch_the_card;
 pub(crate) mod cvv;
+mod drain;
 mod driver;
 mod driver_profile;
 mod driver_room;
@@ -42,6 +45,7 @@ pub mod desc;
 pub(crate) mod dlss;
 pub(crate) mod neural;
 mod neural_direct;
+mod neural_time;
 mod dlssg;
 mod many;
 pub(crate) mod mfg;
@@ -66,7 +70,9 @@ pub(crate) mod figures;
 mod filling;
 mod finished;
 pub mod generate;
+mod hair;
 mod given_back;
+mod groups;
 pub(crate) mod files;
 pub(crate) mod host_cache;
 mod files_card;
@@ -90,6 +96,7 @@ mod meanwhile;
 mod met;
 mod objects;
 mod on256;
+mod others;
 pub(crate) mod idle;
 mod pace;
 mod passes;
@@ -103,6 +110,7 @@ mod sheet;
 pub(crate) mod places;
 mod prepare;
 pub(crate) mod refresh;
+mod by_clock;
 pub(crate) mod programs;
 pub(crate) mod promise;
 pub(crate) mod rays;
@@ -137,6 +145,7 @@ mod tick;
 mod turns;
 pub(crate) mod views;
 pub(crate) mod warp;
+pub(crate) mod wine;
 pub(crate) mod xess;
 mod work;
 #[cfg(test)]
@@ -204,6 +213,8 @@ pub(crate) fn pictures_given_up() -> u64 {
     hooks::pictures_given_up()
 }
 
+pub(crate) use pipelines::being_set;
+
 /// How far the card has come with what it was given, for a game that stands still.
 pub(crate) fn how_far() -> String {
     hooks::how_far().unwrap_or_else(|| "the card has been given nothing".into())
@@ -224,6 +235,11 @@ pub(crate) fn card_traces() -> bool {
     card::traces()
 }
 
+/// Rays find something in this run ([`light::rays`]; the settings and the card are there).
+pub(crate) fn rays() -> bool {
+    light::rays()
+}
+
 /// The graphics cards of this PC by name, the fastest first.
 pub(crate) fn card_names() -> Vec<String> {
     card::names()
@@ -237,7 +253,7 @@ pub(crate) fn card_memory_used() -> Option<[u64; 2]> {
 /// What the game can still put on the card before that is near its limit; below nought: what is over. Textures that only stay for later make room.
 /// And whether the PC has memory to spare besides.
 pub(crate) fn card_memory_left() -> Option<(i64, bool)> {
-    let [used, room] = card::memory_used()?;
+    let [used, room] = card::memory_to_fill()?;
     let later = handles::files().map_or(0, |files| files.kept_for_later());
     Some((limit::left([used.saturating_sub(later), room]), limit::ordinary_has(0)))
 }
@@ -250,6 +266,24 @@ pub(crate) fn card_name() -> Option<String> {
 /// NVIDIA's driver keeps so many MiB for this program's programs, from the next start on.
 pub(crate) fn keep_room(mib: u32) -> Result<(), String> {
     driver_profile::keep_room(mib)
+}
+
+/// The menu's row had this size set: later starts leave it so.
+pub(crate) fn heap_chosen(mib: u32) {
+    driver_room::chosen(mib);
+}
+
+/// The log says whether the game's screen follows the pictures (G-Sync), at first and when that changes: with it, frame rates have stood still at one
+/// figure that nothing else in the log explains.
+pub(crate) fn says_refresh() {
+    static SAID: std::sync::Mutex<Option<(String, &'static str)>> = std::sync::Mutex::new(None);
+    let screen = crate::system::window::screen_name();
+    let Some(now) = driver_profile::follows_the_pictures(&screen).map(|how| (screen, how)) else { return };
+    let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if said.as_ref() != Some(&now) {
+        tracing::info!("the screen {}: variable refresh is {}", now.0, now.1);
+        *said = Some(now);
+    }
 }
 
 /// How busy the card is, in percent, by its driver's word and by the time of our own lists ([`work`]).

@@ -1,6 +1,6 @@
 //! `darner.exe` started with nothing after its name (a double click): the game. As Darner's
 //! own program does, the title's `game_scarlett_master.exe` is looked for beside the program
-//! (else in `DARNER_GAME_DIR`), and the start is `darner run <it> --execute`: the console the
+//! (else in `DARNER_GAME_DIR`, else in the folder the player chose once: [`crate::game_pick`]), and the start is `darner run <it> --execute`: the console the
 //! F1 menu chose, the DLSS files in `dlss\` beside the program, as `run` takes them anyway.
 //! No launcher file is needed.
 //!
@@ -19,11 +19,10 @@ const GAME: &str = "game_scarlett_master.exe";
 /// the game was looked for.
 pub(crate) fn play_args(program: &OsString) -> Result<Vec<OsString>, String> {
     darner_core::i18n::initialize(None);
-    let (beside, named) = places();
-    match find_game(beside.as_deref(), named.as_deref()) {
+    match game().or_else(|| crate::game_pick::ask(GAME)) {
         Some(game) => Ok(vec![program.clone(), "run".into(), game.into_os_string(), "--execute".into()]),
         None => {
-            let folder = beside.map_or_else(String::new, |b| b.display().to_string());
+            let folder = places().0.map_or_else(String::new, |b| b.display().to_string());
             Err(tr_format("start.no_game", &[&GAME, &folder]))
         }
     }
@@ -38,7 +37,7 @@ fn places() -> (Option<PathBuf>, Option<PathBuf>) {
 /// The title's executable, where a bare start looks for it.
 pub(crate) fn game() -> Option<PathBuf> {
     let (beside, named) = places();
-    find_game(beside.as_deref(), named.as_deref())
+    find_game(beside.as_deref(), named.as_deref()).or_else(|| crate::game_pick::kept(GAME))
 }
 
 /// The title's executable beside the program, else in the folder `DARNER_GAME_DIR` names.

@@ -106,13 +106,15 @@ fn page(says: Says) -> Page {
 pub(crate) fn turns(each: &mut dyn FnMut() -> Counts) -> ! {
     let mut looks = Looks::default();
     let mut window: Option<HWND> = None;
-    let mut painted = None;
+    let mut painted: Option<Says> = None;
+    let mut since = std::time::Instant::now();
     loop {
         std::thread::sleep(LOOK);
         let says = looks.look(each()).filter(|_| tells() && in_front());
         if let (Some(says), None) = (says, window) {
             window = make();
             painted = None;
+            since = std::time::Instant::now();
             tracing::info!("the picture waits for pipelines: the player is told so ({} so far)", says.done);
         }
         let Some(w) = window else { continue };
@@ -128,6 +130,9 @@ pub(crate) fn turns(each: &mut dyn FnMut() -> Counts) -> ! {
                 // SAFETY: as above.
                 unsafe { DestroyWindow(w) };
                 window = None;
+                let (done, builds) = painted.map_or((0, false), |s| (s.done, s.builds));
+                let what = if builds { "compiled" } else { "given back by the driver" };
+                tracing::info!("the picture waits no longer: the player was told so for {:.1} s ({done} pipelines, the last ones {what})", since.elapsed().as_secs_f32());
             }
         }
         // SAFETY: messages for this thread's windows, with room for one.

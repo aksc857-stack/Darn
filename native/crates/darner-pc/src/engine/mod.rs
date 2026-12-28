@@ -11,10 +11,13 @@ pub mod budget;
 pub mod car_detail;
 pub mod crowds;
 pub mod cutscene_bars;
+pub(crate) mod cutscene_question;
 pub mod finer;
 pub mod effects;
+mod event_room;
 mod fast_sim;
 pub mod first_person;
+mod hair_shadow;
 mod instance_list;
 pub(crate) mod jobs;
 pub mod map_cursor;
@@ -35,6 +38,7 @@ mod textures;
 pub mod threads;
 mod uploads;
 pub mod view_angle;
+pub(crate) mod water_order;
 mod weather;
 mod weathers;
 pub mod wide_interface;
@@ -122,9 +126,14 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         requests::install(base)?;
         uploads::install(base)?;
         object_room::install(base)?;
+        event_room::install(base)?;
         shared_shader::install(base)?;
+        water_order::install(base)?;
+        hair_shadow::install(base)?;
     }
     cutscene_bars::install(base);
+    // SAFETY: by contract.
+    unsafe { cutscene_question::install(base) };
     // SAFETY: by contract.
     unsafe { finer::install(base) };
     // (Ends of the game players met, kept from happening.)

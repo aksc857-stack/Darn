@@ -363,6 +363,9 @@ fn plain_guides(gpu: &Gpu) -> Guides {
 
 #[test]
 fn glass_has_guides_of_its_own() {
+    // (Unless the player says so: a test for what is seen in a pane.)
+    assert!([None, Some(""), Some("1"), Some("on")].into_iter().all(glass::guides_for));
+    assert!([Some("0"), Some(" Off "), Some("false"), Some("no")].into_iter().all(|said| !glass::guides_for(said)));
     let Some(gpu) = Gpu::get() else { return };
     let all = Textures::new(&gpu.device).unwrap();
     let (layer, far) = (made(&all, 0x100, SIZE, 17, 5), made(&all, 0x200, SIZE, 34, 5));

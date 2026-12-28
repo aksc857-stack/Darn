@@ -406,7 +406,7 @@ impl Proxy {
                 return Err("it makes no pictures on this card".into());
             }
             HERE.store(properties.most.min(generate::MOST), Relaxed);
-            tracing::info!("frame generation: the window's buffers are XeSS's, which makes up to {} to a frame here and shows them itself", properties.most);
+            tracing::info!("frame generation: the window's buffers are XeSS's, which makes up to {} for each of the engine's here and shows them itself", properties.most);
             let now = Now { id: 0, last: 0, count: 0, on: false, troubles: 0, trouble: String::new(), first: true, told: None, figures: Default::default() };
             Ok((swap.cast().map_err(crate::d3d::err("XeSS's swap chain"))?, Proxy { api, flags, now: RefCell::new(now), fg, xell }))
         }

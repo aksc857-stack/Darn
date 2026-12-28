@@ -536,6 +536,8 @@ mod place {
     pub const OF_KINDS: usize = 0x9C3_E120;
     /// How large the engine makes textures: 1 is as large as it wants them, half is the least.
     pub const SIZE: usize = 0x712_9328;
+    /// Whether it makes them smaller at all while they are over their budget. Nobody in the engine ever says so.
+    pub const SHRINKS: usize = 0x712_9388;
 }
 
 static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
@@ -609,8 +611,45 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
     }
 }
 
+/// Whether the engine is to make textures smaller that are over their budget, for a card with so much of its `[used, room]`: from when
+/// it has more than Windows gives it until there is some room again, or they would come and go. (Not from where the budgets give back, a tenth before
+/// that: a card of 10 GB is beyond that most of the time and runs well.) While they are within their budget they are as large as ever.
+fn shrinks(now: bool, memory: Option<[u64; 2]>) -> bool {
+    const ROOM_AGAIN: u64 = 512 << 20;
+    match memory {
+        Some([used, room]) if used > room => true,
+        Some([used, room]) if room - used >= ROOM_AGAIN => false,
+        Some(_) => now,
+        None => false,
+    }
+}
+
+/// Once a second, with `DARNER_PC_TEXTURES_SHRINK=1` (a test): [`shrinks`].
+fn shrink() {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if !*WANTED.get_or_init(|| std::env::var("DARNER_PC_TEXTURES_SHRINK").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if last.is_some_and(|last| last.elapsed() < Duration::from_secs(1)) {
+        return;
+    }
+    *last = Some(Instant::now());
+    // SAFETY: a byte of the engine's that it only reads, for as long as the program runs.
+    let says = unsafe { AtomicU8::from_ptr((super::base() + place::SHRINKS) as *mut u8) };
+    let now = says.load(Relaxed) != 0;
+    let to = shrinks(now, crate::render::card_memory_used());
+    if to != now {
+        says.store(to.into(), Relaxed);
+        let what = if to { "the card is full: textures over their budget are made smaller" } else { "the card has room: textures are as large as the engine wants them" };
+        tracing::info!("streamed memory: {what}");
+    }
+}
+
 /// Once a second the budgets follow the room on the card.
 pub(super) fn follow() {
+    shrink();
     let mut aim = AIM.lock().unwrap_or_else(PoisonError::into_inner);
     let Some((aim, last)) = aim.as_mut().filter(|(_, last)| last.elapsed() >= Duration::from_secs(1)) else { return };
     *last = Instant::now();

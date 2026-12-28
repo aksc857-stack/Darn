@@ -74,6 +74,9 @@ unsafe impl Send for Listing {}
 
 static ON: AtomicBool = AtomicBool::new(false);
 static NOW: Mutex<Option<Listing>> = Mutex::new(None);
+/// Held by a test for as long as it has a list of its own: there is one for the whole process.
+#[cfg(test)]
+pub(super) static TESTED: Mutex<()> = Mutex::new(());
 static LISTS: AtomicU64 = AtomicU64::new(0);
 /// The lists in the order they went to the card's queues since a frame was begun, with the queue. (They go there while the frame is
 /// recorded and after that.)
@@ -486,7 +489,7 @@ impl Listing {
             if let Some(n) = l.counted {
                 let s = &says[n as usize];
                 text.push_str(&format!(
-                    " COUNTS vertices {} groups {} triangles {} clipped {} pixels {}",
+                    " COUNTS vertices {} mesh threads {} triangles {} clipped {} pixels {}",
                     s.VSInvocations, s.MSInvocations, s.CInvocations, s.CPrimitives, s.PSInvocations
                 ));
             }

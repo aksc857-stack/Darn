@@ -20,7 +20,9 @@ Playing on Linux through Steam / Proton? See [Linux / Proton](linux-proton.md); 
 ### Step 1: Put `darner.exe` in the game folder
 Copy `darner.exe` into your game folder, beside `game_scarlett_master.exe`, and double-click it. Started with nothing after its name, darner looks for `game_scarlett_master.exe` beside itself (else in the folder `DARNER_GAME_DIR` names) and starts the game. No launcher file is needed.
 
-If the game is not found, the window says so and stays open until you press Enter.
+`darner.exe` can also have a folder of its own. Its first start then asks where the game is and keeps the answer in `game-folder.txt` in the Darner folder (`%LOCALAPPDATA%\darner`); delete that file to be asked again. The folders `native`, `logs`, `mods` and `dlss` are then beside `darner.exe`, not in the game's folder.
+
+If no folder with the game is chosen, the window says so and stays open until you press Enter.
 
 You can also start it from PowerShell, for example to choose the console:
 

@@ -158,6 +158,13 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     out
 }
 
+pub(crate) fn picture_settings() -> String {
+    let state = super::state();
+    let Some(s) = state.as_ref() else { return String::new() };
+    let shaping = snapshot(s).into_iter().filter(|e| [SETTINGS_SECTION, MENU_SECTION].contains(&e.section));
+    shaping.map(|e| format!("{} = {}\n", e.key, e.value)).collect()
+}
+
 /// The export's text.
 pub(super) fn render(entries: &[Entry]) -> String {
     let mut out = String::from(
@@ -501,11 +508,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
         }
         applied += 1;
     }
-    let mut controls = std::mem::take(&mut plan.controls);
-    if controls.enabled.is_some() && mouse::controls_mode() == mouse::ControlsMode::Pad {
-        controls.enabled = None;
-        plan.skipped.push((format!("{CONTROLS_SECTION}.enabled"), "fixed by DARNER_CONTROLS=pad".to_owned()));
-    }
+    let controls = std::mem::take(&mut plan.controls);
     let controls_count = controls.count();
     // Read before the import changes them: what runs now against what is asked.
     let controls_restart = controls_need_restart(

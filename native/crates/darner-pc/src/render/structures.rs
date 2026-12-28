@@ -247,7 +247,7 @@ impl Recorder {
     fn on_card(&self, address: u64, len: u64) -> u64 {
         let space = &self.shared().space;
         let address = space.title_address(address);
-        if address != 0 && !space.backed(address, len) && pieces::around(address as usize).is_none() {
+        if address != 0 && (!space.backed(address, len) || space.is_copy(address, len)) && pieces::around(address as usize).is_none() {
             // (Streamed memory, and its buffer is gone: see [`Space::copy_for_now`](super::super::space::Space::copy_for_now).)
             if let Err(why) = space.copy_for_now(address, len) {
                 self.shared().why_of("a ray structure's input is gone", || why.clone());
@@ -484,7 +484,7 @@ impl Recorder {
 
     /// Records everything of a batch.
     unsafe fn finish(&mut self, batch: &mut Batch) {
-        let batch = std::mem::take(batch);
+        let mut batch = std::mem::take(batch);
         if let Some(b) = &mut self.bench {
             b.used = 0;
         }
@@ -519,6 +519,9 @@ impl Recorder {
                 self.sets[1] = Set::default();
             }
             if !batch.unpacking.is_empty() {
+                // (One geometry's triangles and corners after the other's, another program for nearly every run. None waits for another, and each writes
+                // a place of its own.)
+                batch.unpacking.sort_by_key(|r| r.step as u8);
                 run(&batch.unpacking);
                 rays::barrier(&list);
                 r.rays.counts.unpacked.fetch_add(batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64, Relaxed);

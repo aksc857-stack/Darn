@@ -113,14 +113,20 @@ impl Scene {
     }
 
     /// Instances (an identity moved along x, its number, its structure) and a structure of them, bound to the program.
-    fn top(&mut self, instances: &[(f32, u32, u64)]) {
+    fn top(&mut self, instances: &[(f32, u32, u64)]) -> u64 {
+        let (record, to) = self.record_of(Inputs::new(TOP, 8, instances.len() as u32, INSTANCES), 0);
+        self.top_at(record, to, instances);
+        to
+    }
+
+    /// The same where there is memory for it already.
+    fn top_at(&mut self, record: usize, to: u64, instances: &[(f32, u32, u64)]) {
         for (i, &(x, number, of)) in instances.iter().enumerate() {
             let rows = [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0].map(f32::to_bits);
             let mut words = rows.to_vec();
             words.extend([number | 0xff << 24, 0, of as u32, (of >> 32) as u32]);
             self.d.write(INSTANCES + 64 * i as u64, &words);
         }
-        let (record, to) = self.record_of(Inputs::new(TOP, 8, instances.len() as u32, INSTANCES), 0);
         // SAFETY: records of the test's.
         unsafe { self.d.rec.build(&[record], &[to], &[]) };
         self.show(to);
@@ -815,5 +821,30 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     assert_eq!(sample(b, aligned, 7, 255), [0; 12]);
     assert_eq!(sample(a, b, 7, 0), [0; 12]);
     assert_eq!(sample(b, a, 7, 0), [0; 12]);
+    s.d.quiet();
+}
+
+/// Where a structure was given back a structure of instances may lie next. An instance that still names the first is left out then, and the others are
+/// hit. (With it the card's builder made a structure in which nothing was hit.)
+#[test]
+fn an_instance_of_a_structure_of_instances_is_left_out() {
+    let Some(mut s) = Scene::new() else { return };
+    let plain = HIGH + 0x100;
+    s.d.write(plain, &corners(0.0, 5.0).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+    let own = s.geometry([0, 6], [0, 3], 0, 0, plain, 12);
+    let (a, at) = s.record(4, &[own], 0);
+    // SAFETY: a record of the test's.
+    unsafe { s.d.rec.build(&[a], &[at], &[0]) };
+    let of_instances = s.top(&[(2.0, 1, at)]);
+    assert_eq!(s.hits()[1].what, 10000);
+    s.top(&[(0.0, 2, of_instances), (2.0, 3, at)]);
+    let got = s.hits();
+    assert_eq!((got[0], got[1]), (MISS, hit(30000, 5.0, 1, 0.0)));
+    // Of the very one that is built.
+    let (record, to) = s.record_of(Inputs::new(TOP, 8, 2, INSTANCES), 0);
+    s.top_at(record, to, &[(0.0, 4, to), (2.0, 5, at)]);
+    let got = s.hits();
+    assert_eq!((got[0], got[1]), (MISS, hit(50000, 5.0, 1, 0.0)));
+    s.d.rec.segment();
     s.d.quiet();
 }

@@ -96,10 +96,14 @@ const HOLDS: &[(u64, &str)] = &[
     (0x100, "the screen's clock"),
 ];
 
-/// Has the log say every half a minute, from now on, what the card does. (There is a card by now, or there is no line.)
+/// Has the log say every half a minute, from now on, what the card does and how fast the processor goes. (There is a card by now, or it has no line.)
 pub(crate) fn for_the_log() {
+    static PROCESSOR: Once = Once::new();
     LOGGED.store(true, Ordering::Relaxed);
     STARTED.call_once(start);
+    if !super::super::f1::base::rig::on_wine() {
+        PROCESSOR.call_once(super::specs::for_the_log);
+    }
 }
 
 /// The log's line of some looks: none where nothing was answered. `battery`: whether the PC runs on one, if that is known.
@@ -262,6 +266,7 @@ fn run(card: (u32, u32, u32)) {
                     tracing::info!("{line}");
                 }
                 lanes_seen(&looks);
+                crate::render::says_refresh();
                 looks.clear();
             }
         }

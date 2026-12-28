@@ -1,7 +1,7 @@
 //! The small changes: one function, one jump, one number each.
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
 
-use darner_game::hooks::{Function, Hooks};
+use darner_game::hooks::{Function, Hooks, Load};
 use darner_game::settings::ScreenEffect;
 
 /// So many levels coarser than the engine asks for are the textures of the files.
@@ -64,6 +64,28 @@ unsafe fn reflections(base: usize) -> Result<(), String> {
         unsafe { super::change(base, FINEST + kind, &bytes(HAS), &bytes(GETS), "how far reflected light reaches") }?;
     }
     Ok(())
+}
+
+/// The engine keeps the light that bounces about in cells, each a small picture of what comes from every side. How many points wide one is, is the
+/// quality's own number (+0xF0): 16 for every quality but the finest, 32 for that, which neither console has. With 32 the mirrors of rooms the sun shines
+/// into were pink and blue, by the way a surface faces (issue 1304). One function reads the number, the one that makes the cells' pictures (+0xcd3b40).
+/// So the finest quality has 16, too. (Found by larp-more-better and Tequila, GPL-3.0; brought here by Zenka.)
+mod cells {
+    pub(super) const FINESTS: usize = super::reflections::FINEST + 0xF0;
+    pub(super) const HAS: u32 = 32;
+    pub(super) const GETS: u32 = 16;
+}
+
+/// # Safety
+/// See [`super::install`].
+unsafe fn cells(base: usize) -> Result<(), String> {
+    use cells::*;
+    // SAFETY: the engine's own table, which nobody reads yet. (Somebody may have mended it before us.)
+    if unsafe { ((base + FINESTS) as *const u32).read_unaligned() } == GETS {
+        return Ok(());
+    }
+    // SAFETY: by contract.
+    unsafe { super::mend(base, FINESTS, &HAS.to_le_bytes(), &GETS.to_le_bytes(), "how wide the cells of bounced light are") }
 }
 
 /// The probes that light is gathered with have two grids: rays go out from one, and the filters behind them work on another that may be finer. How
@@ -139,11 +161,27 @@ mod probes {
     }
 }
 
+/// The sun's shadows are drawn in four layers around the camera, which end some 3, 11, 40 and 160 metres from it. The hour and the weather ask for all
+/// four, but the consoles' profiles (both) allow three. Buildings were not drawn into the last one then, and whatever was more than 40 metres away
+/// stood in the sun: the shadow of a tall building ended in a line across the road. Without rays there are all four now. (With rays, which can trace
+/// the sun's shadows instead, the profile's number stays.) Where a mod has changed the place, its change stays.
+///
+/// # Safety
+/// See [`super::install`].
+unsafe fn sun_layers(base: usize, profiles: &Load, rays: bool) -> Result<(), String> {
+    if rays {
+        return Ok(());
+    }
+    // SAFETY: by contract.
+    unsafe { super::mend(base, profiles.rva, profiles.old, profiles.new, "how far the sun's shadows reach") }
+}
+
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), String> {
     let band = super::known(hooks.stream_band, "the textures' levels")?;
     let turn = super::known(hooks.turn_limit, "the camera's turn")?;
+    let layers = super::known(hooks.sun_shadow_layers.as_ref(), "how far the sun's shadows reach")?;
     // SAFETY: by contract.
     unsafe {
         darner_loader::replace(base + band.rva, band.entry, level as *const () as usize)
@@ -151,7 +189,9 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
         // It holds the camera's turn between two frames down to a few degrees, so what it says of where things moved is far too little in a fast
         // turn. (Found by SASKOMANDO: SAS CNF LARP LAUNCHER 1.4.2, GPL-3.0.)
         super::change(base, turn.rva, turn.old, turn.new, "the camera's turn")?;
+        sun_layers(base, layers, crate::render::rays())?;
         reflections(base)?;
+        cells(base)?;
         probes::install(base)?;
     }
     if !crate::settings::screen_effect_kept(ScreenEffect::AimVignette) {
@@ -209,6 +249,29 @@ mod tests {
     }
 
     #[test]
+    fn the_suns_shadows_have_all_their_layers_without_rays() {
+        // (A stand-in for the program, with the jump a little way in.)
+        let jump = Load { rva: 0x20, old: &[0x75, 0x1E], new: &[0xEB, 0x1E] };
+        let mut image = vec![0x90u8; 0x100];
+        image[0x20..0x22].copy_from_slice(jump.old);
+        let (before, base) = (image.clone(), image.as_mut_ptr() as usize);
+        // SAFETY: this test's own memory.
+        unsafe { sun_layers(base, &jump, true) }.unwrap();
+        assert!(image == before, "with rays the profile's number stays");
+        // SAFETY: as above.
+        unsafe { sun_layers(base, &jump, false) }.unwrap();
+        assert_eq!(image[0x20..0x22], *jump.new);
+        image[0x20..0x22].copy_from_slice(jump.old);
+        assert!(image == before, "nothing else changes");
+        // What a mod has put there stays, and the game starts.
+        image[0x21] ^= 1;
+        let changed = image.clone();
+        // SAFETY: as above.
+        unsafe { sun_layers(base, &jump, false) }.unwrap();
+        assert!(image == changed, "a mod's change stays");
+    }
+
+    #[test]
     fn the_finest_reflections_reach_as_far_as_the_middle_ones() {
         // (A stand-in for the program, whose table lies far in.)
         let mut image = vec![0u8; reflections::TABLE + 0x400];
@@ -230,5 +293,25 @@ mod tests {
         image[row(3, 0x90)] ^= 1;
         // SAFETY: as above.
         assert!(unsafe { reflections(base) }.is_err());
+    }
+
+    #[test]
+    fn the_finest_cells_of_light_are_as_wide_as_the_others() {
+        let mut image = vec![0u8; reflections::TABLE + 0x400];
+        let base = image.as_mut_ptr() as usize;
+        let at = |quality: usize| reflections::TABLE + quality * 0x100 + 0xF0;
+        let wide = |image: &[u8]| [0, 1, 2, 3].map(|q| u32::from_le_bytes(image[at(q)..][..4].try_into().unwrap()));
+        (0..4).for_each(|q| image[at(q)..][..4].copy_from_slice(&[16u32, 16, 16, 32][q].to_le_bytes()));
+        let before = image.clone();
+        // SAFETY: this test's own memory. (Twice: the second time there is nothing left to do.)
+        unsafe { cells(base).and_then(|()| cells(base)) }.unwrap();
+        assert_eq!(wide(&image), [16; 4]);
+        image[at(3)] = 32;
+        assert!(image == before, "nothing else changes");
+        // What a mod has put there stays, and the game starts.
+        image[at(3)] = 24;
+        // SAFETY: as above.
+        unsafe { cells(base) }.unwrap();
+        assert_eq!(wide(&image), [16, 16, 16, 24]);
     }
 }

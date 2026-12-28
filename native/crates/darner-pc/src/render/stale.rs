@@ -10,6 +10,7 @@
 //! When there is not enough of the card's memory for everybody, Windows puts away what counts least, and what was ever drawn into counts more than all the
 //! rest by itself: so the textures of the files went, which the picture is made of, and the forgotten ones stayed. What is surely over with counts least
 //! instead. Nothing of it is lost, and it counts as before from the moment something is done with it again.
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -27,6 +28,14 @@ const LATELY: u32 = 600;
 const PICTURES: usize = 8;
 const WIDE: u64 = 640;
 
+/// Whether the card is full is looked at after so many frames, and it is when less than so much is left of what Windows gives us: what is made then
+/// lies outside, and Windows leaves it there.
+const LOOK: u32 = 30;
+const LEFT: u64 = 256 << 20;
+/// So many bytes go beside the card at a time, and so many textures.
+const AT_A_TIME: u64 = 32 << 20;
+const FEW: usize = 16;
+
 /// Frames since the start.
 static NOW: AtomicU32 = AtomicU32::new(0);
 
@@ -34,6 +43,12 @@ static NOW: AtomicU32 = AtomicU32::new(0);
 pub(super) fn frame() -> Option<u32> {
     let now = NOW.fetch_add(1, Relaxed) + 1;
     now.is_multiple_of(EVERY).then_some(now)
+}
+
+/// The frame's number, when it is time to look whether the card is full, and it is.
+pub(super) fn full() -> Option<u32> {
+    let now = NOW.load(Relaxed);
+    (now.is_multiple_of(LOOK) && super::card::memory_to_fill().is_some_and(|[used, room]| used + LEFT > room)).then_some(now)
 }
 
 /// A size as the one it is counted with: the second set of pictures is rounded up to 32, 3840x2176 beside a frame of 3840x2160.
@@ -51,6 +66,11 @@ pub(super) struct Used {
 impl Used {
     pub(super) fn now() -> Used {
         Used { last: AtomicU32::new(NOW.load(Relaxed)), least: AtomicBool::new(false) }
+    }
+
+    /// The same for one that takes its place, beside the card or on it again. (Beside it, it counts least until something is done with it.)
+    pub(super) fn of_another(last: u32, beside: bool) -> Used {
+        Used { last: AtomicU32::new(last), least: AtomicBool::new(beside) }
     }
 
     /// Something is written into it, or copied out of it. `true`: it counted least until now.
@@ -115,10 +135,85 @@ pub(super) fn over_with(all: &[Lies], now: u32) -> Vec<bool> {
     all.iter().map(|l| (now.saturating_sub(l.last) >= OLD_PICTURE && picture(l)) || (is_old(l.last, now) && over(l))).collect()
 }
 
+/// What comes before all the rest when the card has not enough (`DARNER_KEEP_ON_CARD`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Keeps {
+    Nothing,
+    /// Pictures of up to 16 MiB that the card writes.
+    Small,
+    /// Those of up to 64 MiB, and the memory of the engine's buffers: what is drawn lies there.
+    More,
+}
+
+fn keeps(said: Option<&str>) -> Keeps {
+    match said.map(str::trim) {
+        Some("1") => Keeps::Small,
+        Some("2") => Keeps::More,
+        _ => Keeps::Nothing,
+    }
+}
+
+fn asked() -> Keeps {
+    static ASKED: OnceLock<Keeps> = OnceLock::new();
+    *ASKED.get_or_init(|| keeps(std::env::var("DARNER_KEEP_ON_CARD").ok().as_deref()))
+}
+
+/// Whether a texture of so many bytes with these flags comes before all the rest: the card writes it, and it is not large. Windows ranks what is drawn
+/// into by its size, so the small ones are the first of them to go, and reading them over the bus costs as much.
+pub(super) fn goes_last(bytes: u64, flags: u32) -> bool {
+    comes_first(asked(), bytes, flags)
+}
+
+/// Whether the memory of the engine's buffers comes before all the rest, too.
+pub(super) fn buffers_go_last() -> bool {
+    asked() == Keeps::More
+}
+
+fn comes_first(keeps: Keeps, bytes: u64, flags: u32) -> bool {
+    const WRITTEN: i32 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+    let most = match keeps {
+        Keeps::Nothing => return false,
+        Keeps::Small => 16 << 20,
+        Keeps::More => 64 << 20,
+    };
+    flags & WRITTEN as u32 != 0 && bytes <= most
+}
+
+/// These count most.
+pub(super) fn count_most(these: &[&ID3D12Resource]) {
+    rank(these, D3D12_RESIDENCY_PRIORITY_MAXIMUM);
+}
+
+/// One of those that may go beside the card: its bytes, when it was last written, and how often it came back from there.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Idle {
+    pub(super) bytes: u64,
+    pub(super) last: u32,
+    pub(super) back: u32,
+}
+
+/// Which of these go beside the card now: those nobody wrote for [`OLD`], the largest first. One that came back stays twice as long each time.
+pub(super) fn go_beside(all: &[Idle], now: u32) -> Vec<usize> {
+    let mut old: Vec<usize> = (0..all.len()).filter(|&i| now.saturating_sub(all[i].last) >= OLD << all[i].back.min(8)).collect();
+    old.sort_by_key(|&i| std::cmp::Reverse(all[i].bytes));
+    let mut bytes = 0;
+    old.retain(|&i| {
+        let goes = bytes == 0 || bytes + all[i].bytes <= AT_A_TIME;
+        bytes += if goes { all[i].bytes } else { 0 };
+        goes
+    });
+    old.truncate(FEW);
+    old
+}
+
 /// These count least when the card has not enough for everybody, or as much as others that are drawn into.
 pub(super) fn count(these: &[&ID3D12Resource], least: bool) {
+    rank(these, if least { D3D12_RESIDENCY_PRIORITY_MINIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH });
+}
+
+fn rank(these: &[&ID3D12Resource], how: D3D12_RESIDENCY_PRIORITY) {
     let Some(one) = these.first() else { return };
-    let how = vec![if least { D3D12_RESIDENCY_PRIORITY_MINIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH }; these.len()];
+    let how = vec![how; these.len()];
     let all: Vec<Option<ID3D12Pageable>> = these.iter().map(|r| r.cast().ok()).collect();
     let mut device: Option<ID3D12Device1> = None;
     // SAFETY: live textures with memory of their own; both lists live for the call. (If it fails they count as they did.)
@@ -139,6 +234,21 @@ mod tests {
 
     fn lies(at: u64, size: [u64; 2], ago: u32) -> Lies {
         Lies { at, bytes: size[0] * size[1] * 4, size, last: NOW_IS - ago }
+    }
+
+    #[test]
+    fn pictures_the_card_writes_come_first_on_trial() {
+        assert_eq!([None, Some("0"), Some(" 1 "), Some("2"), Some("3")].map(keeps), [Keeps::Nothing, Keeps::Nothing, Keeps::Small, Keeps::More, Keeps::Nothing]);
+        const MIB: u64 = 1 << 20;
+        let [target, depth, unordered] = [1, 2, 4];
+        for flags in [target, depth, unordered, target | unordered] {
+            let first = |keeps| [MIB / 16, 16 * MIB, 17 * MIB, 64 * MIB, 65 * MIB].map(|bytes| comes_first(keeps, bytes, flags));
+            assert_eq!(first(Keeps::Nothing), [false; 5]);
+            assert_eq!(first(Keeps::Small), [true, true, false, false, false]);
+            assert_eq!(first(Keeps::More), [true, true, true, true, false]);
+        }
+        // What is only read (8: no shader reads it).
+        assert!(!comes_first(Keeps::More, MIB, 0) && !comes_first(Keeps::More, MIB, 8));
     }
 
     #[test]
@@ -180,6 +290,19 @@ mod tests {
             all.extend([lies(0, set, OLD_PICTURE), lies(0, set, 1), lies(0, other, OLD_PICTURE)]);
             assert_eq!(over_with(&all, NOW_IS)[PICTURES..], [true, false, false], "{frame:?}");
         }
+    }
+
+    /// The card is full: the largest nobody wrote for long go beside it, no more at a time than a frame has room for, and one that came back stays longer.
+    #[test]
+    fn the_largest_old_ones_go_beside_the_card_a_few_at_a_time() {
+        const MIB: u64 = 1 << 20;
+        let idle = |mib: u64, ago: u32, back: u32| Idle { bytes: mib * MIB, last: NOW_IS - ago, back };
+        let all = [idle(8, OLD, 0), idle(60, OLD - 1, 0), idle(16, 2 * OLD, 0), idle(12, OLD, 0), idle(20, OLD, 1), idle(1, 9 * OLD, 0)];
+        assert_eq!(go_beside(&all, NOW_IS), [2, 3, 5], "32 MiB at a time, and what is written or came back lately stays");
+        assert_eq!(go_beside(&[idle(20, 2 * OLD, 1), idle(20, 2 * OLD, 2), idle(20, 4 * OLD, 2)], NOW_IS), [0]);
+        assert_eq!(go_beside(&[idle(127, OLD, 0), idle(1, OLD, 0)], NOW_IS), [0], "one goes however large it is");
+        assert_eq!(go_beside(&[idle(1, OLD, 0); 40], NOW_IS).len(), 16);
+        assert!(go_beside(&all[1..2], NOW_IS).is_empty());
     }
 
     #[test]

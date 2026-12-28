@@ -256,7 +256,11 @@ pub fn key_for_action(cfg: &Config, state: &str, action: &str) -> Option<u16> {
             return Some(k);
         }
     }
-    let native = own?;
+    // What hits somebody who is held is pressed by the keys that punch; its own spare key also stands for the parachute's smoke (Space).
+    let native = match cfg.keybind.iter().find(|(n, _)| n == "MELEE_ATTACK") {
+        Some(&(_, punch)) if action.starts_with("MELEE_GRAPPLE_ATTACK") && own.is_some_and(spare) => punch,
+        _ => own?,
+    };
     // The observation sequence keeps the passenger state. Mirror the
     // conditional wheel route for its zoom prompts, without relabelling
     // regular passenger controls or the player's custom wheel bindings.
@@ -551,6 +555,7 @@ mod tests {
         assert_eq!(k("foot", "LB"), key_code("Tab"));
         assert_eq!(k("foot", "RB"), key_code("Q"));
         let a = |state: &str, action: &str| key_for_action(&c, state, action);
+        assert_eq!((a("foot", "MELEE_GRAPPLE_ATTACK"), a("foot", "PARACHUTE_SMOKE")), (key_code("R"), key_code("Space")));
         assert_eq!(a("foot", "GAME_MENU_CANCEL"), key_code("LCtrl"));
         // Every accept prompt reads Space, in menus and in in-world screens (ATM, shops, pickers).
         for state in ["foot", "car", "menu"] {
