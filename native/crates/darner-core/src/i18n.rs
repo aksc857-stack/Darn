@@ -162,6 +162,11 @@ pub fn lookup(key: &str) -> Option<&'static str> {
     lookup_in(current_catalog(), key)
 }
 
+/// A text in every language there is.
+pub fn in_every(key: &str) -> impl Iterator<Item = &'static str> {
+    CATALOGS.iter().filter_map(move |locale| locale.message(key))
+}
+
 pub fn text(key: &str) -> &str {
     lookup(key).unwrap_or(key)
 }

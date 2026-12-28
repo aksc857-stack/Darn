@@ -1274,7 +1274,7 @@ fn tabs(s: &State) -> Vec<Tab> {
         for t in tabs.iter().filter(|t| t.name != QUICK) {
             for section in &t.sections {
                 for &item in &section.items {
-                    if !found.contains(&item) && named(&words, || format!("{} {}", label_of(s, item), t_section(section.title))) {
+                    if !found.contains(&item) && (named(&words, || format!("{} {}", label_of(s, item), t_section(section.title))) || of_languages(s, item, &words)) {
                         found.push(item);
                     }
                 }
@@ -1301,6 +1301,33 @@ fn named(words: &[String], name: impl Fn() -> String) -> bool {
         words.iter().all(|w| name.contains(w.as_str()))
     };
     !words.is_empty() && (has(name()) || (i18n::language() != "en" && has(i18n::in_english(&name))))
+}
+
+/// Whether the row is the language's and the words are in its name in any language, or in the name of one. It counts at once: whoever found the row by
+/// a word of his own language and took one step would have lost it, in a menu he cannot read.
+fn of_languages(s: &State, item: Item, words: &[String]) -> bool {
+    use crate::panels::f1::base::core::i18n;
+    let is = matches!(item, Item::Opt(o) if s.opts[o].def.key == "language");
+    let has = |name: &str| {
+        let name = name.to_lowercase();
+        words.iter().all(|w| name.contains(w.as_str()))
+    };
+    is && !words.is_empty() && (i18n::in_every("setting.language.label").chain(i18n::in_every("look.section.language")).any(has) || i18n::languages().any(|(_, name)| has(name)))
+}
+
+/// The menu speaks another language now: the search finds other rows, and the one it was chosen in stays picked.
+pub(super) fn speaks_anew(s: &mut State) {
+    if s.menu.look.search.is_none() {
+        return;
+    }
+    let all = tabs(s);
+    let tab = s.menu.look.tab;
+    let list = all.get(tab).filter(|t| t.name == SEARCH).and_then(|t| t.sections.first());
+    if let Some(at) = list.and_then(|l| l.items.iter().position(|i| matches!(*i, Item::Opt(o) if s.opts[o].def.key == "language")))
+        && let Some(row) = s.menu.look.row.get_mut(tab)
+    {
+        *row = at;
+    }
 }
 
 /// The letter a key puts in the search box: the keyboard layout's own where it is a letter
@@ -1346,6 +1373,21 @@ pub(super) fn found(s: &State) -> Vec<String> {
     let all = tabs(s);
     let results = all.iter().find(|tab| tab.name == SEARCH);
     results.iter().flat_map(|tab| &tab.sections).flat_map(|section| &section.items).map(|&item| label_of(s, item)).collect()
+}
+
+/// The name of the row that is picked among them.
+#[cfg(test)]
+pub(super) fn picked_found(s: &State) -> Option<String> {
+    let row = *s.menu.look.row.get(s.menu.look.tab)?;
+    tabs(s).get(s.menu.look.tab).filter(|tab| tab.name == SEARCH)?.sections[0].items.get(row).map(|&item| label_of(s, item))
+}
+
+/// Picks the row of an option among them.
+#[cfg(test)]
+pub(super) fn pick_found(s: &mut State, key: &str) {
+    let all = tabs(s);
+    let tab = all.len() - 1;
+    s.menu.look.row[tab] = all[tab].sections[0].items.iter().position(|i| matches!(*i, Item::Opt(o) if s.opts[o].def.key == key)).expect("found");
 }
 
 /// Every row that does nothing here: its page, its name and why.

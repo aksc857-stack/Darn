@@ -192,6 +192,21 @@ fn words_of_an_input_method_reach_the_search(panels: &mut crate::panels::Panels)
     hears(Event::Key { vk: 0x1B, down: true });
     hears(Event::Key { vk: 0x1B, down: false });
     assert!(box_has().is_none() && !takes_text() && menu_open());
+    // Whoever finds the language by its name in his own keeps the row as he goes through the others, whatever else the word finds.
+    for (tag, word) in [("ru", "язык"), ("de", "sprache"), ("zh-CN", "语言"), ("en", "e"), ("de", "русский")] {
+        speak(tag);
+        hears(Event::Key { vk: 0xBF, down: true });
+        hears(Event::Key { vk: 0xBF, down: false });
+        hears(words(word));
+        look::pick_found(state().as_mut().unwrap(), "language");
+        for other in ["pt-BR", "it", "zh-TW", "en", "ru"] {
+            speak(other);
+            let now = look::picked_found(state().as_ref().unwrap());
+            assert_eq!(now.as_deref(), Some(menu::setting_label(&SETTINGS[language])), "{word} in {other}: {:?}", found());
+        }
+        hears(Event::Key { vk: 0x1B, down: true });
+        hears(Event::Key { vk: 0x1B, down: false });
+    }
     speak("en");
 }
 

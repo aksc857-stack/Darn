@@ -218,7 +218,8 @@ fn choose(s: &mut State, o: usize, to: Pick, keep: bool) {
         if keep {
             menu::set_value(s, key, tag);
         }
-        return renew(s);
+        renew(s);
+        return look::speaks_anew(s);
     }
     let went = if keep { settings::choose(key, to) } else { settings::try_out(key, to.map_or("default", |i| opt.def.choices[i].text)) };
     if let Err(why) = went {
