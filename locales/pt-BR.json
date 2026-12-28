@@ -632,7 +632,7 @@
         "look.start.cores.label": "Usar um CCD (Ryzen 9)",
         "look.start.dark_title.about": "Deixa a barra superior da janela escura. Auto segue o tema do Windows.",
         "look.start.dark_title.label": "Barra de título escura",
-        "look.start.darkening_strength.about": "Controla juntos as bordas escuras e a sobreposição de tela. 100% mantém o padrão do jogo. Escolha Individual para configurar cada um abaixo. Requer reiniciar.",
+        "look.start.darkening_strength.about": "Controla juntos as bordas escuras e a sobreposição de tela. 100% mantém o padrão do jogo. Escolha Individual para configurar cada um abaixo.",
         "look.start.darkening_strength.custom": "Individual",
         "look.start.darkening_strength.label": "Escurecimento da tela",
         "look.start.depth_of_field.about": "Desligado: remove o desfoque de fundo e primeiro plano (Depth of Field).",

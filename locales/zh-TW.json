@@ -635,7 +635,7 @@
         "look.start.cores.label": "遊戲只用一個晶片塊",
         "look.start.dark_title.about": "深色視窗標題列；「自動」跟隨 Windows 主題。",
         "look.start.dark_title.label": "深色標題列",
-        "look.start.darkening_strength.about": "同時調整螢幕暗邊與螢幕疊加層。100% 保留兩種原始效果。選擇「個別設定」可使用下方兩列。重新啟動後生效。",
+        "look.start.darkening_strength.about": "同時調整螢幕暗邊與螢幕疊加層。100% 保留兩種原始效果。選擇「個別設定」可使用下方兩列。",
         "look.start.darkening_strength.custom": "個別設定",
         "look.start.darkening_strength.label": "螢幕變暗強度",
         "look.start.depth_of_field.about": "關閉：比焦點更近或更遠的物體不模糊。",

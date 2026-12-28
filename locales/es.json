@@ -634,7 +634,7 @@
         "look.start.cores.label": "Un chiplet para el juego",
         "look.start.dark_title.about": "Una barra de título oscura; Auto sigue el tema de Windows.",
         "look.start.dark_title.label": "Barra de título oscura",
-        "look.start.darkening_strength.about": "Escala a la vez los bordes oscuros de la pantalla y la capa superpuesta. 100 % mantiene ambos efectos originales. Elige Individual para usar las dos filas de abajo. Reinicia para aplicar.",
+        "look.start.darkening_strength.about": "Escala a la vez los bordes oscuros de la pantalla y la capa superpuesta. 100 % mantiene ambos efectos originales. Elige Individual para usar las dos filas de abajo.",
         "look.start.darkening_strength.custom": "Individual",
         "look.start.darkening_strength.label": "Intensidad del oscurecimiento de pantalla",
         "look.start.depth_of_field.about": "Desactivado: sin desenfoque de lo que está más cerca o más lejos del foco.",

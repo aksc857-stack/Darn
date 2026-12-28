@@ -636,7 +636,7 @@
         "look.start.cores.label": "游戏只用一个芯粒",
         "look.start.dark_title.about": "深色窗口标题栏；“自动”跟随 Windows 主题。",
         "look.start.dark_title.label": "深色标题栏",
-        "look.start.darkening_strength.about": "同时调整屏幕暗边和屏幕叠加层。100% 保持两种原始效果。选择“分别设置”可使用下面两行。重启后生效。",
+        "look.start.darkening_strength.about": "同时调整屏幕暗边和屏幕叠加层。100% 保持两种原始效果。选择“分别设置”可使用下面两行。",
         "look.start.darkening_strength.custom": "分别设置",
         "look.start.darkening_strength.label": "屏幕变暗强度",
         "look.start.depth_of_field.about": "关闭：比焦点更近或更远的物体不模糊。",

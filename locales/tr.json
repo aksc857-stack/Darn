@@ -633,7 +633,7 @@
         "look.start.cores.label": "Oyun için tek yonga",
         "look.start.dark_title.about": "Koyu bir başlık çubuğu; Otomatik, Windows temasını izler.",
         "look.start.dark_title.label": "Koyu başlık çubuğu",
-        "look.start.darkening_strength.about": "Karanlık ekran kenarlarını ve ekran kaplamasını birlikte ölçekler. %100 iki özgün efekti korur. Aşağıdaki iki satırı kullanmak için Ayrı'yı seç. Uygulamak için yeniden başlat.",
+        "look.start.darkening_strength.about": "Karanlık ekran kenarlarını ve ekran kaplamasını birlikte ölçekler. %100 iki özgün efekti korur. Aşağıdaki iki satırı kullanmak için Ayrı'yı seç.",
         "look.start.darkening_strength.custom": "Ayrı",
         "look.start.darkening_strength.label": "Ekran karartma gücü",
         "look.start.depth_of_field.about": "Kapalı: odaktan yakın veya uzak olanın bulanıklığı yok.",

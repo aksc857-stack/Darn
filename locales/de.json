@@ -636,7 +636,7 @@
         "look.start.cores.label": "Ein Chiplet für das Spiel",
         "look.start.dark_title.about": "Eine dunkle Titelleiste; Auto folgt dem Windows-Design.",
         "look.start.dark_title.label": "Dunkle Titelleiste",
-        "look.start.darkening_strength.about": "Skaliert dunkle Bildränder und das Bildschirm-Overlay gemeinsam. 100 % behält beide Originaleffekte. Mit „Einzeln“ nutzt du die beiden Zeilen darunter. Zum Anwenden neu starten.",
+        "look.start.darkening_strength.about": "Skaliert dunkle Bildränder und das Bildschirm-Overlay gemeinsam. 100 % behält beide Originaleffekte. Mit „Einzeln“ nutzt du die beiden Zeilen darunter.",
         "look.start.darkening_strength.custom": "Einzeln",
         "look.start.darkening_strength.label": "Stärke der Bildabdunkelung",
         "look.start.depth_of_field.about": "Aus: keine Unschärfe vor oder hinter dem Fokus.",
