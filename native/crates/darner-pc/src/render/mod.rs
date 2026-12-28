@@ -22,6 +22,7 @@
 mod ahead;
 mod alike;
 mod alone;
+mod away;
 mod back;
 pub mod bindings;
 mod broken;

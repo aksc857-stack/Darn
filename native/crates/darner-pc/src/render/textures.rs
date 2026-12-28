@@ -888,8 +888,8 @@ impl Textures {
         }
         self.waiting.fetch_sub(done.iter().filter(|g| !g.held).map(|g| g.tex.bytes).sum(), Relaxed);
         self.tell_of_many(done.iter().map(|g| g.tex.bytes).sum());
-        // (Freed outside the lock.)
-        drop(done);
+        // (Freed outside the lock, and not by the engine's thread: [`super::away`].)
+        super::away::goes(done.into_iter().map(|g| g.tex));
         if let Some(now) = stale::frame() {
             self.put_behind(now);
         }

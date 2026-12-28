@@ -157,6 +157,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let thread = |name: String, f: Box<dyn FnOnce() + Send>| {
         std::thread::Builder::new().name(name).spawn(f).map(drop).map_err(|e| format!("PC renderer: a thread: {e}"))
     };
+    thread("pc-away".into(), Box::new(super::away::work))?;
     {
         let f = files.clone();
         thread("pc-files".into(), Box::new(move || f.work()))?;
