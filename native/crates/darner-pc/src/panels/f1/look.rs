@@ -3728,6 +3728,7 @@ fn view(s: &State) -> View {
                 || super::lighting::locked(o.key)
                 || (o.key == "ds_haptics" && crate::panels::f1::base::modules::gameinput::dualsense_haptics_live())
                 || super::extra::live_row(o.key)
+                || super::base::ours::at_once(o.key)
                 || darner_input::dualsense::is(o.key)
             {
                 Vec::new()
