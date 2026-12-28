@@ -719,6 +719,13 @@ impl Scene {
 static SCENE: Mutex<Option<Scene>> = Mutex::new(None);
 /// `DARNER_SCENE_END=quit`: the title ends after the scene does.
 static QUIT: AtomicBool = AtomicBool::new(false);
+/// A scene is installed and running; the idle camera keeper steps only when there is none.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Whether a scene is running.
+pub(crate) fn running() -> bool {
+    RUNNING.load(Ordering::Relaxed)
+}
 
 /// One tick on the title's script thread (`natives.rs`).
 fn tick(frame: u32, ped_exists: bool, world: &dyn World) {
@@ -856,6 +863,7 @@ fn begin(base: usize, info: &darner_pe::ImageInfo, fallback: &Path) -> Result<()
     let mut scene = Scene::new(steps, &shots, Box::new(Screen), process_ms, hand(bench::runs(), darner_input::untouched_for));
     scene.bench = bench;
     *SCENE.lock().unwrap_or_else(|e| e.into_inner()) = Some(scene);
+    RUNNING.store(true, Ordering::Release);
     Ok(())
 }
 
