@@ -157,10 +157,14 @@ const LONG: Duration = Duration::from_millis(20);
 /// How many of those are told of.
 const TOLD: u64 = 64;
 
-/// How many states stay on a PC with so many bytes of memory. What is there already nobody waits for: made during play one takes 2 ms, but now and then
+/// How many states stay on a PC with so many bytes of memory, of which so many were free as the game started. What is there already nobody waits for: made during play one takes 2 ms, but now and then
 /// 90, when Windows is putting its file of them in order ([`super::finished`]).
-pub(crate) fn kept_with(memory: u64) -> usize {
+///
+/// (A PC with 16 GB, 12 of them free, at the same time into the game: 5,088 made and 19.3 s waited for them with [`KEPT`], 6,252 and 1.6 s with twice as
+/// many, of which the start makes three quarters. 361 long frames became 121. This program took about 2 GB more.)
+pub(crate) fn kept_with(memory: u64, free: u64) -> usize {
     match memory >> 30 {
+        14..20 if free >> 30 >= 10 => 2 * KEPT,
         0..20 => KEPT,
         20..44 => 2 * KEPT,
         _ => 4 * KEPT,
@@ -170,12 +174,12 @@ pub(crate) fn kept_with(memory: u64) -> usize {
 /// As many as stay on this one.
 pub(crate) fn kept_here() -> usize {
     // SAFETY: a plain question; the structure says how large it is.
-    let memory = unsafe {
+    let (memory, free) = unsafe {
         let mut all: MEMORYSTATUSEX = std::mem::zeroed();
         all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-        if GlobalMemoryStatusEx(&mut all) == 0 { 0 } else { all.ullTotalPhys }
+        if GlobalMemoryStatusEx(&mut all) == 0 { (0, 0) } else { (all.ullTotalPhys, all.ullAvailPhys) }
     };
-    kept_with(memory)
+    kept_with(memory, free)
 }
 /// So many turns a state stays at least after a draw wanted it.
 pub(crate) const STAYS: u32 = 60;
@@ -1660,7 +1664,10 @@ pub(crate) mod tests {
     #[test]
     fn a_pc_with_more_memory_keeps_more_of_them() {
         // Windows says a little less than there is.
-        assert_eq!([8, 16, 32, 64].map(|gb: u64| kept_with((gb << 30) - (900 << 20))), [KEPT, KEPT, 2 * KEPT, 4 * KEPT]);
+        let kept = |gb: u64, free: u64| kept_with((gb << 30) - (900 << 20), free << 30);
+        assert_eq!([8, 16, 32, 64].map(|gb| kept(gb, 4)), [KEPT, KEPT, 2 * KEPT, 4 * KEPT]);
+        // 16 GB with most of it free have room for twice as many, 12 GB never.
+        assert_eq!([(16, 9), (16, 10), (12, 11), (32, 24)].map(|(gb, free)| kept(gb, free)), [KEPT, 2 * KEPT, KEPT, 2 * KEPT]);
         assert!(kept_here() >= KEPT);
         // A thread that sleeps is not at work.
         let at_work = AtWork::now();
