@@ -64,6 +64,8 @@ static MAKING_FIRST: Look = Look { about: "native.make.first", ..MAKING };
 /// Starts the game's Windows program. `console`: which one the command line says it is, before the menu's choice. `log`: this start's; the program's own
 /// lies beside it.
 pub(crate) fn start(game: &Path, console: Option<crate::Console>, log: Option<&Path>) -> Result<()> {
+    // (Mods' loaders beside this program are for the game, whose program loads them itself.)
+    card::windows_own_libraries_for_the_start();
     let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned())).context("this program's folder")?;
     let folder = beside.join("native");
     if parts::PARTS.is_empty() && !folder.is_dir() {
