@@ -589,7 +589,7 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   | started again without Windows' folder | 27.3 s | 158 s |
   | started again without blobs | 118.5 s | 1.3 s |
 * **`ahead.rs`: what was drawn with** is written down in `drawn.bin` when a draw first wants it, and every two minutes which of them were drawn with
-  since. The next start makes them, three quarters of what may stay (below), behind what draws wait for: what was drawn with last first, because that is
+  since. The next start makes them, three quarters of what may stay (below), 15 of 16 on a PC with 32 GB or more, behind what draws wait for: what was drawn with last first, because that is
   where the player goes on.
   (The lists of the last minutes begin so that a version that does not know them passes over them. When there is too much of them, a start writes the
   file anew in the order they say.)
@@ -653,7 +653,8 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
     some three and a half minutes. In a first session up to the world (12-23) they were 85 % of what was drawn with. What draws has a state besides its
     programs, which only the engine says: that is still compiled when it is first drawn with. Such a step never says that nothing is missing.
   * With less than a minute of one thread's work missing there is no window, unless it takes longer than six seconds. What this PC's own list has (below)
-    is compiled beside the game, a few after each run.
+    is compiled beside the game, a few after each run. What no list had when the engine creates it is made at once, behind what draws wait for, the first 256 of
+    a run (`met.rs`): in a session one of those held a frame up for 442 ms, compiled only when it was drawn with.
   * The window stays until the game's own is in front: otherwise Windows gives the foreground to another program, and the game begins behind that one.
   * `DARNER_PC_RENDER_COMPILE=<threads>` (1: all of the processor's but two) starts a process that only does this and ends, by hand as well.
     `DARNER_PC_RENDER_PREPARE=0`: the start does not look. `later: <why>` is darner.exe's: it looked just before, so this start and those the menu
@@ -1088,6 +1089,8 @@ was lost, so the log can still name them then.
 |---|---|
 | `DARNER_PC_RENDER_PACK=<file>` | the finished programs, with the list of the engine's pipelines beside them (`.pipelines`); without it `render.pack` beside the program |
 | `DARNER_PC_RENDER_COMPILE=<threads>` | compiles every pipeline that is not kept yet, and ends; the title does not run |
+| `DARNER_PC_RENDER_START_MOST=0` | a start makes three quarters of the pipelines that may stay on a PC with 32 GB or more too, not 15 of 16 |
+| `DARNER_PC_RENDER_MET_AHEAD=0` | a pipeline that no list has is compiled when a draw wants it, not when the engine creates it |
 | `DARNER_PC_RENDER_PREPARE=0` | the start does not look whether pipelines are missing, and compiles none before play |
 | `DARNER_PC_RENDER_KEEP=0` | compiled pipelines are neither kept nor used from disk |
 | `DARNER_PC_RENDER_PIPELINES=<n>` | so many pipeline states stay at the most, whatever memory the PC has (few of them: a test of taking away and making again) |

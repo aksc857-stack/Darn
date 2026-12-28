@@ -171,15 +171,25 @@ pub(crate) fn kept_with(memory: u64, free: u64) -> usize {
     }
 }
 
-/// As many as stay on this one.
-pub(crate) fn kept_here() -> usize {
+/// This PC's memory, and what is free of it. (0: not known.)
+fn memory() -> (u64, u64) {
     // SAFETY: a plain question; the structure says how large it is.
-    let (memory, free) = unsafe {
+    unsafe {
         let mut all: MEMORYSTATUSEX = std::mem::zeroed();
         all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
         if GlobalMemoryStatusEx(&mut all) == 0 { (0, 0) } else { (all.ullTotalPhys, all.ullAvailPhys) }
-    };
+    }
+}
+
+/// As many as stay on this one.
+pub(crate) fn kept_here() -> usize {
+    let (memory, free) = memory();
     kept_with(memory, free)
+}
+
+/// Whether it has 32 GB or more. (One with 16 GB may keep as many as that, if they were free, but has not the room to make nearly all of them at once.)
+pub(crate) fn much_memory() -> bool {
+    memory().0 >> 30 >= 20
 }
 /// So many turns a state stays at least after a draw wanted it.
 pub(crate) const STAYS: u32 = 60;
@@ -837,7 +847,8 @@ impl Shared {
             tracing::info!("PC renderer: {}: a draw waited {:.0} ms for it ({from}); its thread was at work for {:.0} % of that", recipe.programs, micros as f64 / 1000.0, at_work.share());
         }
         match &result {
-            Ok((_, false)) => slow::spent(On::Compiled, began.elapsed()),
+            // (What nobody waits for holds no frame up.)
+            Ok((_, false)) if now => slow::spent(On::Compiled, began.elapsed()),
             Ok(_) if began.elapsed() >= LONG && at_work.share() < 50.0 => slow::spent(On::Stood, began.elapsed()),
             _ => {}
         }

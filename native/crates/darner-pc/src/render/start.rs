@@ -172,8 +172,12 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         return Err("PC renderer: it is there already".into());
     }
     if let Some(folder) = folder {
-        let known = known(places);
-        thread("pc-met".into(), Box::new(move || met.work(&folder, &known)))?;
+        let (known, r) = (known(places), r.clone());
+        // (Behind what draws wait for, on the threads that make those.)
+        thread("pc-met".into(), Box::new(move || {
+            let make = |of: &_| drop(r.programs.pipelines.prepare(of, false));
+            met.work(&folder, &known, if super::met::Met::makes_at_once() { Some(&make) } else { None });
+        }))?;
     }
     {
         let l = lists.clone();

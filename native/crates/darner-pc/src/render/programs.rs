@@ -5,7 +5,7 @@
 //! is another pipeline.
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use super::ahead::{Drawn, Wanted};
@@ -18,6 +18,26 @@ use super::slow::{self, On};
 
 /// After so many turns what was drawn with in them is written down ([`Drawn::lately`]).
 const LATELY: u32 = 120;
+
+/// How many of the pipelines this PC drew with a start makes, where so many may stay ([`super::pipelines::kept_with`]). The rest of the room is for what is
+/// new. A PC with 32 GB or more leaves a sixteenth: one that had drawn with 6,661 left 517 of them out, and in play each came from disk while a frame waited
+/// for it, up to 17 of them behind each other. One with less memory leaves a quarter: each takes 0.3 to 0.5 MB of it.
+/// `nearly_all`: it has that much, and [`nearly_all`].
+fn at_start(most: usize, nearly_all: bool) -> usize {
+    if !nearly_all { most * 3 / 4 } else { most * 15 / 16 }
+}
+
+/// `DARNER_PC_RENDER_START_MOST=0`: a PC with 32 GB leaves a quarter of the room too.
+fn nearly_all() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var("DARNER_PC_RENDER_START_MOST").map_or(true, |v| v.trim() != "0");
+        if !on {
+            tracing::info!("PC renderer: a start makes three quarters of the pipelines that may stay, whatever memory the PC has (DARNER_PC_RENDER_START_MOST=0)");
+        }
+        on
+    });
+    *ON
+}
 
 /// What the engine's object stands for.
 pub(crate) struct Program {
@@ -110,7 +130,7 @@ impl Programs {
 
     /// Makes what was drawn with in earlier runs, the first of `before` first, and leaves room for what is new. (Behind what a draw waits for.)
     pub(crate) fn ahead(&self, before: &[Wanted]) {
-        before.iter().take(self.pipelines.most() * 3 / 4).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+        before.iter().take(at_start(self.pipelines.most(), super::pipelines::much_memory() && nearly_all())).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
     }
 
     /// Makes what runs usually draw with ([`super::usual`]), as far as the room of [`Self::ahead`] goes, behind the `before` of this PC's own runs.
@@ -300,5 +320,19 @@ impl Programs {
             self.drawn.as_ref().map_or(0, Drawn::len),
             n(&c.beside)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::at_start;
+    use crate::render::pipelines::kept_with;
+
+    #[test]
+    fn a_start_makes_nearly_all_that_a_pc_with_32_gb_drew_with() {
+        let of = |nearly_all| [32, 64].map(|gb: u64| at_start(kept_with(gb << 30, 0), nearly_all));
+        assert_eq!((of(true), of(false)), ([7_680, 15_360], [6_144, 12_288]));
+        // 16 GB, most of it free: as many stay, three quarters of them come at the start.
+        assert_eq!(at_start(kept_with(16 << 30, 12 << 30), false), 6_144);
     }
 }
