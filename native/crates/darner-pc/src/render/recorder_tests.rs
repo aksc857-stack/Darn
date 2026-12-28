@@ -1133,6 +1133,81 @@ impl Desk {
     }
 }
 
+/// What the particles' program is asked to run is written down, whoever says the numbers, and it runs all of it; another program is not looked at.
+#[test]
+fn the_particles_groups_are_counted_and_run_as_asked() {
+    // (Each group adds one to a word of its dispatch's, by its constants.)
+    const ADDS: &str = "cbuffer W : register(b0) { uint4 w[1]; }; cbuffer C : register(b128, space1) { uint at; }; RWByteAddressBuffer to : register(u0, space2);
+        [numthreads(1, 1, 1)] void main() { uint was; to.InterlockedAdd(at * 4, 1, was); }";
+    const PARTICLES: u64 = 0x186d_e577_8eb5_55c8;
+    let Some(code) = compiled("cs_6_6", ADDS) else { return };
+    super::super::groups::count(true);
+    for (hash, name) in [(PARTICLES, "counted"), (0xc0de, "not_counted")] {
+        let a = u32::from(TABLE_A);
+        let data = Data { cbvs: vec![[128, a, 0]], uavs: vec![[0, a, 1, 11]], roots: [vec![128], vec![], vec![]], shift_base: 1, ..Data::of(COMPUTE) };
+        let object = Object { programs: vec![(5, hash)], parts: vec![] };
+        let Some(mut d) = Desk::new(name, &[(hash, 3, 0, data.written(), code.clone())], &[object]) else { return };
+        let layout = d.layout(2, &[], &[(3, 1)], &[(3, 0)]);
+        let program = d.m.take(0x130);
+        put(program + 0xe8, layout);
+        put(program + 0x108, [TABLE_A, 0xff, 0xff, 0xff]);
+        put(program + 0x120, 1usize);
+        d.set(at::PROGRAM, program);
+        // (The third comes to more than 2^20 together. Nobody asks a card for more on an axis than it promises here.)
+        let many: [[u32; 3]; 4] = [[3, 2, 1], [0, 5, 1], [1024, 1025, 1], [7, 1, 1]];
+        let words = 2 * many.len() + 1;
+        let raw = [39, 1, 0, 0, words as u32, 0, 0, 0, 1, 0];
+        put(d.record(30), super::super::records::of_object(true, Name::of(api::buffer(RESULTS, 4 * words as u64)), Some(&raw), super::super::records::NOWHERE).expect("a record"));
+        // SAFETY: just written.
+        let says = unsafe { d.r.views.read(d.record(30) as u64) }.expect("it says something");
+        d.r.views.describe(30, &says);
+        d.bind(1, 3, d.record(30));
+        let numbers = HIGH + 0x2000;
+        d.write(numbers, &many.concat());
+        let mut want = vec![0u32; words];
+        for n in 0..words {
+            let asked = many.get(n / 2).copied().unwrap_or([1; 3]);
+            d.arena_words(0x100 * n, &[n as u32]);
+            d.constants(3, ARENA + 0x100 * n as u64, 16);
+            d.raise(engine::table_bits(0));
+            // The card's numbers first, then the same of the processor's.
+            let cards = (n % 2 == 0 && n + 1 < words).then_some(numbers + 12 * (n as u64 / 2));
+            // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+            unsafe { d.rec.dispatch(if cards.is_some() { [0; 3] } else { asked }, cards) };
+            want[n] = asked.iter().product();
+        }
+        assert_eq!(d.results(words), want, "{hash:x}");
+        d.quiet();
+        d.rec.segment();
+    }
+    super::super::groups::count(false);
+    super::super::groups::frame(u64::MAX);
+    assert_eq!(
+        super::super::groups::line().as_deref(),
+        Some("groups asked for since the start: 186de5778eb555c8 9 dispatches (2 of nothing), 2 of too many, the most 1024 x 1025 x 1 in frame 0")
+    );
+}
+
+/// The engine asks for the numbers of a dispatch as such alone. What we make of it is a wait for all memory, for any use: they can be copied and read by a
+/// shader behind it too ([`super::super::groups`]).
+#[test]
+fn a_barrier_for_a_dispatchs_numbers_is_one_for_all_memory() {
+    let mut memory = vec![0u64; block::GROUP_ROOM / 8 + 1];
+    let b = memory.as_mut_ptr() as usize;
+    let between = [D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32];
+    let mut buffer = [0u32; 10];
+    buffer[..4].copy_from_slice(&between);
+    for (g, (kind, record)) in [(D3D12_BARRIER_TYPE_GLOBAL, between.as_ptr() as usize), (D3D12_BARRIER_TYPE_BUFFER, buffer.as_ptr() as usize)].into_iter().enumerate() {
+        put(b + block::GROUPS + 16 * g, [kind.0 as u32, 1]);
+        put(b + block::GROUPS + 16 * g + 8, record);
+    }
+    put(b + block::GROUP_COUNT, 2u32);
+    let mut said = Vec::new();
+    // SAFETY: a block of our own, as large as what is read of it, with records that live for the call.
+    unsafe { waiting(b, &mut said) };
+    assert_eq!(said, [Said::Memory; 2]);
+}
+
 /// Clears, copies of every kind and queries.
 #[test]
 fn clears_copies_and_queries_do_what_the_engine_asks() {

@@ -1035,6 +1035,15 @@ compiled behind our back while the game ran.)
 Nothing slow happens under a lock that every draw needs: textures of the engine's are made outside the book's lock and only entered under it (two threads
 may make the same one at once; the first in stays), and each of the engine's shared tables has a lock of its own while it is written (`engine/tables.rs`).
 
+### Too many groups
+
+Direct3D promises 65,535 groups an axis for one dispatch. The program that prepares the particles of a view (`186de5778eb555c8`) has numbers nobody read a bound for, and
+in another port two cards were lost in it during explosions; whether the numbers were at fault there is a guess. The seven that trace the sorted rays of reflections
+can come to more at large sizes. With `DARNER_PC_RENDER_GROUPS=1` the numbers of all their dispatches are read back (`groups.rs`). One of more than 65,535 groups on an
+axis, or of more than 2^20 together, is a line of its own, "too many groups", with the three numbers (the first 64 of a program), and the regular lines say how
+many there were and which was the largest. The picture and the numbers stay as they are. The card copies the numbers in front of the dispatch, and what it wrote is read too when it
+was lost, so the log can still name them then.
+
 ## Looking at it
 
 * Every `DARNER_PC_RENDER_EVERY` frames (300) each part writes a line of counts. What was refused, and why, is in the first and the last line.
@@ -1090,6 +1099,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `DARNER_WHAT_LIMITS_FPS=1` | the panel that says what limits the frames (F2) is there from the start |
 | `DARNER_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
 | `DARNER_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |
+| `DARNER_PC_RENDER_GROUPS=1` | the log says how many groups the particles and the sorted rays of reflections ask for ("Too many groups") |
 | `DARNER_PC_RENDER_GPU_UPLOAD=0` | Windows is taken not to have heaps of the card's that the processor writes, to try those of NVIDIA's driver (`DARNER_CVV=1`), or copies in their place |
 | `DARNER_PC_RENDER_GPU_UPLOAD=buffers` | only buffers are written into the card's memory in place, the frames' data lies beside it: tells which of the two a wrong picture comes from |
 | `DARNER_VSYNC=1` | every present waits for the screen's refresh (as `sync_interval`) |

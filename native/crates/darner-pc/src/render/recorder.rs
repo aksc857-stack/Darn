@@ -27,6 +27,7 @@ use windows::core::Interface;
 use super::ends::Ends;
 use super::engine::{self, Engine, Pipe, Roots, at, block};
 use super::fast::{Map, Rows};
+use super::groups as asked_groups;
 use super::kept::Kept;
 use super::clock;
 use super::crash;
@@ -410,6 +411,7 @@ impl Renderer {
         self.pieces.frame();
         self.kept.frame();
         self.uploads.frame();
+        asked_groups::frame(self.space.frames());
         self.space.frame();
         self.textures.frame();
         self.views.frame();
@@ -1269,6 +1271,14 @@ impl Recorder {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (no rays)", None, None, None);
                 return;
+            }
+            if let Some(program) = self.hashes()[0].filter(|p| asked_groups::counts(*p)) {
+                let frame = r.space.frames();
+                match indirect.map(|a| r.space.place(r.space.title_address(a))) {
+                    None => asked_groups::told(frame, program, groups),
+                    Some(Some((from, at))) => asked_groups::asks(&list, frame, program, from, at),
+                    Some(None) => {}
+                }
             }
             let began = slow::begins();
             match indirect {

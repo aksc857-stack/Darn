@@ -147,16 +147,22 @@ impl Sizes {
     }
 }
 
+/// Those of the markers' commands, and those [`super::groups`] asks for: a crowded frame's draws would come round to the places of the others before they are read.
+static SIZED: [OnceLock<Option<Sizes>>; 2] = [const { OnceLock::new() }; 2];
+
 fn sizes(list: Option<&ID3D12GraphicsCommandList7>) -> Option<&'static Sizes> {
-    static ALL: OnceLock<Option<Sizes>> = OnceLock::new();
-    let Some(list) = list else { return ALL.get()?.as_ref() };
+    sizes_in(&SIZED[0], list)
+}
+
+fn sizes_in(all: &'static OnceLock<Option<Sizes>>, list: Option<&ID3D12GraphicsCommandList7>) -> Option<&'static Sizes> {
+    let Some(list) = list else { return all.get()?.as_ref() };
     let new = || {
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: a plain query.
         unsafe { list.GetDevice(&mut device) }.ok()?;
         Sizes::new(&device?).inspect_err(|why| tracing::warn!("PC renderer: the sizes of the card's draws are not kept: {why}")).ok()
     };
-    ALL.get_or_init(new).as_ref()
+    all.get_or_init(new).as_ref()
 }
 
 /// The command of the last marker takes its numbers from the card's memory, there.
@@ -168,6 +174,22 @@ pub(super) unsafe fn sized(open: &mut Open, kind: usize, from: &ID3D12Resource, 
         // SAFETY: the caller's.
         crumb.size = Some((unsafe { sizes.take(&open.list, kind, from, offset) }, kind));
     }
+}
+
+/// The three numbers of a dispatch at `offset` of `from` are written down by the card, whether or not anything else is kept: where ([`super::groups`]).
+///
+/// # Safety
+/// As [`Sizes::take`].
+pub(super) unsafe fn note_groups(list: &ID3D12GraphicsCommandList7, from: &ID3D12Resource, offset: u64) -> Option<u32> {
+    // SAFETY: the caller's. (2: a dispatch.)
+    sizes_in(&SIZED[1], Some(list)).map(|sizes| unsafe { sizes.take(list, 2, from, offset) })
+}
+
+/// What the card wrote there. `None`: nothing so far.
+pub(super) fn noted_groups(n: u32) -> Option<[u32; 3]> {
+    // SAFETY: a place inside our memory.
+    let [x, y, z, ..] = unsafe { sizes_in(&SIZED[1], None)?.at.add(n as usize).read_volatile() };
+    (x != UNWRITTEN).then_some([x, y, z])
 }
 
 impl Crumb {
@@ -221,6 +243,7 @@ pub(crate) fn told(device: &ID3D12Device) -> String {
     let Err(why) = (unsafe { device.GetDeviceRemovedReason() }) else { return known(device) };
     SAID.get_or_init(|| {
         crate::settings::watch_next_start();
+        super::groups::lost();
         let known = known(device);
         let options = to_blame(&known);
         if !options.is_empty() {
