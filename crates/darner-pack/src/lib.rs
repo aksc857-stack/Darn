@@ -335,7 +335,7 @@ const SUBNORMAL: [u64; 3] = [0x7421_5959_5de9_348f, 0xb732_4d93_c0a2_2cfd, 0xe9c
 
 /// Whether the converter makes program `hash` otherwise than for the pack of the version before.
 fn anew(hash: u64) -> bool {
-    IDLE_SINCE.contains(&hash) || COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || PLANTS.contains(&hash) || [GRID, FENCED, GLASS, BALANCE, PANES].contains(&hash) || STOPS.binary_search(&hash).is_ok() || PATTERNS.binary_search(&hash).is_ok() || SUBNORMAL.contains(&hash) || emit::has_light_in_order(hash)
+    IDLE_SINCE.contains(&hash) || COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || PLANTS.contains(&hash) || [GRID, FENCED, GLASS, BALANCE, PANES].contains(&hash) || STOPS.binary_search(&hash).is_ok() || PATTERNS.binary_search(&hash).is_ok() || SUBNORMAL.contains(&hash) || emit::has_light_in_order(hash) || emit::has_thirds(hash)
 }
 
 /// Runs `f` with the rules for program `hash` alone.
