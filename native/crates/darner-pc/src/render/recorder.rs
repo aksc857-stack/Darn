@@ -188,6 +188,8 @@ pub(crate) struct Renderer {
     probe: Option<Box<vipt::Probe>>,
     #[cfg(feature = "vipt")]
     pub(super) lighting: Option<Box<lighting::Lighting>>,
+    #[cfg(feature = "vipt")]
+    dither: Option<sdr_dither::Mode>,
     pub(crate) counts: Counts,
     whys: Mutex<HashMap<String, u64>>,
 }
@@ -314,6 +316,8 @@ impl Renderer {
             probe: vipt::Probe::enabled(),
             #[cfg(feature = "vipt")]
             lighting: lighting::Lighting::enabled(),
+            #[cfg(feature = "vipt")]
+            dither: sdr_dither::Mode::requested(),
             uploads: Uploads::new(device),
             queries: Queries::default(),
             device: device.clone(),
@@ -724,6 +728,9 @@ pub(crate) mod estimate;
 #[cfg(feature = "vipt-probe")]
 #[path = "vipt.rs"]
 pub(crate) mod vipt;
+#[cfg(feature = "vipt")]
+#[path = "sdr_dither.rs"]
+mod sdr_dither;
 #[cfg(feature = "vipt")]
 #[path = "vipt_lighting.rs"]
 pub(crate) mod lighting;
@@ -1165,7 +1172,13 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
-            if waits_for_windows(self.hashes()[2], work) {
+            let pixel = self.hashes()[2];
+            #[cfg(feature = "vipt")]
+            let restore = match (r.dither, pixel) {
+                (Some(mode), Some(hash)) => self.sdr_dither(&list, &made.plan, hash, mode),
+                _ => None,
+            };
+            if waits_for_windows(pixel, work) {
                 self.tracker.memory();
             }
             self.tracker.emit(&list);
@@ -1177,6 +1190,10 @@ impl Recorder {
                 Work::Indices { count, instances, first, base } => list.DrawIndexedInstanced(count, instances, first, base, 0),
                 Work::Groups { count } => list.DispatchMesh(count, 1, 1),
                 Work::Indirect { kind, address } => drawn = self.indirect(&list, kind, address),
+            }
+            #[cfg(feature = "vipt")]
+            if let Some((param, address)) = restore {
+                self.set(&list, 0, param, Kind::Constants, address);
             }
             slow::is_over(began, || format!("to draw with {} ({work:?})", made.past()));
             if let Some(n) = counted {

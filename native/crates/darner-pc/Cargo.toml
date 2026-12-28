@@ -26,6 +26,8 @@ vipt-probe = []
 # only when the first receives no local light. Requires depth >= 2.
 # DARNER_VIPT_GI=reflections adds validated off-screen mirror hits
 # to indirect, including the primary surface's colored specular response.
+# DARNER_VIPT_SDR_DITHER=1 reduces excess final SDR composite noise.
+# Independent of lighting. 'probe' only reports the active amplitude.
 # DARNER_VIPT_TEMPORAL=1 accumulates only validated, rough screen diffuse
 # in secondary mode. No history is allocated by default.
 # In secondary mode DARNER_VIPT_SAMPLES=2 pairs opposite azimuths on
