@@ -11,6 +11,7 @@ pub mod budget;
 pub mod car_detail;
 pub mod crowds;
 pub mod cutscene_bars;
+pub(crate) mod cutscene_question;
 pub mod finer;
 pub mod effects;
 mod event_room;
@@ -129,6 +130,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         water_order::install(base)?;
     }
     cutscene_bars::install(base);
+    // SAFETY: by contract.
+    unsafe { cutscene_question::install(base) };
     // SAFETY: by contract.
     unsafe { finer::install(base) };
     // (Ends of the game players met, kept from happening.)
