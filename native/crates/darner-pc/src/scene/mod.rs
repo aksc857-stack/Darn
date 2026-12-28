@@ -85,6 +85,8 @@ enum Step {
     Key(u8, u32),
     /// One of the player's settings gets another value; their file does not hear of it.
     Set(String, String),
+    /// So many explosions at once, the first there and the others around it, how strong each is, and the title's number of their kind.
+    Explode([f32; 3], u32, f32, u64),
 }
 
 /// The keys a scene can press, by name.
@@ -143,6 +145,27 @@ fn latest(times: &[f32], ms: f32) -> Vec<f32> {
         long <= ms
     });
     times[times.len() - n.count()..].to_vec()
+}
+
+/// The kind of explosion that the trainer sets off, the only one known to be the title's; a scene may ask for a lower number.
+const NUKE: u64 = 55;
+
+/// This file in the data folder says that the folder is a test's copy, whose saves nobody plays on.
+const TEST_COPY: &str = "test-copy.txt";
+
+/// Steps that change what the title may save run in a test's copy only.
+fn only_in_a_test_copy(data: &Path) -> Result<(), String> {
+    match data.join(TEST_COPY).is_file() {
+        true => Ok(()),
+        false => Err(format!("a step changes the world, which the title may save, and the data folder has no {TEST_COPY}: put one there if it is a test's copy")),
+    }
+}
+
+/// Where `count` explosions go: one there, the others in a ring of 5 m around it.
+fn around([x, y, z]: [f32; 3], count: u32) -> impl Iterator<Item = [f32; 3]> {
+    let ring = count.saturating_sub(1);
+    let of = move |k: u32| (k as f32 / ring as f32 * std::f32::consts::TAU).sin_cos();
+    std::iter::once([x, y, z]).chain((0..ring).map(move |k| [x + 5.0 * of(k).1, y + 5.0 * of(k).0, z]))
 }
 
 fn number(s: &str, what: &str) -> Result<f32, String> {
@@ -275,7 +298,20 @@ fn step(words: &[&str]) -> Result<Step, String> {
             [key, value @ ..] if !value.is_empty() => Ok(Step::Set((*key).into(), value.join(" "))),
             _ => Err("`set` takes KEY VALUE, as in settings.ini".into()),
         },
-        _ => Err(format!("`{verb}` is not a step: go, clock, weather, wait, ready, shot, measure, camera, freeze, empty, player, key or set")),
+        "explode" => match rest {
+            [x, y, z, more @ ..] if more.len() <= 3 => {
+                let at = [number(x, "x")?, number(y, "y")?, number(z, "z")?];
+                let count = more.first().map_or(Some(1), |n| n.parse().ok()).filter(|n| (1..=16).contains(n)).ok_or("explode: want 1 to 16 at once")?;
+                let scale = more.get(1).map_or(Ok(1.0), |s| number(s, "scale"))?;
+                if !(0.1..=10.0).contains(&scale) {
+                    return Err(format!("explode: a scale of {scale}: want 0.1 to 10"));
+                }
+                let kind = more.get(2).map_or(Some(NUKE), |k| k.parse().ok()).filter(|k| *k <= NUKE).ok_or("explode: want a kind from 0 to 55")?;
+                Ok(Step::Explode(at, count, scale, kind))
+            }
+            _ => Err("`explode` takes X Y Z [COUNT [SCALE [KIND]]]".into()),
+        },
+        _ => Err(format!("`{verb}` is not a step: go, clock, weather, wait, ready, shot, measure, camera, freeze, empty, player, key, set or explode")),
     }
 }
 
@@ -468,6 +504,10 @@ impl Scene {
                             if let Err(why) = crate::settings::try_out(&key, &value) {
                                 return Some(End::Lost(format!("set {key} {value}: {why}")));
                             }
+                        }
+                        Step::Explode(at, count, scale, kind) => {
+                            around(at, count).for_each(|at| world.explode(at, scale, kind));
+                            tracing::info!("scene: {count} explosion(s) of kind {kind}, {scale} times as strong, at {at:?}, {}", stamp(frame));
                         }
                         Step::Clock(h, m) => {
                             world.set_clock(h, m);
@@ -701,7 +741,15 @@ fn begin(base: usize, info: &darner_pe::ImageInfo, fallback: &Path) -> Result<()
         }
     };
     let camera = || if steps.iter().any(|s| matches!(s, Step::Camera(Some(_)))) { camera::install(base, info.size_of_image as usize) } else { Ok(()) };
-    if let Err(why) = natives::install(crate::title::BUILD, base, info).and_then(|()| camera()) {
+    let explodes = steps.iter().any(|s| matches!(s, Step::Explode(..)));
+    if explodes {
+        let data = darner_core::config::Config::load().map_err(|why| why.to_string());
+        if let Err(why) = data.and_then(|config| only_in_a_test_copy(&config.data_dir)) {
+            tracing::error!("scene: refused, not run: {why}");
+            return Err(why);
+        }
+    }
+    if let Err(why) = natives::install(crate::title::BUILD, base, info, explodes).and_then(|()| camera()) {
         tracing::error!("scene: refused, not run: {why}");
         return Err(why);
     }
@@ -806,6 +854,39 @@ mod tests {
         let rain = joaat("am_rain");
         assert_eq!(did, ["go 10 20".to_owned(), "clock 21:30".into(), format!("weather {rain:#x}"), "go 40 50".into()]);
         assert_eq!(shots, [Path::new("/shots").join("dock-night.png"), Path::new("/shots").join("pier.png")]);
+    }
+
+    #[test]
+    fn explosions_go_off_together_around_their_place() {
+        let (end, did, _) = run("explode 10 20 3\nwait 1\nexplode 100 200 3 5 2.5\nexplode 1 2 3 1 1 12", 1, false);
+        assert_eq!(end, End::Done);
+        assert_eq!(
+            did,
+            [
+                "explode 10 20 3 x1 kind 55",
+                "explode 100 200 3 x2.5 kind 55",
+                "explode 105 200 3 x2.5 kind 55",
+                "explode 100 205 3 x2.5 kind 55",
+                "explode 95 200 3 x2.5 kind 55",
+                "explode 100 195 3 x2.5 kind 55",
+                "explode 1 2 3 x1 kind 12",
+            ]
+        );
+        for wrong in ["", " 1 2", " 1 2 3 0", " 1 2 3 17", " 1 2 3 4 0", " 1 2 3 4 11", " 1 2 3 4 5 -1", " 1 2 3 4 5 56", " 1 2 3 4 5 6 7"] {
+            assert!(parse(&format!("explode{wrong}")).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn steps_that_change_the_world_want_the_mark_of_a_test_copy() {
+        let data = std::env::temp_dir().join(format!("darner-test-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        assert!(only_in_a_test_copy(&data).unwrap_err().contains(TEST_COPY));
+        std::fs::write(data.join(TEST_COPY), "").unwrap();
+        let marked = only_in_a_test_copy(&data);
+        std::fs::remove_dir_all(&data).unwrap();
+        assert_eq!(marked, Ok(()));
+        assert!(only_in_a_test_copy(&data).is_err());
     }
 
     #[test]

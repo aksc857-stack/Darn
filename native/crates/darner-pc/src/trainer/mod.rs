@@ -2264,7 +2264,7 @@ const WEATHER_LOOKUP_CODE: &str = "8B 05 BE 0C E7 08";
 /// Runs `f` (a weather script function, on the script thread) with the title's weather
 /// aliases left out, so a name picks its own type: "rain" rains instead of being the dry
 /// "am_rain". The count is put back at once; nothing else reads it in between.
-fn without_weather_aliases(f: impl FnOnce()) {
+pub(crate) fn without_weather_aliases(f: impl FnOnce()) {
     let at = direct::base() + WEATHER_ALIASES;
     let saved = direct::code_at(WEATHER_LOOKUP, WEATHER_LOOKUP_CODE).then(|| direct::read::<u32>(at)).flatten();
     let Some(saved) = saved else {

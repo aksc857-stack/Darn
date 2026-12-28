@@ -1,9 +1,10 @@
 //! What the bench kit (`tools/bench-kit`) drives a run nobody plays with: Classic's remote block ([`remote`]), its flight along the city route
-//! ([`route`]) and a row for every frame ([`record`]). Only in a program built with the feature `bench-remote`, and there only while the kit asks
-//! for it (`DARNER_REMOTE`, `DARNER_BENCH_CSV`); nobody else has any of this.
+//! ([`route`]), a row for every frame ([`record`]) and the same hour and weather in every run ([`sky`]). Only in a program built with the feature `bench-remote`, and there only while the kit asks
+//! for it (`DARNER_REMOTE`, `DARNER_BENCH_CSV`, `DARNER_BENCH_CLOCK`, `DARNER_BENCH_WEATHER`); nobody else has any of this.
 mod record;
 mod remote;
 mod route;
+mod sky;
 
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -47,6 +48,13 @@ pub(crate) fn begins(base: usize, size: usize) {
     };
     if let Err(e) = std::thread::Builder::new().name("bench-polls".into()).spawn(polls) {
         tracing::warn!("bench: the kit's pads are not read: {e}");
+    }
+}
+
+/// The title's script update is hooked: with the remote block open, the kit's hour and weather can be held.
+pub(crate) fn scripts_hooked() {
+    if KIT.get().is_some() {
+        sky::install();
     }
 }
 

@@ -83,6 +83,8 @@ pub(super) trait World {
         Ok(())
     }
     fn title_cameras(&self) {}
+    /// An explosion there, so many times as strong.
+    fn explode(&self, _at: [f32; 3], _scale: f32, _kind: u64) {}
 }
 
 /// How far the picture's camera is from the player, in metres.
@@ -219,6 +221,11 @@ impl World for Natives<'_> {
     fn title_cameras(&self) {
         camera::end();
     }
+    /// The vector in two cells, the kind, the scale, heard, not unseen, and how much it shakes the camera.
+    fn explode(&self, at: [f32; 3], scale: f32, kind: u64) {
+        let v = vector(at);
+        self.call(Native::AddExplosion, &mut cells(&[v[0], v[1], kind, u64::from(scale.to_bits()), 1, 0, u64::from(1f32.to_bits())]), 7, 0);
+    }
 }
 
 /// A world for tests: the player stands where the last teleport put it, the
@@ -284,6 +291,9 @@ impl World for Fake {
     }
     fn title_cameras(&self) {
         self.did.borrow_mut().push("title cameras".into());
+    }
+    fn explode(&self, at: [f32; 3], scale: f32, kind: u64) {
+        self.did.borrow_mut().push(format!("explode {} {} {} x{scale} kind {kind}", at[0].round(), at[1].round(), at[2].round()));
     }
     fn press(&self, _control: u32, _value: f32) {
         self.presses.set(self.presses.get() + 1);
