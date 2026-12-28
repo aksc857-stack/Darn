@@ -200,9 +200,12 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
     [branch] if ((mode >> 5) == 3) {
         lamp = directLamp(p,hit);
 #ifdef PROOF_TRACE
+        // In retry mode compare against the original one-shadow result.
+        // A visible winner must be identical in both resolves.
         path.baseline = path.radiance;
-        path.selectHit = any(lamp.value > 0);
-        if (path.selectHit) snapshot.InterlockedAdd(LAMP_STATS+40,1,previous);
+        if (lamp.retryMode && !lamp.recovered) path.baseline += lamp.value;
+        path.selectHit = (!lamp.retryMode || lamp.recovered) && any(lamp.value > 0);
+        if (any(lamp.value > 0)) snapshot.InterlockedAdd(LAMP_STATS+40,1,previous);
 #endif
         path.radiance += lamp.value;
     }
@@ -238,6 +241,7 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
                 if ((mode >> 5) == 3) {
                     recordGI(1,material,hit.tag,lamp.number,hit.reflectance,hit.sceneIndex,1,
                         lamp.factor,lamp.source,p,lamp.distance,hit.geometric,hit.record,lamp.direction);
+                    snapshot.Store(PATH+60,uint(lamp.recovered));
                     snapshot.Store(156,0x301);
                     snapshot.Store4(PATH+96,uint4(asuint(path.baseline),direct));
                     snapshot.Store4(PATH+112,uint4(asuint(path.radiance),3));

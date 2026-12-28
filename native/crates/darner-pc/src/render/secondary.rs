@@ -186,7 +186,7 @@ impl Slot {
                 + records
                 + if sky.is_some() { SKY_BYTES } else { 0 }
                 + if lamps.is_some() {
-                    LAMP_BYTES + if gi == 4 { CELL_BYTES } else { 0 }
+                    LAMP_BYTES + if gi >= 4 { CELL_BYTES } else { 0 }
                 } else {
                     0
                 }
@@ -842,6 +842,7 @@ impl State {
             (1.., Ok("sky")) => 2,
             (1.., Ok("lights")) => 3,
             (1.., Ok("cells")) => 4,
+            (1.., Ok("visible")) => 5,
             _ => 0,
         };
         let witness = std::env::var_os("DARNER_VIPT_WITNESS").filter(|p| !p.is_empty()).map(|file| {
@@ -1169,7 +1170,8 @@ impl Recorder {
                 self.sets[0].anew(0);
                 p.colors = true;
             } else {
-                let cells = u32::from(state.gi == 4);
+                let cells = u32::from(state.gi >= 4);
+                let test_runner_up = u32::from(state.gi == 5);
                 let Some(p) = state.pending.as_mut().filter(|p| p.frame == frame && p.list == self.number) else {
                     return;
                 };
@@ -1228,6 +1230,7 @@ impl Recorder {
                     let limits = (bytes / 512).min(248)
                         | ((len / 16).min(512) << 8)
                         | (cells << 20)
+                        | (test_runner_up << 21)
                         | (u32::from(p.slot.measurement.is_some()) << 31);
                     copy.set(list, &p.slot, [a, b, t, limits]);
                     list.SetComputeRootShaderResourceView(2, from);

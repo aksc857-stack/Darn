@@ -46,7 +46,7 @@ cbuffer Camera : register(b1) { float4 viewRows[13]; };
 [numthreads(64,1,1)]
 void main(uint i : SV_DispatchThreadID) {
     if (!i) {
-        capture.Store(LAMP_DATA+36,(params.w>>20)&1);
+        capture.Store(LAMP_DATA+36,(params.w>>20)&3);
         capture.Store2(LAMP_DATA+40,capture.Load2(0));
         capture.Store3(LAMP_DATA+48,asuint(-viewRows[12].xyz));
     }

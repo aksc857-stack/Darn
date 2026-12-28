@@ -7,6 +7,7 @@ struct LocalLight {
     float3 source, direction;
     float factor, distance;
     uint number;
+    bool retryMode, recovered;
 #endif
 };
 
@@ -44,26 +45,36 @@ float lampFactor(float d2, float distanceTerm, float inv, float r2, float2 fade,
         ((distanceTerm+0.01+close)*3.14159265);
 }
 
+struct Candidate {
+    float3 direction, energy;
+    float distance, score, factor;
+    uint number;
+};
+
+bool preferred(Candidate a, Candidate b) {
+    return a.score > b.score || (a.score == b.score && (a.number&255) < (b.number&255));
+}
+
 LocalLight directLamp(float3 p, SurfaceHit h) {
     LocalLight result = (LocalLight)0;
     uint4 header = snapshot.Load4(LAMP_DATA+32);
     if (!header.x || header.x > LAMP_COUNT || any(header.zw != uint2(tick, highTick))) return result;
     float3 delta = asfloat(snapshot.Load3(LAMP_DATA+48)) - asfloat(orderOK.Load3(32));
     if (!viptSkyFinite(delta) || dot(delta,delta) > 1) return result;
-    float best = 0, distance = 0, factor = 0;
-    float3 dir = 0, energy = 0;
-    uint number = 0;
+    Candidate best = (Candidate)0, runner = (Candidate)0;
+    bool retry = (header.y & 2) != 0;
+#ifdef PROOF_TRACE
+    result.retryMode = retry;
+#endif
     // The title's light grid only establishes the frame-wide active set.
     // These private cells are in the producer's camera space, including
     // positions behind the trace camera. Outside, visit every lamp.
     float3 location = (p-delta)/CELL_SIZE + 4;
-    bool useCell = header.y == 1 && all(location >= 0) && all(location < 8);
+    bool useCell = (header.y & 1) != 0 && all(location >= 0) && all(location < 8);
     uint address = useCell ? cellAddress(uint3(clamp(location,0,7))) : 0;
     uint word = 0, bits = 0;
 #ifdef PROOF_TRACE
-    float nextScore = 0, nextDistance = 0;
-    float3 nextDir = 0;
-    uint nextID = 0, tested = 0, missing = 0;
+    uint tested = 0, missing = 0;
 #endif
     [loop] for (uint i = 0; i < header.x; ++i) {
 #ifdef PROOF_TRACE
@@ -108,28 +119,12 @@ LocalLight directLamp(float3 p, SurfaceHit h) {
         float gain = lampFactor(d2,distanceTerm,lamp.w,rgb.a,asfloat(params.xy),cosine,h.distance);
         gain *= profile * roomWeight(params.z,params.w,-centre);
         float score = dot(rgb.rgb*h.reflectance,float3(.2126,.7152,.0722))*gain;
-        if (score > best || (score == best && params.z < (number & 255))) {
-#ifdef PROOF_TRACE
-            nextID = number & 255;
-            nextScore = best;
-            nextDir = dir;
-            nextDistance = distance;
-#endif
-            dir=l;
-            number=params.z | (type<<8);
-            energy=rgb.rgb;
-            distance=sqrt(d2);
-            best=score;
-            factor=gain;
-        }
-#ifdef PROOF_TRACE
-        else if (score > nextScore || (score == nextScore && params.z < nextID)) {
-            nextID = params.z;
-            nextScore = score;
-            nextDir = l;
-            nextDistance = sqrt(d2);
-        }
-#endif
+        if (!(score > 0 && isfinite(score))) continue;
+        Candidate q = {l, rgb.rgb, sqrt(d2), score, gain, params.z | (type<<8)};
+        if (preferred(q,best)) {
+            runner = best;
+            best = q;
+        } else if (preferred(q,runner)) runner = q;
     }
 #ifdef PROOF_TRACE
     uint ignored;
@@ -139,31 +134,36 @@ LocalLight directLamp(float3 p, SurfaceHit h) {
     snapshot.InterlockedAdd(CELL_STATS+12,tested,ignored);
     if (missing) snapshot.InterlockedAdd(CELL_STATS+16,missing,ignored);
 #endif
-    if (!(best>0 && isfinite(best))) return result;
+    if (best.score == 0) return result;
 #ifdef PROOF_TRACE
     snapshot.InterlockedAdd(LAMP_STATS+36,1,ignored);
 #endif
-    RayDesc shadow={p + h.geometric*0.012,0.004,dir,max(distance-0.35,0.01)};
+    RayDesc shadow={p + h.geometric*0.012,0.004,best.direction,max(best.distance-0.35,0.01)};
     if (viptSkyBlocked(scene,shadow) || viptSkyBlocked(scene1,shadow)) {
+        if (runner.score == 0) return result;
 #ifdef PROOF_TRACE
-        if (nextScore > 0) {
-            snapshot.InterlockedAdd(CELL_STATS+24,1,ignored);
-            RayDesc other={shadow.Origin,shadow.TMin,nextDir,max(nextDistance-0.35,0.01)};
-            if (!viptSkyBlocked(scene,other) && !viptSkyBlocked(scene1,other))
-                snapshot.InterlockedAdd(CELL_STATS+20,1,ignored);
-        }
+        snapshot.InterlockedAdd(CELL_STATS+24,1,ignored);
+#else
+        if (!retry) return result;
 #endif
-        return result;
+        RayDesc other={shadow.Origin,shadow.TMin,runner.direction,max(runner.distance-0.35,0.01)};
+        if (viptSkyBlocked(scene,other) || viptSkyBlocked(scene1,other)) return result;
+#ifdef PROOF_TRACE
+        snapshot.InterlockedAdd(CELL_STATS+20,1,ignored);
+        if (!retry) return result;
+        result.recovered = true;
+#endif
+        best = runner;
     }
-    float3 contribution = h.reflectance * energy * factor;
+    float3 contribution = h.reflectance * best.energy * best.factor;
     if (!viptSkyFinite(contribution)) return result;
     result.value = contribution;
 #ifdef PROOF_TRACE
-    result.source = energy;
-    result.direction = dir;
-    result.number = number;
-    result.distance = distance;
-    result.factor = factor;
+    result.source = best.energy;
+    result.direction = best.direction;
+    result.number = best.number;
+    result.distance = best.distance;
+    result.factor = best.factor;
 #endif
     return result;
 }

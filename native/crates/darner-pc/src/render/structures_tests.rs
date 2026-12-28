@@ -382,6 +382,7 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     enum Emitter {
         Point,
         Cells(bool),
+        Retry(bool),
         Tube,
         Spot(f32),
         Room(bool),
@@ -408,6 +409,15 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
                 for mask in header[lamp + 16 + 248 * 64..].chunks_exact_mut(8) {
                     mask[7] = u32::from(included) << 23;
                 }
+            }
+            Emitter::Retry(enabled) => {
+                // Dimmer source between the wall at -2 and the receiver.
+                header[lamp + 8] = 2;
+                header[lamp + 9] = u32::from(enabled) << 1;
+                header.copy_within(lamp + 16..lamp + 32, lamp + 32);
+                header[lamp + 32] = (-1.5f32).to_bits();
+                header[lamp + 36..lamp + 39].copy_from_slice(&[1., 2., 0.5].map(f32::to_bits));
+                header[lamp + 42] = 1;
             }
             Emitter::Tube => {
                 // Centre offset by 1.5 along Y. The closest point is the same as the point light.
@@ -557,6 +567,15 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     assert_eq!(trace([a, b], 102, 0, 1, 0, sun), point);
     source.set(Emitter::Cells(false));
     assert_eq!(trace([a, b], 102, 0, 1, 0, sun), [0.; 4]);
+    source.set(Emitter::Retry(false));
+    assert_eq!(trace([a, blocker], 102, 0, 1, 0, sun), [0.; 4]);
+    source.set(Emitter::Retry(true));
+    assert_eq!(trace([a, b], 102, 0, 1, 0, sun), point);
+    let alternative = trace([a, blocker], 102, 0, 1, 0, sun);
+    let next = (1.0f32 - 0.1225 * 0.1225).powi(2) / ((12.26 + (0.08f32 * 2.9834).powi(2)) * std::f32::consts::PI);
+    for (i, power) in [0.5, 2., 0.125].into_iter().enumerate() {
+        assert!((alternative[i] - next * power / 8.).abs() < 1e-5);
+    }
     source.set(Emitter::Tube);
     assert_eq!(trace([a, b], 102, 0, 1, 0, sun), point);
     assert_eq!(trace([blocker, a], 102, 0, 1, 0, sun), [0.; 4]);
