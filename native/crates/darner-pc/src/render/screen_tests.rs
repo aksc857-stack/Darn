@@ -928,6 +928,104 @@ fn generated_pictures_come_evenly_on_a_busy_card() {
     assert!(close <= 10 && gaps.len() as f64 > 0.8 * s.generated.made() as f64, "{close} of 100");
 }
 
+/// Intel's library after a heavy stretch: once the card has little to do again the frames come as quickly as before it. Its files are those
+/// `DARNER_XESS_PATH` names; `HUSTLER_XESS_LOAD` and `HUSTLER_XESS_HEAVY`: milliseconds of the card's to a frame, before and after and in between.
+/// `HUSTLER_XESS_TICK` and `HUSTLER_XESS_DRAW`: the processor's, on the tick's thread and on the one that draws; `HUSTLER_XESS_QUEUE`: so many ticks may
+/// wait to be drawn; `HUSTLER_XESS_AHEAD`: so many frames the card may be behind. (On a hidden window: what a screen with a changing refresh does isn't in it.)
+#[test]
+#[ignore = "keeps the card busy for some seconds, with Intel's files: by name, alone"]
+fn intels_pictures_are_quick_again_after_a_heavy_stretch() {
+    let number = |name: &str, or: u32| std::env::var(name).ok().and_then(|n| n.parse().ok()).unwrap_or(or);
+    let (light, heavy) = (f64::from(number("HUSTLER_XESS_LOAD", 15)), f64::from(number("HUSTLER_XESS_HEAVY", 45)));
+    let (ahead, queue, tick, draw) = (number("HUSTLER_XESS_AHEAD", 2) as usize, number("HUSTLER_XESS_QUEUE", 1) as usize, number("HUSTLER_XESS_TICK", 8), number("HUSTLER_XESS_DRAW", 8));
+    let works = |ms: u32| {
+        let began = Instant::now();
+        while began.elapsed().as_millis() < ms.into() {
+            std::hint::spin_loop();
+        }
+    };
+    let gpu = Gpu::get().unwrap();
+    xess::install();
+    generate::ask_generator(Some(5));
+    generate::ask(1);
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(Never), hidden, |_| Vec::new()).unwrap();
+    let make = |object: usize, size: [u32; 2], format, flags| textures.of(object, &[3, 0, 0, 0, size[0], 0, size[1], 1 | 1 << 16, format, 1, 0, 0, flags, 0]).unwrap();
+    let (scene, over) = (0x100usize, 0x200usize);
+    let _held = [make(scene, [1920, 1080], 28, 5), make(over, [1920, 1080], 28, 5)];
+    let (depth, vectors) = (make(0x300, [1280, 720], 40, 2), make(0x400, [1280, 720], 34, 5));
+    let slow = Slow::new(&gpu, 5.0).expect("a compiler");
+    // SAFETY: plain creations.
+    let (fence, lists): (ID3D12Fence, Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList7)>) = unsafe {
+        let list = |_| {
+            let a: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let l: ID3D12GraphicsCommandList = gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
+            l.Close().unwrap();
+            (a, l.cast().unwrap())
+        };
+        (gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap(), (0..ahead + 2).map(list).collect())
+    };
+    const FRAMES: u64 = 420;
+    const HEAVY: std::ops::Range<u64> = 120..150;
+    // (The engine's ticks are of another thread, so many frames before the one that draws.)
+    let (posts, comes) = std::sync::mpsc::sync_channel(queue);
+    let ticks = std::thread::spawn(move || {
+        for _ in 0..FRAMES {
+            super::super::reflex::a_tick_posts(true, || works(tick));
+            posts.send(()).unwrap();
+        }
+    });
+    let (mut at, mut each) = (Instant::now(), Vec::new());
+    for n in 0..FRAMES {
+        comes.recv().unwrap();
+        super::super::reflex::a_frame_begins();
+        works(draw);
+        let load = if HEAVY.contains(&n) { heavy } else { light };
+        // SAFETY: lists of ours, begun again once the card is through with them.
+        let inputs = unsafe {
+            if n >= ahead as u64 {
+                fence.SetEventOnCompletion(n + 1 - ahead as u64, Default::default()).unwrap();
+            }
+            let (a, l) = &lists[n as usize % (ahead + 2)];
+            a.Reset().unwrap();
+            l.Reset(a, None).unwrap();
+            (0..(load / 5.0).round() as u32).for_each(|_| slow.record(l));
+            let inputs = generate::copied(l, &depth, &vectors, generate::tests::SAID_LARGE);
+            l.Close().unwrap();
+            gpu.queue.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+            gpu.queue.Signal(&fence, n + 1).unwrap();
+            inputs
+        };
+        let mut inputs = inputs.unwrap_or_else(|| panic!("{:?}", generate::wanted()));
+        inputs.view = Some(generate::tests::view_at(n as f32 * 0.1));
+        generate::recorded(1 << 40 | n, inputs);
+        generate::ran(1 << 40 | n);
+        let planes = [plane(&scene, 0), plane(&over, 0)];
+        // SAFETY: pictures of the test's, there for the call.
+        unsafe { screen.show(2, planes.as_ptr()) };
+        each.push(at.elapsed().as_secs_f64() * 1000.0);
+        at = Instant::now();
+    }
+    // SAFETY: a fence of ours. (Without an event the call itself waits.)
+    unsafe { fence.SetEventOnCompletion(FRAMES, Default::default()) }.unwrap();
+    ticks.join().unwrap();
+    let half = |of: std::ops::Range<usize>| {
+        let mut of = each[of].to_vec();
+        of.sort_by(f64::total_cmp);
+        of[of.len() / 2]
+    };
+    let s = lock(&screen.0);
+    let line = s.chain.as_ref().and_then(|c| c.intel.as_ref()).map(xess::Proxy::line);
+    println!("{line:?}; {:?}; {:?}", super::super::reflex::line(), s.whys);
+    for (n, of) in each.chunks(20).enumerate() {
+        println!("{:>4}: {}", n * 20, of.iter().map(|ms| format!("{ms:.1}")).collect::<Vec<_>>().join(" "));
+    }
+    let (before, after) = (half(60..120), half(300..420));
+    println!("half of the frames took less than {before:.1} ms before it, {:.1} in it, {after:.1} after it", half(130..150));
+    assert!(s.whys.is_empty(), "{:?}", s.whys);
+    assert!(after < before * 1.15 + 1.0, "{after:.1} ms after it, {before:.1} before");
+}
+
 /// One long piece of work for the card.
 struct Slow {
     signature: ID3D12RootSignature,

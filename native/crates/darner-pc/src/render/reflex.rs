@@ -562,12 +562,28 @@ pub unsafe fn install(base: usize, hooks: &'static Hooks) {
 /// A tick as the engine has them, whose frame begins to be drawn if `drawn`.
 #[cfg(test)]
 pub(super) fn a_tick(drawn: bool) {
+    a_tick_posts(drawn, || {});
+    if drawn && counts() {
+        submit_begin();
+    }
+}
+
+/// The same on the tick's own thread, with `work` in it: another thread draws its frame, which begins with [`a_frame_begins`].
+#[cfg(test)]
+pub(super) fn a_tick_posts(drawn: bool, work: impl FnOnce()) {
     tick_begins();
+    work();
     frame_built();
     tick_ends();
     let built = BUILT.swap(0, Relaxed);
     if drawn && counts() {
         submitting().post(built);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn a_frame_begins() {
+    if counts() {
         submit_begin();
     }
 }
