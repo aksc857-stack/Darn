@@ -193,6 +193,8 @@
         "look.start.game_keyboard.label": "Klawiatura w grze",
         "look.start.lt_strength.about": "How hard the keys and mouse buttons bound to the left trigger press it: aim, brake, aircraft throttle down. 100% is a full press, as before; at 60% holding the key holds the trigger at 60%. Controllers are not changed. Applies at once.",
         "look.start.lt_strength.label": "Left trigger key strength (aim / brake)",
+        "look.start.mod_keys.about": "WŁ.: F1 otwiera to menu, a F2, F3 i F4 pokazują lub ukrywają to, co ogranicza FPS, panel statystyk i wiersz FPS. WYŁ.: Darner zostawia te cztery klawisze modom. F10 nadal otwiera to menu, gdzie można wszystko przełączyć. Działa od razu.",
+        "look.start.mod_keys.label": "F1 do F4 dla Darnera",
         "look.start.mouse_linear_look.about": "Gdy używasz myszy i klawiatury, kamera obraca się równo z ruchem myszy: bez narastania prędkości i bez krzywej reakcji. Kontrolery zachowują zachowanie gry.",
         "look.start.mouse_linear_look.label": "Bez przyspieszenia gałki dla myszy",
         "look.start.rt_strength.about": "How hard the keys and mouse buttons bound to the right trigger press it: shoot, gas, aircraft throttle up. 100% is a full press, as before; at 60% holding the key holds the trigger at 60%. Controllers are not changed. Applies at once.",

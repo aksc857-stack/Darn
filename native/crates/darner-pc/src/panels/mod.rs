@@ -190,6 +190,17 @@ pub fn load(settings: std::path::PathBuf) {
     f1::load(settings);
 }
 
+/// Whether F1 to F4 are ours: a mod may want them for itself. F10 opens the menu either way, and in the menu every key is the menu's.
+static PANEL_KEYS: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn let_panel_keys(on: bool) {
+    PANEL_KEYS.store(on, Relaxed);
+}
+
+fn left_alone(key: usize, open: bool, ours: bool) -> bool {
+    !ours && !open && (0x70..=0x73).contains(&key)
+}
+
 /// A message for the game's window. True: it was for a panel, and Windows has nothing more to do with it.
 pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     const F1: usize = 0x70;
@@ -211,6 +222,9 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     let key = |down| tell(Event::Key { vk: which(wparam, lparam), down });
     // (While the menu waits for a key, any may be it.)
     let ours = !mnk::capturing_rebind();
+    if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) && left_alone(wparam, open(), PANEL_KEYS.load(Relaxed)) {
+        return false;
+    }
     match message {
         WM_KEYDOWN | WM_SYSKEYDOWN if ours && wparam == F2 => {
             if !again {
@@ -615,6 +629,13 @@ enum Place {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_first_four_keys_can_be_left_to_mods() {
+        let free = |open, ours| (0x70..=0x7b).filter(|&key| super::left_alone(key, open, ours)).collect::<Vec<usize>>();
+        assert_eq!(free(false, false), [0x70, 0x71, 0x72, 0x73], "F10 opens the menu still");
+        assert!(free(false, true).is_empty() && free(true, false).is_empty() && free(true, true).is_empty());
+    }
+
     use super::*;
 
     #[test]

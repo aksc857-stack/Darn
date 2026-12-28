@@ -381,6 +381,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "first_person_prompt",
                     "+view_notice",
                     "+view_key",
+                    "+mod_keys",
                     "first_person_fov",
                     "first_person_vehicle_fov",
                     "third_person_fov",

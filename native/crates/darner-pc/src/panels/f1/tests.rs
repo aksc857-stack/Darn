@@ -438,6 +438,18 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     extra::set(state().as_mut().unwrap(), switch, 0);
     base::begin::rows(&file);
     assert!(crate::settings::f7_counts());
+    // F1 to F4 are left to mods if the player wants that, now and at the next start.
+    let switch = extra::start("mod_keys").unwrap();
+    let ours = || crate::panels::PANEL_KEYS.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(base::ready::not_ready(state().as_ref().unwrap(), look::Item::Start(switch)).is_none() && ours());
+    extra::set(state().as_mut().unwrap(), switch, 1);
+    assert!(!ours() && menus().contains("mod_keys = 0"), "{}", menus());
+    crate::panels::let_panel_keys(true);
+    base::begin::rows(&file);
+    assert!(!ours());
+    extra::set(state().as_mut().unwrap(), switch, 0);
+    base::begin::rows(&file);
+    assert!(ours());
     // Fast Simulation: off, until the player wants it; what the engine's mends look at is there at the next start.
     let switch = extra::start("fast_sim").unwrap();
     assert!(base::ready::not_ready(state().as_ref().unwrap(), look::Item::Start(switch)).is_none());

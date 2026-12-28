@@ -388,6 +388,8 @@ Darner reads controllers one of two ways, and `play.log` says which (`host pads:
 | **F8** | With mouse and keyboard: vehicle camera auto-center on or off. |
 | **F9** | Cycles the performance panel: small, medium, large, off. In the Darner layout with mouse and keyboard on, F9 captures or releases the mouse instead. |
 
+**F1 > Controls > `F1 to F4 for Darner`** Off leaves F1, F2, F3 and F4 to mods. F10 still opens the menu, and everything those keys do can be switched in it.
+
 Esc, F1, F3, F7, F10 and F11 are Darner's own: they cannot be given to a trainer option.
 
 **In the F1 menu:** the arrows (or the D-pad and left stick) move, **Enter** / **A** changes or opens, **Esc** / **B** goes back or closes, **Tab**, **Page Up** / **Page Down**, **Q** / **E** or **LB** / **RB** change the tab, **Space** / **X** puts the row back to its default, and **F** / **Y** resets everything (on the Trainer tab, F, H and Y set a hotkey instead). **/** opens a search over every row; Esc closes it. **T** opens and closes Tools; on a pad, tap **View** (Create on a PlayStation pad) on its own. **Ctrl + arrows** (on a pad, hold **View** and press the D-pad) move the menu around the screen, and **Ctrl + Home** puts it back in the middle. Where it sits is saved in `settings.ini` (`menu_position`).

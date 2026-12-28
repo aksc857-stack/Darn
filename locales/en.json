@@ -194,6 +194,8 @@
         "look.start.game_keyboard.label": "Keyboard in the game",
         "look.start.lt_strength.about": "How hard the keys and mouse buttons bound to the left trigger press it: aim, brake, aircraft throttle down. 100% is a full press, as before; at 60% holding the key holds the trigger at 60%. Controllers are not changed. Applies at once.",
         "look.start.lt_strength.label": "Left trigger key strength (aim / brake)",
+        "look.start.mod_keys.about": "ON: F1 opens this menu, F2, F3 and F4 show or hide what limits FPS, the stats panel and the FPS line. OFF: Darner leaves these four keys to mods. F10 still opens this menu, where all of it can be switched. Changes at once.",
+        "look.start.mod_keys.label": "F1 TO F4 FOR DARNER",
         "look.start.mouse_linear_look.about": "While the mouse and keyboard are in use, the camera turns at a steady rate for mouse motion: no build-up the longer you turn, no response curve. Controllers keep the game's feel.",
         "look.start.mouse_linear_look.label": "No stick acceleration for mouse",
         "look.start.rt_strength.about": "How hard the keys and mouse buttons bound to the right trigger press it: shoot, gas, aircraft throttle up. 100% is a full press, as before; at 60% holding the key holds the trigger at 60%. Controllers are not changed. Applies at once.",

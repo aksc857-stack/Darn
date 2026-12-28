@@ -197,6 +197,8 @@
         "look.start.game_keyboard.label": "游戏内键盘",
         "look.start.lt_strength.about": "绑定到左扳机（瞄准、刹车、飞行器降油门）的键盘和鼠标按键按压深度。100% 为完全按下；设为 60% 时按住按键即保持在 60%。不影响手柄。立即生效。",
         "look.start.lt_strength.label": "左扳机按键力度（瞄准 / 刹车）",
+        "look.start.mod_keys.about": "开：F1 打开此菜单，F2、F3、F4 分别显示或隐藏 FPS 限制因素、统计面板和 FPS 行。关：Darner 把这四个键留给模组。F10 仍可打开此菜单，所有项目都能在这里切换。立即生效。",
+        "look.start.mod_keys.label": "F1 至 F4 归 Darner 使用",
         "look.start.mouse_linear_look.about": "使用鼠标和键盘时，镜头随鼠标匀速转动：转得越久也不会加速，也没有响应曲线。手柄保持游戏原有手感。",
         "look.start.mouse_linear_look.label": "鼠标不使用摇杆加速",
         "look.start.rt_strength.about": "绑定到右扳机（射击、油门、飞行器加油门）的键盘和鼠标按键按压深度。100% 为完全按下；设为 60% 时按住按键即保持在 60%。不影响手柄。立即生效。",

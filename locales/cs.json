@@ -193,6 +193,8 @@
         "look.start.game_keyboard.label": "Klávesnice ve hře",
         "look.start.lt_strength.about": "How hard the keys and mouse buttons bound to the left trigger press it: aim, brake, aircraft throttle down. 100% is a full press, as before; at 60% holding the key holds the trigger at 60%. Controllers are not changed. Applies at once.",
         "look.start.lt_strength.label": "Left trigger key strength (aim / brake)",
+        "look.start.mod_keys.about": "ZAPNUTO: F1 otevírá tuto nabídku, F2, F3 a F4 zobrazují nebo skrývají, co omezuje FPS, panel statistik a řádek FPS. VYPNUTO: Darner nechá tyto čtyři klávesy modům. F10 tuto nabídku otevírá dál a vše lze přepnout zde. Projeví se hned.",
+        "look.start.mod_keys.label": "F1 až F4 pro Darner",
         "look.start.mouse_linear_look.about": "Když používáte myš a klávesnici, kamera se otáčí rovnoměrně podle pohybu myši: žádné postupné zrychlování, žádná křivka odezvy. Ovladače si ponechají původní chování hry.",
         "look.start.mouse_linear_look.label": "Bez zrychlení páčky pro myš",
         "look.start.rt_strength.about": "How hard the keys and mouse buttons bound to the right trigger press it: shoot, gas, aircraft throttle up. 100% is a full press, as before; at 60% holding the key holds the trigger at 60%. Controllers are not changed. Applies at once.",
