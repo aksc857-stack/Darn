@@ -1,5 +1,38 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Private capture layout, in bytes. See render/secondary.rs.
 static const uint MEASUREMENTS = 256;
-static const uint METRICS = MEASUREMENTS + 25 * 32;
-static const uint MATERIAL_IDS = METRICS + 512 * 24;
+static const uint PATH = MEASUREMENTS + 25 * 32;
+// Depth includes the first off-screen hit. Counters occupy the last
+// 64 bytes of each optional continuation record in the control buffer.
+static const uint MAX_DEPTH = 8;
+static const uint PATH_BYTES = 256;
+static const uint METRICS = PATH + (MAX_DEPTH - 1) * PATH_BYTES;
+static const uint MATERIAL_IDS = METRICS + 512 * 28;
+
+// Diagnostic only. One row per pixel gaining off-screen energy after
+// hit one. The list follows the populated records in the private UAV.
+// The first segment's unused eight words hold the aggregate counts.
+static const uint COMPARE = PATH + 160;
+static const uint MAX_COMPARE = 8192;
+static const uint SKY_DATA = MATERIAL_IDS + (32768 + MAX_COMPARE) * 16;
+uint compareRow(uint records, uint index) { return MATERIAL_IDS + 16 * (records + index); }
+uint3 packedRGB(float3 a, float3 b) { return f32tof16(a) | (f32tof16(b) << 16); }
+float3 firstRGB(uint3 packed) { return f16tof32(packed & 65535); }
+float3 secondRGB(uint3 packed) { return f16tof32(packed >> 16); }
+
+uint metricRow(uint id) { return METRICS + id * 28; }
+
+// Verified layered materials (full_pt/colour.hlsli::layered). For each,
+// the generic diffuse lookup and the first texture of the layer list
+// must agree. A live palette, cutout or non-world family still excludes it.
+bool baseLayer(uint id) {
+    return id == 36 || id == 51 || id == 64 || id == 97 || id == 98 ||
+           id == 220 || id == 274 || id == 321 || id == 325 || id == 359;
+}
+
+// Opaque world surfaces measured in both Native test routes. Their
+// raster albedo includes the material masks and instance tint.
+bool maskedLayer(uint id) {
+    return id == 67 || id == 77 || id == 81 || id == 122 || id == 132 ||
+           id == 203 || id == 236 || id == 278 || id == 293 || id == 331;
+}

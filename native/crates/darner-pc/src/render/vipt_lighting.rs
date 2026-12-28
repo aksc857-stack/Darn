@@ -1,6 +1,6 @@
-//! One-bounce local experiment for the Native DLSS-RR path. Only bindings
-//! are captured at screen probe trace; writes and consumption are on the
-//! very same aside list as NGX. No CPU readback or per-frame diagnostics.
+//! Experimental diffuse paths for Native DLSS-RR. The private trace
+//! and resolve run on the same list as NGX. Only an explicit witness
+//! requests a readback. See secondary.rs for producer ordering.
 use super::*;
 use crate::render::{
     desc::Stage,
@@ -12,6 +12,17 @@ const TRACE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_TRACE.dxil")
 const RESOLVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_RESOLVE.dxil"));
 const FLOAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const SLOTS: usize = 4;
+
+// Keep the low-cost shader as a separate PSO. A runtime branch inside
+// the four-sample kernel would still change the one-sample register cost.
+fn four_samples() -> bool {
+    static FOUR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FOUR.get_or_init(|| {
+        let on = std::env::var_os("DARNER_VIPT_SAMPLES").as_deref() == Some(std::ffi::OsStr::new("4"));
+        tracing::info!("VIPT diffuse screen samples on rough surfaces: {}", if on { 4 } else { 1 });
+        on
+    })
+}
 
 pub(super) fn requested() -> bool {
     std::env::var_os("DARNER_VIPT").as_deref() == Some(std::ffi::OsStr::new("1"))
@@ -254,7 +265,8 @@ impl Slot {
         const LOCAL_SUN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_LOCAL_SUN.dxil"));
         let trace = if secondary {
             const HIT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SECOND_TRACE.dxil"));
-            passes::Pass::with_buffers(device, HIT, 24, 7, 2, [3, 2])?
+            const FOUR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_FOUR_TRACE.dxil"));
+            passes::Pass::with_buffers(device, if four_samples() { FOUR } else { HIT }, 24, 7, 2, [3, 2])?
         } else {
             passes::Pass::with_buffers(device, TRACE, 20, 7, 2, [2, 0])?
         };
@@ -345,8 +357,9 @@ impl Slot {
     }
 }
 
-/// Diagnostic only. Two 5×5 passes read back the difference caused by
-/// one off-screen sample and check all four guides before NGX sees them.
+/// Diagnostic only. Check the impact of one ray and the four guides in
+/// a 5×5 region. For longer paths, additional groups compare all affected
+/// pixels up to MAX_COMPARE, keeping just the aggregate counts.
 struct Control {
     trace: passes::Pass,
     resolve: passes::Pass,
@@ -357,11 +370,12 @@ struct Control {
 impl Control {
     fn new(device: &ID3D12Device) -> Result<Self, String> {
         const MEASURE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_PROOF_TRACE.dxil"));
+        const FOUR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_FOUR_PROOF.dxil"));
         const CONTROL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_CONTROL.dxil"));
         const CHECK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_WITNESS.dxil"));
         let rgba = || texture(device, [5, 5], FLOAT);
         Ok(Self {
-            trace: passes::Pass::with_buffers(device, MEASURE, 24, 7, 2, [3, 2])?,
+            trace: passes::Pass::with_buffers(device, if four_samples() { FOUR } else { MEASURE }, 24, 7, 2, [3, 2])?,
             resolve: passes::Pass::with_buffers(device, CONTROL, 20, 9, 5, [1, 1])?,
             compare: passes::Pass::with_buffers(device, CHECK, 1, 10, 0, [1, 1])?,
             targets: [rgba()?, rgba()?, rgba()?, rgba()?, texture(device, [5, 5], rr::FORMATS[3])?],
@@ -382,13 +396,14 @@ impl Control {
             turn(list, t, Is::Home, Is::Written);
         }
         let buffers = &sample.buffers[..2];
-        self.resolve.run_with(device, list, words, inputs, &control, buffers, [1, 1]);
+        let pixels = if (sample.params[3] >> 2) & 7 > 1 { secondary::MAX_COMPARE } else { 0 };
+        self.resolve.run_with(device, list, words, inputs, &control, buffers, [1 + pixels.div_ceil(64), 1]);
         rays::barrier(list);
         let both: [_; 10] = std::array::from_fn(|i| Some(if i < 5 { result[i] } else { control[i - 5] }));
         for &(t, _) in both.iter().flatten() {
             turn(list, t, Is::Written, Is::Read);
         }
-        self.compare.run_with(device, list, &[0], &both, &[], buffers, [1, 1]);
+        self.compare.run_with(device, list, &[0], &both, &[], buffers, [1 + pixels.div_ceil(25), 1]);
         for &(t, _) in both.iter().flatten() {
             turn(list, t, Is::Read, Is::Home);
         }
@@ -399,6 +414,102 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_resolved_change_counts_towards_diffuse_coverage() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let device = &gpu.device;
+        let mut control = Control::new(device).unwrap();
+        let buffer = |n| rays::own_buffer(device, n).unwrap();
+        let texel = |format, data: &[u8]| {
+            let t = texture(device, [1, 1], format).unwrap();
+            let upload = buffer(256);
+            gpu.write_buffer(&upload, 0, data);
+            gpu.copy_rows(&t, &upload, format, [1, 1], 256, true);
+            t
+        };
+        let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let hdr = texel(rgba, &[255; 4]);
+        let depth = texel(DXGI_FORMAT_R32_FLOAT, &1f32.to_le_bytes());
+        let albedo = texel(rgba, &[255; 4]);
+        let spec = texel(rgba, &[0; 4]);
+        let normal = texel(rgba, &[255, 0, 0, 255]);
+        let surface = texel(rgba, &[0, 255, 15, 128]);
+        // Rough receivers leave their mirror RGB free for the screen
+        // samples, even if the primary diffuse ray returned local light.
+        let mirror = texel(FLOAT, &[0x3000u16,0x3000,0x3000,0].map(u16::to_le_bytes).concat());
+        let gate = buffer(32);
+        gpu.write_buffer(&gate, 0, &1u32.to_le_bytes());
+        // One opaque material, followed by one pair of FP16 RGB samples.
+        let first = secondary::MEASURED as u64 + 16;
+        let counts = 256 + 25 * 32 + 160;
+        let data = buffer(first + 16);
+        // SAFETY: both resources remain live through the synchronous runs.
+        let buffers = unsafe { [gate.GetGPUVirtualAddress(), data.GetGPUVirtualAddress()] };
+        let mut camera = [0; 20];
+        camera[..4].copy_from_slice(&[1, 1, 0, 1f32.to_bits()]);
+        camera[16] = 1f32.to_bits();
+        let shader = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_LOCAL_SUN.dxil"));
+        let mut resolve = passes::Pass::new(device, shader, 20, 9, 5).unwrap();
+        let targets = |i: usize| if i == 4 { rr::FORMATS[3] } else { FLOAT };
+        let result: [_; 5] = std::array::from_fn(|i| texture(device, [1, 1], targets(i)).unwrap());
+        // RGB 0.125 -> 0.25 -> 0.5 changes the resolved pixel twice.
+        // RGB 1 -> 2 -> 4 is completely absorbed by the 80% energy cap.
+        for (one, two, last, expected) in [(0x3000u16, 0x3400u16, 0x3800u16, 1), (0x3c00, 0x4000, 0x4400, 0)] {
+            let ray = [last, last, last, 0xc000].map(u16::to_le_bytes).concat();
+            let diffuse = texel(FLOAT, &ray);
+            let reads = [
+                Some((&hdr, rgba)),
+                Some((&depth, DXGI_FORMAT_R32_FLOAT)),
+                Some((&albedo, rgba)),
+                Some((&spec, rgba)),
+                Some((&normal, rgba)),
+                None,
+                Some((&surface, rgba)),
+                Some((&diffuse, FLOAT)),
+                Some((&mirror, FLOAT)),
+            ];
+            let row = [0, 0, one, one, one, two, two, two].map(u16::to_le_bytes).concat();
+            let mut initial = vec![0u8; first as usize + 16];
+            initial[8] = 1;
+            initial[counts] = 1;
+            initial[first as usize..].copy_from_slice(&row);
+            gpu.write_buffer(&data, 0, &initial);
+            let writes: [_; 5] = std::array::from_fn(|i| (&result[i], targets(i)));
+            let check: [_; 5] = std::array::from_fn(|i| (&control.targets[i], targets(i)));
+            let both: [_; 10] = std::array::from_fn(|i| Some(if i < 5 { writes[i] } else { check[i - 5] }));
+            gpu.run(|list| {
+                for &(t, _) in reads.iter().flatten() {
+                    turn(list, t, Is::Home, Is::Read);
+                }
+                for &(t, _) in both.iter().flatten() {
+                    turn(list, t, Is::Home, Is::Written);
+                }
+                resolve.run(device, list, &camera, &reads, &writes, [1, 1]);
+                control.resolve.run_with(device, list, &camera, &reads, &check, &buffers, [2, 1]);
+                rays::barrier(list);
+                for &(t, _) in both.iter().flatten() {
+                    turn(list, t, Is::Written, Is::Read);
+                }
+                control.compare.run_with(device, list, &[0], &both, &[], &buffers, [2, 1]);
+                rays::barrier(list);
+                for &(t, _) in reads.iter().chain(&both).flatten() {
+                    turn(list, t, Is::Read, Is::Home);
+                }
+            });
+            if expected == 1 {
+                let rgb = buffer(256);
+                gpu.copy_rows(&result[0], &rgb, FLOAT, [1, 1], 256, false);
+                // One white pixel + 0.5 local + 0.125 screen. The
+                // receiver still gets the full independent local term.
+                assert_eq!(gpu.read_buffer(&rgb, 0, 6), [0x3e80u16;3].map(u16::to_le_bytes).concat());
+            }
+            let read = gpu.read_buffer(&data, counts as u64, 32);
+            let words: Vec<_> = read.chunks_exact(4).map(|p| u32::from_le_bytes(p.try_into().unwrap())).collect();
+            assert_eq!(words[..7], [1, 1, expected, expected, expected, expected, 0]);
+        }
+        assert!(gpu.complaints().is_empty());
+    }
+
     #[test]
     fn in_place_rebuild_keeps_the_allocation_but_reuse_does_not() {
         let top = |allocation| rays::Built {

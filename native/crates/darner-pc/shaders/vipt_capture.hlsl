@@ -61,7 +61,7 @@ void main(uint id : SV_DispatchThreadID) {
     uint at = MATERIAL_IDS + 16 * id;
     uint4 candidate = capture.Load4(at);
     uint number = candidate.y, slot = candidate.z, offset = candidate.w;
-    if (number != 36 && number != 98) return;
+    if (!baseLayer(number)) return;
     if (!slot || slot >= 606782 || !offset || (offset & 3) || params.z < 4 || offset > params.z - 4) return;
     if ((lists.Load(offset + params.y) & 0x7ffffffu) != slot) return;
     uint index = indices.Load(4 * slot);
@@ -73,7 +73,7 @@ void main(uint id : SV_DispatchThreadID) {
     uint mip = levels - 1;
     width = max(1u, width >> mip);
     height = max(1u, height >> mip);
-    if (max(width,height) > 8) return;
+    if (max(width,height) > 32) return;
     float3 sum = 0;
     [loop] for (uint y = 0; y < height; ++y)
         [loop] for (uint x = 0; x < width; ++x)
@@ -93,10 +93,11 @@ uint4 identify(uint id, bool wide) {
     uint number = head >> 22;
     bool tyre = number == 16 || number == 147;
     uint family = head & 7;
-    if (!tyre && (!wide || family != 0 || (number != 36 && number != 98))) return 0;
+    if (!tyre && (!wide || family != 0 || (!baseLayer(number) && !maskedLayer(number)))) return 0;
     if (family == 3 || (head & (4096 | 2048 | 245760 | 512))) return 0;
     if ((head & 256) && (family == 0 || family == 2) && !(asfloat(source.Load(at + 84)) <= 0)) return 0;
     if (tyre) return uint4(number,0,0,0);
+    if (maskedLayer(number)) return (params.y & 64u) ? uint4(0x40000000u | number,0,0,0) : 0;
     if ((source.Load(at + 60) & 0x7ffffffu) != 0) return 0;
     uint base = source.Load(at + 52) & 0x7ffffffu;
     return uint4(0, number, base, source.Load(at + 64));
@@ -106,11 +107,13 @@ uint4 identify(uint id, bool wide) {
 [numthreads(64,1,1)]
 void main(uint id : SV_DispatchThreadID) {
     if ((params.y & 32u) && id < 512) {
-        capture.Store4(METRICS + 24*id, 0);
-        capture.Store2(METRICS + 24*id + 16, 0);
+        if (id < (MAX_DEPTH - 1) * PATH_BYTES / 16) capture.Store4(PATH + 16*id, 0);
+        capture.Store4(metricRow(id), 0);
+        capture.Store3(metricRow(id) + 16, 0);
     }
     if (!id) {
         capture.Store4(0, uint4(params.zw, params.x, 0));
+        if (params.y & 128u) capture.Store4(SKY_DATA,0);
         [unroll] for (uint k = 16; k < MEASUREMENTS; k += 16) capture.Store4(k, 0);
     }
     if (params.y & 16u) {

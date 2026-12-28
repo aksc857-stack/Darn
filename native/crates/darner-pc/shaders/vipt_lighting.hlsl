@@ -2,9 +2,12 @@
 // Adapted from noasden/VIPT v0.3.4 (4d0d78e00983d2db87663c92fe5574123bb2f235)
 // full_pt/trace.hlsl: hilbert, evenly, cosineSample, intersect1, startOf;
 // full_pt/path.hlsl: place, shown, onward (USE_PICTURE), together.
-// One diffuse bounce and a mirror sample. The optional Experimental variant
-// also evaluates direct sunlight at supported off-screen surfaces.
-#ifdef PROOF_TRACE
+// Experimental. A mirror sample and a bounded diffuse path from
+// supported off-screen hits. One diffuse bounce by default.
+#ifdef FOUR_PROOF
+#define PROOF_TRACE
+#endif
+#if defined(FOUR_TRACE) || defined(PROOF_TRACE)
 #define SECOND_TRACE
 #endif
 #if defined(SECOND_TRACE) || defined(CONTROL)
@@ -155,7 +158,8 @@ void main(uint2 id : SV_DispatchThreadID) {
         float3 v = viewRay(id), p = v*z, eye = -normalize(v);
         float3 n = normalize(nr.xyz + eye * max(0,0.02 - dot(nr.xyz,eye)));
         float3 o = p + n*(0.008 + 0.0014*z) + eye*(0.006 + 0.0012*z);
-        float3 d = cosineSample(n,evenly(id,tick));
+        float2 xi = evenly(id,tick);
+        float3 d = cosineSample(n,xi);
         // cos/pi divided by the sampling PDF is one for the diffuse lobe.
 #ifdef SECOND_TRACE
         diff = secondaryLight(id,o,d);
@@ -165,6 +169,30 @@ void main(uint2 id : SV_DispatchThreadID) {
         float3 r = reflect(-eye,n);
         float distance = intersect(o,r);
         if (nr.w < 0.4) mir = shown(o,r,distance);
+#if defined(FOUR_TRACE) || defined(FOUR_PROOF)
+        else {
+            // The broad diffuse lobe can otherwise project one bright
+            // screen hit across a whole patch. Stratify both dimensions,
+            // keeping the same pixel, footprint and normalization.
+            float3 screen = diff.w < 0 ? 0 : diff.rgb;
+            [loop] for (uint k = 1; k < 4; ++k) {
+                float2 offset = float2(k & 1u,k >> 1) * 0.5;
+                float3 dir = cosineSample(n,frac(xi + offset));
+                screen += shown(o,dir,intersect(o,dir)).rgb;
+            }
+            // Only the original ray estimates off-screen transport.
+            // Here the mirror lobe is inactive. Its unused RGB can hold
+            // the screen estimate without changing the RR distance.
+            if (diff.w < 0) {
+                if (any(screen > 0)) {
+                    mir.rgb = screen * 0.25;
+                    diff.w = -2;
+                }
+            } else {
+                diff.rgb = screen * 0.25;
+            }
+        }
+#endif
         mir.w = distance > 0 ? distance : 65504;
     }
     diffuseRay[id] = diff;
@@ -181,17 +209,28 @@ RWTexture2D<float> hitOut : register(u4);
 
 [numthreads(8,8,1)]
 void main(uint2 id : SV_DispatchThreadID) {
-    if (any(id >= size)) return;
 #ifdef CONTROL
-    // A separate 5x5 resolve of the exact same frame, with only the one
-    // selected off-screen diffuse sample removed. Keep the denominator.
-    [branch] if (!orderOK.Load(0) || any(id >= 5)) return;
-    if (!snapshot.Load(76)) return;
-    uint2 selected = snapshot.Load2(80);
-    uint2 dest = id;
-    id = selected + dest - 2;
-    if (any(id >= size)) return;
+    [branch] if (!orderOK.Load(0)) return;
+    uint2 dest = id, selected = 0;
+    uint row = 0;
+    uint3 terms = 0;
+    if (id.x >= 8) {
+        // Extra groups resolve only the affected pixels. No color or
+        // guide from this comparison is ever used as an input to RR.
+        uint index = (id.x - 8) * 8 + id.y;
+        if (index >= min(MAX_COMPARE,snapshot.Load(COMPARE))) return;
+        row = compareRow(snapshot.Load(8),index);
+        uint4 data = snapshot.Load4(row);
+        id = uint2(data.x & 65535, data.x >> 16);
+        terms = data.yzw;
+    } else {
+        // The first group keeps the selected ray and 24 neighbours.
+        if (any(id >= 5) || !snapshot.Load(76)) return;
+        selected = snapshot.Load2(80);
+        id = selected + dest - 2;
+    }
 #endif
+    if (any(id >= size)) return;
     float4 color = hdr[id], a = albedo[id], s = specular[id], nr = normal[id];
     float dist = flags != 0 ? distanceIn[id] : 65504;
     if (opaque(id,nr.xyz)) {
@@ -214,10 +253,21 @@ void main(uint2 id : SV_DispatchThreadID) {
                 // Screen samples share the edge-aware filter. A secondary
                 // sun ray estimates irradiance at just its own receiver.
                 // Keep it out of the neighbours' screen-space estimate.
-                float3 term = w * (bounced.w < 0 ? 0 : bounced.rgb);
+                float3 term = w * (bounced.w == -2 ? mirrorRay[at].rgb : (bounced.w < 0 ? 0 : bounced.rgb));
                 if (i == 0 && j == 0 && bounced.w < 0) {
 #ifdef CONTROL
-                    if (any(id != selected))
+                    if (!row && all(id == selected)) {
+                        // Depth two compares to one. Longer paths compare to
+                        // the identical first two hits. Quantize once, like the
+                        // real FP16 ray texture, after applying exposure.
+                        uint reached = snapshot.Load(156);
+                        if (reached >= 2) {
+                            float3 prefix = asfloat(snapshot.Load3(144));
+                            if (reached >> 8) prefix = asfloat(snapshot.Load3(PATH + 96));
+                            else if (reached > 2) prefix += asfloat(snapshot.Load3(PATH + 96));
+                            localSun = f16tof32(f32tof16(min(prefix * asfloat(snapshot.Load(204)),65000)));
+                        }
+                    } else
 #endif
                     localSun = bounced.rgb;
                 }
@@ -252,6 +302,16 @@ void main(uint2 id : SV_DispatchThreadID) {
         // Keep stock direct lighting; bound the extra indirect energy in
         // camera space. Reapply the same exposure once, before RR.
 #ifdef CONTROL
+        if (row) {
+            // Include the same screen samples, mirror and energy limiter
+            // as in the actual resolve. Pack in place for the next pass.
+            float3 base = light * preExposure;
+            float3 cap = max(color.rgb,0) * 0.8;
+            float3 one = color.rgb + min(base + a.rgb * firstRGB(terms),cap);
+            float3 two = color.rgb + min(base + a.rgb * secondRGB(terms),cap);
+            snapshot.Store3(row+4,packedRGB(min(one,65000),min(two,65000)));
+            return;
+        }
         // Retain the three terms needed to independently reconstruct the
         // two resolved colors, including the exposure and energy bound.
         if (all(id == selected)) {
@@ -269,6 +329,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         if (all(isfinite(addition))) color.rgb = min(color.rgb + addition,65000);
     }
 #ifdef CONTROL
+    if (row) return;
     id = dest;
 #endif
     colorOut[id] = color;

@@ -5,9 +5,38 @@ struct SurfaceHit {
     uint sceneIndex, instance, instanceId, geometry, primitive, contribution, record;
     float3 geometric, reflectance;
     uint tag;
+#ifdef PROOF_TRACE
+    uint texel;
+#endif
 };
 
 typedef RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> NearQuery;
+
+// Use the current raster's fully shaded material color (never its light).
+// The pixel's opaque point must land on the actual triangle in both plane
+// distance and barycentrics. Reject overlays, disocclusion and silhouettes.
+bool resolvedAlbedo(float3 p, float3 a, float3 u, float3 v, float3 n, out float3 rho, out uint texel) {
+    rho = 0;
+    texel = 0;
+    float z = -dot(back,p);
+    if (!(z > 0.1)) return false;
+    float2 ndc = float2(dot(p,right)*scaleX,dot(p,up)*scaleY)/z - jitter;
+    float2 uv = ndc * float2(0.5,-0.5) + 0.5;
+    if (!all(uv > 0) || !all(uv < 1)) return false;
+    uint2 at = uint2(uv * size);
+    if (any(at >= size)) return false;
+    float3 face = normal[at].xyz;
+    if (!opaque(at,face) || !(dot(face,n) > 0.9)) return false;
+    float3 samplePoint = viewRay(at) * linearDepth(at);
+    float3 diff = samplePoint - a;
+    if (!(abs(dot(diff,n)) < 0.02 && distance(samplePoint,p) < 0.25)) return false;
+    float area = dot(cross(u,v),n);
+    float2 bc = float2(dot(cross(diff,v),n),dot(cross(u,diff),n)) / area;
+    if (!all(bc >= 0) || !(bc.x + bc.y <= 1)) return false;
+    rho = albedo[at].rgb;
+    texel = at.x | (at.y << 16);
+    return all(rho >= 0) && all(rho <= 1) && any(rho > 0);
+}
 
 // Only the nearer of the two intersections can use a material. Check the
 // record first, before accessing the instance and triangle buffers.
@@ -21,10 +50,12 @@ SurfaceHit readSurface(inout NearQuery q, bool second, float3 origin, float3 dir
     h.record = h.contribution + h.geometry;
     if (h.record >= records) return h;
     uint id;
+    bool resolved = false;
     if (mode & 2u) {
         uint4 row = snapshot.Load4(MATERIAL_IDS + h.record*16);
         id = row.x & 1023;
-        if ((row.x & 0x80000000u) && (id == 36 || id == 98)) {
+        resolved = (mode >> 5) && row.x == (0x40000000u | id) && maskedLayer(id);
+        if ((row.x & 0x80000000u) && baseLayer(id)) {
             h.reflectance = asfloat(row.yzw);
             if (!all(isfinite(h.reflectance)) || any(h.reflectance < 0) ||
                 any(h.reflectance > 1) || !any(h.reflectance > 0)) return h;
@@ -37,8 +68,8 @@ SurfaceHit readSurface(inout NearQuery q, bool second, float3 origin, float3 dir
     // full_pt/colour.hlsli::painted has a separate constant response
     // for tyres. No other material can borrow it.
     if (id == 16 || id == 147) h.reflectance = 0.05;
-    else if (!h.tag) return h;
-    material = id;
+    else if (!h.tag && !resolved) return h;
+    if (!resolved) material = id;
     h.instance = q.CommittedInstanceIndex();
     h.primitive = q.CommittedPrimitiveIndex();
 #ifdef PROOF_TRACE
@@ -66,6 +97,17 @@ SurfaceHit readSurface(inout NearQuery q, bool second, float3 origin, float3 dir
     // Reject a moved/reused geometry even if the numeric indices still fit.
     if (!(len>1e-12 && isfinite(len) && distance(p,origin+direction*h.distance)<0.02)) return h;
     h.geometric = (dot(n,direction) > 0 ? -n : n) / len;
+    if (resolved) {
+        uint texel;
+        if (resolvedAlbedo(p,mul(world,float4(a,1)),mul((float3x3)world,b-a),
+            mul((float3x3)world,c-a),h.geometric,h.reflectance,texel)) {
+            material = id;
+            h.tag = 0x40000000u | id;
+#ifdef PROOF_TRACE
+            h.texel = texel;
+#endif
+        }
+    }
     return h;
 }
 
@@ -82,17 +124,28 @@ bool occluded(float3 origin, float3 direction) {
     return query.CommittedStatus() != COMMITTED_NOTHING;
 }
 
-float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
+// Match the exact same nearest surface for both diffuse segments.
+// Defer geometry and material reads until the screen test on the first.
+bool closest(inout NearQuery a, inout NearQuery b, float3 o, float3 d, out bool second) {
     RayDesc ray = {o, 0.003, d, 250};
-    NearQuery a, b;
     b.TraceRayInline(scene1, RAY_FLAG_NONE, 218u, ray);
     while (b.Proceed()) {}
-    bool second = b.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    second = b.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
     if (second) ray.TMax = b.CommittedRayT();
     a.TraceRayInline(scene, RAY_FLAG_NONE, 218u, ray);
     while (a.Proceed()) {}
     if (a.CommittedStatus() == COMMITTED_TRIANGLE_HIT) second = false;
-    else if (!second) return 0;
+    else if (!second) return false;
+    return true;
+}
+
+#include "vipt_sky.hlsli"
+#include "vipt_bounce.hlsli"
+
+float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
+    NearQuery a, b;
+    bool second;
+    if (!closest(a,b,o,d,second)) return 0;
     float t = second ? b.CommittedRayT() : a.CommittedRayT();
     if (t <= 0.03) return 0;
     float3 p = o + t*d;
@@ -115,39 +168,72 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
     else hit = readSurface(a,false,o,d,material);
     if (!material) return 0;
 #ifdef PROOF_TRACE
-    uint bin = METRICS + material * 24;
+    uint bin = metricRow(material);
     snapshot.InterlockedAdd(bin,1,previous);
     if (any(hit.geometric != 0)) snapshot.InterlockedAdd(bin+4,1,previous);
     snapshot.InterlockedAdd(56,1,previous);
 #endif
+    if (!any(hit.geometric != 0)) return 0;
     float3 l = asfloat(snapshot.Load3(16));
+    float3 energy = asfloat(snapshot.Load3(32));
     float cosine = dot(hit.geometric,l);
-    if (!(cosine > 0)) return 0;
+    bool direct = false;
+    if (cosine > 0) {
 #ifdef PROOF_TRACE
-    snapshot.InterlockedAdd(bin+8,1,previous);
-    snapshot.InterlockedAdd(60,1,previous);
+        snapshot.InterlockedAdd(bin+8,1,previous);
+        snapshot.InterlockedAdd(60,1,previous);
 #endif
-    if (occluded(p + 0.012 * hit.geometric, l)) return 0;
-
+        direct = !occluded(p + 0.012 * hit.geometric, l);
+    }
     float3 reflectance = hit.reflectance;
-    float3 outgoing = reflectance * asfloat(snapshot.Load3(32)) * (cosine / 3.14159265);
-    float3 exposed = outgoing * pair.y;
+    float3 outgoing = direct ? reflectance * energy * (cosine / 3.14159265) : 0;
+    // Bit 0 controls, bit 1 opaque, bits 2..4 extra hits, bits 5..6 GI stage.
+    uint steps = (mode & 2u) ? ((mode >> 2) & 7u) : 0;
+    Continuation path = (Continuation)0;
+    path.radiance = outgoing;
+    [branch] if (steps)
+        path = continueDiffuse(pixel,p,hit,material,l,energy,outgoing,steps,false);
+    float3 exposed = path.radiance * pair.y;
     if (!all(isfinite(exposed)) || !any(exposed > 0)) return 0;
 #ifdef PROOF_TRACE
     {
-        snapshot.InterlockedAdd(bin+12,1,previous);
-        snapshot.InterlockedAdd(bin+16+4*hit.sceneIndex,1,previous);
-        snapshot.InterlockedAdd(64,1,previous);
-        // Prefer a hit in front of the camera but outside the frustum, with
-        // a complete 5x5 resolve neighbourhood for the control measurement.
-        // In the extended diagnostic rotate between both base textures
-        // and the independent tyre control. The rendered path is identical.
+        if (direct) {
+            snapshot.InterlockedAdd(bin+12,1,previous);
+            snapshot.InterlockedAdd(bin+16+4*hit.sceneIndex,1,previous);
+            snapshot.InterlockedAdd(64,1,previous);
+        }
+        // Compare the same camera sample at depth one, two and the
+        // requested depth. A shadow at hit two may still have lit hits later.
+        bool gi = (mode >> 5) != 0;
+        float3 one = gi ? path.baseline : outgoing;
+        float3 two = gi ? path.baseline : path.twoHits;
+        if (steps > 1 && any(path.radiance > one)) {
+            snapshot.InterlockedAdd(COMPARE,1,previous);
+            if (previous < MAX_COMPARE) {
+                uint xy = pixel.x | (pixel.y << 16);
+                uint3 terms = packedRGB(min(one * pair.y,65000),min(two * pair.y,65000));
+                snapshot.Store4(compareRow(records,previous),uint4(xy,terms));
+            }
+        }
         uint pick = (tick / 240) % 3;
-        bool selectHit = !(mode & 2u) || (pick == 0 ? material == 98 :
-                         pick == 1 ? material == 36 : hit.tag == 0);
-        if (selectHit && z > 0.1 && all(pixel >= 2) && all(pixel+2 < size)) {
+        bool selectHit = steps ? path.selectHit : (!(mode & 2u) ||
+            (pick == 0 ? material == 98 : pick == 1 ? material == 36 : hit.tag == 0));
+        bool projected = z > 0.1 || (steps && z < 0);
+        if (selectHit && projected && all(pixel >= 2) && all(pixel+2 < size)) {
             snapshot.InterlockedCompareExchange(76,0,1,previous);
             if (!previous) {
+                if (steps) {
+                    Continuation saved = continueDiffuse(pixel,p,hit,material,l,energy,outgoing,steps,true);
+                    // The reported terms must match the path that was actually used.
+                    if (saved.reached == path.reached && all(asuint(saved.radiance) == asuint(path.radiance)))
+                    {
+                        snapshot.Store(156,saved.reached | ((mode >> 5) << 8));
+                        if (gi) {
+                            snapshot.Store4(PATH+96,uint4(asuint(path.baseline),direct));
+                            snapshot.Store4(PATH+112,uint4(asuint(path.radiance),mode >> 5));
+                        }
+                    }
+                }
                 snapshot.Store(12,asuint(preExposure));
                 snapshot.Store4(80,uint4(pixel,material,hit.sceneIndex));
                 snapshot.Store4(96,uint4(hit.instance,hit.geometry,hit.primitive,hit.record));

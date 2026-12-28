@@ -10,9 +10,15 @@ publish.workspace = true
 [features]
 # Local diagnostic only. At runtime also requires DARNER_VIPT_PROBE=1.
 vipt-probe = []
-# Experimental one-bounce lighting. Requires RR and DARNER_VIPT=1.
+# Experimental lighting. Requires RR and DARNER_VIPT=1. One bounce by default.
 # DARNER_VIPT_SECONDARY=1 adds off-screen tyres. With both enabled,
-# DARNER_VIPT_OPAQUE=1 also samples the base textures of materials 36 and 98.
+# DARNER_VIPT_OPAQUE=1 samples verified opaque base textures.
+# With all three enabled, DARNER_VIPT_BOUNCES=1..8 caps the diffuse
+# path including the first hit. Unset or invalid values select one.
+# DARNER_VIPT_GI=materials uses matched raster albedo on later hits.
+# GI=sky additionally lights verified continuation misses.
+# DARNER_VIPT_SAMPLES=4 opts into four stratified screen samples on rough
+# receivers in secondary mode. The normal shader uses one.
 vipt = ["vipt-probe"]
 # The bench kit drives the program from outside (src/bench_remote): never in one for players.
 bench-remote = ["darner-input/bench-remote"]

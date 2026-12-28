@@ -269,3 +269,276 @@ fn rays_hit_what_was_described() {
     s.d.rec.segment();
     s.d.quiet();
 }
+
+// Real DXR, one receiver and two different near structures. With the
+// camera looking down -X the first diffuse sample (+X at tick zero)
+// hits the small plane at x=2 behind the camera. The continuation hits
+// the second plane at x=-2 outside the image. Only the latter sees +X.
+#[cfg(feature = "vipt")]
+#[test]
+fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
+    use crate::render::{
+        passes::{self, Is, turn},
+        rays,
+    };
+    let Some(mut s) = Scene::new() else { return };
+    let shape = |x: f32, y: f32, z: f32| {
+        let a = [x, y - 1.0, z - 1.0];
+        let b = [x, y + 1.0, z - 1.0];
+        let c = [x, y, z + 1.0];
+        [a, b, c, a, c, b]
+    };
+    let first = shape(2.0, 0.0, 0.0);
+    let next = shape(-2.0, 3.6, -1.8);
+    let wall = shape(3.0, 3.6, -1.8);
+    let mut scene = |i: u64, mesh: &[[f32; 3]], contribution: u32| {
+        let at = HIGH + 0x100 + 512 * i;
+        let instance = INSTANCES + 256 * i;
+        s.d.write(at, &mesh.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+        // Each two-sided triangle has a separate material record.
+        let shapes: Vec<_> = (0..mesh.len() / 6)
+            .map(|n| s.geometry([0, 6], [0, 6], 0, 0, at + n as u64 * 72, 12))
+            .collect();
+        let (bottom, location) = s.record(4, &shapes, 0);
+        let mut words = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.].map(f32::to_bits).to_vec();
+        words.extend([0xff00_0000 | (5 + i as u32), contribution, location as u32, (location >> 32) as u32]);
+        s.d.write(instance, &words);
+        let (record, top) = s.record_of(Inputs::new(TOP, 8, 1, instance), 0);
+        // SAFETY: disjoint synthetic triangle and instance records in the test arena.
+        unsafe {
+            s.d.rec.build(&[bottom], &[location], &[]);
+            s.d.rec.build(&[record], &[top], &[]);
+        }
+        s.d.rec.end();
+        top
+    };
+    let a = scene(0, &first, 0);
+    // Record 1 is absent. The two known surfaces use records 0 and 2.
+    let b = scene(1, &next, 2);
+    let blocked = scene(2, &[next, wall].concat(), 2);
+    let unsupported = scene(3, &[first, shape(0., 1.8, -0.9)].concat(), 0);
+    let tilted = scene(4, &next.map(|[x, y, z]| [x + (y - 3.6), y, z]), 2);
+    // At pixel 0, tick 0 the independent cosine directions intersect
+    // these small patches in order. Alternate between x=2 and x=-2.
+    // Only the horizontal end cap has a nonzero cosine with the sun.
+    let cap = |x: f32, y, z| shape(z, y, x).map(|[z, y, x]| [x, y, z]);
+    let right = scene(
+        5,
+        &[first, shape(2., -2.078, 5.735), shape(2., 4.525, 1.599), shape(2., 10.630, 4.692)].concat(),
+        3,
+    );
+    let left = scene(
+        6,
+        &[next, shape(-2., -3.178, 1.274), shape(-2., 9.883, 0.695), cap(-2., 3.757, -0.187)].concat(),
+        7,
+    );
+    let tiny = scene(8, &shape(0.04, 0., 0.).map(|[x, y, z]| [x, y * 0.015, z * 0.015]), 0);
+    let aligned = scene(9, &shape(-0.12, 0., 0.), 2);
+    let behind = scene(10, &shape(-0.2, 0., 0.), 2);
+    let third = scene(7, &[first, cap(2., -2.078, 5.735)].concat(), 3);
+    let gpu = &s.d.gpu;
+    let device = &gpu.device;
+    let r = &s.d.r.rays;
+    let texture = |format| passes::texture(device, [1, 1], format).unwrap();
+    let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let pixel = |format, data: &[u8]| {
+        let tex = texture(format);
+        let upload = rays::own_buffer(device, 256).unwrap();
+        gpu.write_buffer(&upload, 0, data);
+        gpu.copy_rows(&tex, &upload, format, [1, 1], 256, true);
+        tex
+    };
+    let depth = pixel(DXGI_FORMAT_R32_FLOAT, &1f32.to_le_bytes());
+    let normal = pixel(rgba, &[255, 0, 0, 255]);
+    let face = pixel(rgba, &[0, 255, 15, 128]);
+    let tint = pixel(rgba, &[64, 128, 255, 255]);
+    let reads = [
+        None,
+        Some((&depth, DXGI_FORMAT_R32_FLOAT)),
+        Some((&tint, rgba)),
+        None,
+        Some((&normal, rgba)),
+        None,
+        Some((&face, rgba)),
+    ];
+    let full = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    let diffuse = texture(full);
+    let mirror = texture(full);
+    let writes = [(&diffuse, full), (&mirror, full)];
+    let code = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SECOND_TRACE.dxil"));
+    let mut pass = passes::Pass::with_buffers(device, code, 24, 7, 2, [3, 2]).unwrap();
+    let start = secondary::MEASURED / 4;
+    let mut header = vec![0u32; start + 11 * 4];
+    let snapshot = rays::own_buffer(device, header.len() as u64 * 4).unwrap();
+    let gate = rays::own_buffer(device, 32).unwrap();
+    let mut trace = |[left, right]: [u64; 2], mode: u32, tag: u32, valid: u32, frame: u32, light: [f32; 3]| {
+        let place = |top| r.beside(top).unwrap() as u32;
+        gpu.write_buffer(&gate, 0, &words(&[valid, 42, 43, 0, place(left), place(right), 1, 1]));
+        header[0] = frame;
+        header[2] = 11;
+        header[4..7].copy_from_slice(&light.map(f32::to_bits));
+        header[7] = 1;
+        header[8..11].copy_from_slice(&[8., 16., 4.].map(|v| (std::f32::consts::PI * v).to_bits()));
+        header[50..52].copy_from_slice(&[4., 0.25].map(f32::to_bits));
+        header[start] = 0x80010400 | 98;
+        header[start + 1..start + 4].copy_from_slice(&[0.25, 0.5, 0.125].map(f32::to_bits));
+        header[start + 8] = tag;
+        header[start + 9..start + 12].copy_from_slice(&[0.5, 0.25, 1.].map(f32::to_bits));
+        for row in header[start + 12..].chunks_exact_mut(4) {
+            row[0] = 0x80010400 | 325;
+            row[1..].fill(0.5f32.to_bits());
+        }
+        gpu.write_buffer(&snapshot, 0, &words(&header));
+        let mut constants = [0u32; 24];
+        constants[..4].copy_from_slice(&[1, 1, 0, 3f32.to_bits()]);
+        for i in [5, 7, 10, 11, 12, 16] {
+            constants[i] = 1f32.to_bits();
+        }
+        if left == tiny {
+            constants[16] = 0.12f32.to_bits();
+            constants[7] = 0.5f32.to_bits();
+        }
+        constants[20..].copy_from_slice(&[11, r.pool_end(), 0, mode]);
+        // SAFETY: the desk owns both TLAS and the pool through completion.
+        let buffers = unsafe { [left, right, gate.GetGPUVirtualAddress(), snapshot.GetGPUVirtualAddress(), r.pool()] };
+        gpu.run(|list| {
+            for &(t, _) in reads.iter().flatten() {
+                turn(list, t, Is::Home, Is::Read)
+            }
+            for &(t, _) in &writes {
+                turn(list, t, Is::Home, Is::Written)
+            }
+            pass.run_with(device, list, &constants, &reads, &writes, &buffers, [1, 1]);
+            for &(t, _) in &writes {
+                turn(list, t, Is::Written, Is::Home)
+            }
+            for &(t, _) in reads.iter().flatten() {
+                turn(list, t, Is::Read, Is::Home)
+            }
+        });
+        let result = rays::own_buffer(device, 256).unwrap();
+        gpu.copy_rows(&diffuse, &result, full, [1, 1], 256, false);
+        let bytes = gpu.read_buffer(&result, 0, 16);
+        std::array::from_fn::<_, 4, _>(|i| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()))
+    };
+    let tag = 0x80010400 | 36;
+    let sun = [1., 0., 0.];
+    let other_way = [-1., 0., 0.];
+    assert_eq!(trace([a, b], 2, tag, 1, 0, sun), [0.; 4]);
+    let lit = trace([a, b], 6, tag, 1, 0, sun);
+    eprintln!("VIPT diffuse after second intersection {lit:?}");
+    assert!(lit.into_iter().zip([0.25, 0.5, 0.125, -1.]).all(|(x, y)| (x - y).abs() < 0.00001));
+    assert_eq!(trace([b, a], 6, tag, 1, 0, sun), lit);
+    assert_eq!(trace([a, blocked], 6, tag, 1, 0, sun), [0.; 4]);
+    assert_eq!(trace([a, b], 6, 0, 1, 0, sun), [0.; 4]);
+    assert_eq!(trace([a, b], 6, tag, 0, 0, sun), [0.; 4]);
+    assert_eq!(trace([a, b], 6, tag, 1, 1, sun), [0.; 4]);
+    let direct = trace([a, b], 2, tag, 1, 0, other_way);
+    assert!(direct[0] > 0.);
+    assert_eq!(trace([a, b], 6, tag, 1, 0, other_way), direct);
+    // An unsupported, nearer triangle blocks the continuation, even
+    // when the other TLAS has a valid hit. Keep the first sun intact.
+    for pair in [[unsupported, b], [b, unsupported]] {
+        assert_eq!(trace(pair, 6, tag, 1, 0, sun), [0.; 4]);
+        assert_eq!(trace(pair, 6, tag, 1, 0, other_way), direct);
+    }
+    // With normals (-1,0,0) and (1,-1,0)/sqrt(2) both terms are lit.
+    // The second adds only its own radiance multiplied by the first
+    // reflectance, with the same exposure of 1/4 as the direct term.
+    let oblique = [-0.6, -0.8, 0.];
+    let one = trace([a, tilted], 2, tag, 1, 0, oblique);
+    let both = trace([a, tilted], 6, tag, 1, 0, oblique);
+    eprintln!("VIPT direct {one:?} plus continuation {both:?}");
+    for (i, expected) in [0.3, 1.2, 0.075].into_iter().enumerate() {
+        assert!((one[i] - expected).abs() < 1e-5);
+        assert!((both[i] - one[i] - lit[i] * 0.2 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+    }
+    assert_eq!(trace([a, tilted], 6, 0, 1, 0, oblique), one);
+
+    let down = [0., 0., -1.];
+    assert_eq!(trace([third, b], 6, tag, 1, 0, down), [0.; 4]);
+    let three = trace([third, b], 10, tag, 1, 0, down);
+    eprintln!("VIPT diffuse after third intersection {three:?}");
+    assert!(three.into_iter().zip([0.25, 0.25, 0.25, -1.]).all(|(x, y)| (x - y).abs() < 1e-5));
+    let up = [0., 0., 1.];
+    for depth in 1..8 {
+        assert_eq!(trace([left, right], 2 | ((depth - 1) << 2), tag, 1, 0, up), [0.; 4]);
+    }
+    let full_path = trace([left, right], 30, tag, 1, 0, up);
+    eprintln!("VIPT diffuse after eighth intersection {full_path:?}");
+    for (i, sun) in [8., 16., 4.].into_iter().enumerate() {
+        assert!((full_path[i] - sun * 0.25 * 0.5f32.powi(8)).abs() < 1e-6);
+    }
+    assert_eq!(full_path[3], -1.);
+
+    // The projected second hit is inside a different primitive at the
+    // guide depth. No HDR texture is bound. Only reflectance can enter.
+    assert_eq!(trace([tiny, aligned], 38, tag, 1, 0, sun), lit);
+    let masked = 0x40000000 | 77;
+    assert_eq!(trace([tiny, aligned], 6, masked, 1, 0, sun), [0.; 4]);
+    assert_eq!(trace([tiny, behind], 38, masked, 1, 0, sun), [0.; 4]);
+    let colored = trace([tiny, aligned], 38, masked, 1, 0, sun);
+    eprintln!("VIPT masked albedo {colored:?}");
+    assert!(
+        colored
+            .into_iter()
+            .zip([32. / 255., 256. / 255., 0.125, -1.])
+            .all(|(x, y)| (x - y).abs() < 1e-5)
+    );
+    // Exercise the production sky miss with known clear samples and a
+    // real blocker in either TLAS. No shader needs any title assets.
+    let shader = concat!(
+        r#"
+        #define SECOND_TRACE
+        RaytracingAccelerationStructure scene:register(t0,space1);
+        RaytracingAccelerationStructure scene1:register(t1,space1);
+        RWByteAddressBuffer snapshot:register(u0,space1);
+        Texture2D<float4> surface:register(t0), normal:register(t1);
+        Texture2D<float> depth:register(t2);
+        static const uint SKY_DATA=32;
+        cbuffer Camera:register(b0) { uint tick; };
+        static const uint highTick=0;
+        static const float3 right=float3(0,1,0), up=float3(0,0,1), back=float3(-1,0,0);
+        static const float scaleX=1,scaleY=1;
+        static const uint2 size=3;
+        static const float2 jitter=0;
+        "#,
+        include_str!("../../shaders/vipt_sky.hlsli"),
+        r#"
+        [numthreads(1,1,1)] void main(){
+            float3 sky=viptSkyMiss(0,normalize(float3(1,0,0.01)));
+            snapshot.Store3(0,asuint(sky));
+        }"#,
+    );
+    let code = compiled("cs_6_6", shader).unwrap();
+    let mut sky = passes::Pass::with_buffers(device, &code, 1, 3, 0, [2, 1]).unwrap();
+    let pixels = passes::texture(device, [3, 3], rgba).unwrap();
+    let upload = rays::own_buffer(device, 768).unwrap();
+    let buffer = rays::own_buffer(device, 32 + 16400).unwrap();
+    let mut rgb = vec![0u32; 12];
+    rgb[8..12].copy_from_slice(&[1, 7, 0, 0]);
+    for _ in 0..1024 {
+        rgb.extend([1., 2., 3., 0.].map(f32::to_bits));
+    }
+    let mut sample = |left, right, frame, blocked: u8| {
+        gpu.write_buffer(&buffer, 0, &words(&rgb));
+        gpu.write_buffer(&upload, 0, &[blocked; 768]);
+        gpu.copy_rows(&pixels, &upload, rgba, [3, 3], 256, true);
+        // SAFETY: private textures, read-only acceleration structures and
+        // a UAV owned by this test through completion.
+        let binds = unsafe { [left, right, buffer.GetGPUVirtualAddress()] };
+        gpu.run(|list| {
+            turn(list, &pixels, Is::Home, Is::Read);
+            sky.run_with(device, list, &[frame], &[Some((&pixels, rgba)); 3], &[], &binds, [1, 1]);
+            rays::barrier(list);
+            turn(list, &pixels, Is::Read, Is::Home);
+        });
+        gpu.read_buffer(&buffer, 0, 12)
+    };
+    assert_eq!(sample(b, aligned, 7, 0), words(&[1., 2., 3.].map(f32::to_bits)));
+    assert_eq!(sample(b, aligned, 6, 0), [0; 12]);
+    assert_eq!(sample(b, aligned, 7, 255), [0; 12]);
+    assert_eq!(sample(a, b, 7, 0), [0; 12]);
+    assert_eq!(sample(b, a, 7, 0), [0; 12]);
+    s.d.quiet();
+}
