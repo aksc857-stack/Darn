@@ -295,8 +295,11 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
         let at = HIGH + 0x100 + 512 * i;
         let instance = INSTANCES + 256 * i;
         s.d.write(at, &mesh.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
-        let geometry = s.geometry([0, 6], [0, mesh.len() as u32], 0, 0, at, 12);
-        let (bottom, location) = s.record(4, &[geometry], 0);
+        // Each two-sided triangle has a separate material record.
+        let shapes: Vec<_> = (0..mesh.len() / 6)
+            .map(|n| s.geometry([0, 6], [0, 6], 0, 0, at + n as u64 * 72, 12))
+            .collect();
+        let (bottom, location) = s.record(4, &shapes, 0);
         let mut words = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.].map(f32::to_bits).to_vec();
         words.extend([0xff00_0000 | (5 + i as u32), contribution, location as u32, (location >> 32) as u32]);
         s.d.write(instance, &words);
@@ -310,8 +313,11 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
         top
     };
     let a = scene(0, &first, 0);
-    let b = scene(1, &next, 1);
-    let blocked = scene(2, &[next, wall].concat(), 1);
+    // Record 1 is absent. The two known surfaces use records 0 and 2.
+    let b = scene(1, &next, 2);
+    let blocked = scene(2, &[next, wall].concat(), 2);
+    let unsupported = scene(3, &[first, shape(0., 1.8, -0.9)].concat(), 0);
+    let tilted = scene(4, &next.map(|[x, y, z]| [x + (y - 3.6), y, z]), 2);
     let gpu = &s.d.gpu;
     let device = &gpu.device;
     let r = &s.d.r.rays;
@@ -343,31 +349,31 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     let code = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SECOND_TRACE.dxil"));
     let mut pass = passes::Pass::with_buffers(device, code, 24, 7, 2, [3, 2]).unwrap();
     let start = secondary::MEASURED / 4;
-    let mut header = vec![0u32; start + 8];
+    let mut header = vec![0u32; start + 12];
     let snapshot = rays::own_buffer(device, header.len() as u64 * 4).unwrap();
     let gate = rays::own_buffer(device, 32).unwrap();
-    let mut trace = |second: u64, mode: u32, tag: u32, valid: u32, frame: u32, light: f32| {
+    let mut trace = |[left, right]: [u64; 2], mode: u32, tag: u32, valid: u32, frame: u32, light: [f32; 3]| {
         let place = |top| r.beside(top).unwrap() as u32;
-        gpu.write_buffer(&gate, 0, &words(&[valid, 42, 43, 0, place(a), place(second), 1, 1]));
+        gpu.write_buffer(&gate, 0, &words(&[valid, 42, 43, 0, place(left), place(right), 1, 1]));
         header[0] = frame;
-        header[2] = 2;
-        header[4] = light.to_bits();
+        header[2] = 3;
+        header[4..7].copy_from_slice(&light.map(f32::to_bits));
         header[7] = 1;
         header[8..11].copy_from_slice(&[8., 16., 4.].map(|v| (std::f32::consts::PI * v).to_bits()));
         header[50..52].copy_from_slice(&[4., 0.25].map(f32::to_bits));
         header[start] = 0x80010400 | 98;
         header[start + 1..start + 4].copy_from_slice(&[0.25, 0.5, 0.125].map(f32::to_bits));
-        header[start + 4] = tag;
-        header[start + 5..start + 8].copy_from_slice(&[0.5, 0.25, 1.].map(f32::to_bits));
+        header[start + 8] = tag;
+        header[start + 9..start + 12].copy_from_slice(&[0.5, 0.25, 1.].map(f32::to_bits));
         gpu.write_buffer(&snapshot, 0, &words(&header));
         let mut constants = [0u32; 24];
         constants[..4].copy_from_slice(&[1, 1, 0, 3f32.to_bits()]);
         for i in [5, 7, 10, 11, 12, 16] {
             constants[i] = 1f32.to_bits();
         }
-        constants[20..].copy_from_slice(&[2, r.pool_end(), 0, mode]);
+        constants[20..].copy_from_slice(&[3, r.pool_end(), 0, mode]);
         // SAFETY: the desk owns both TLAS and the pool through completion.
-        let buffers = unsafe { [a, second, gate.GetGPUVirtualAddress(), snapshot.GetGPUVirtualAddress(), r.pool()] };
+        let buffers = unsafe { [left, right, gate.GetGPUVirtualAddress(), snapshot.GetGPUVirtualAddress(), r.pool()] };
         gpu.run(|list| {
             for &(t, _) in reads.iter().flatten() {
                 turn(list, t, Is::Home, Is::Read)
@@ -389,16 +395,37 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
         std::array::from_fn::<_, 4, _>(|i| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()))
     };
     let tag = 0x80010400 | 36;
-    assert_eq!(trace(b, 2, tag, 1, 0, 1.), [0.; 4]);
-    let lit = trace(b, 6, tag, 1, 0, 1.);
+    let sun = [1., 0., 0.];
+    let other_way = [-1., 0., 0.];
+    assert_eq!(trace([a, b], 2, tag, 1, 0, sun), [0.; 4]);
+    let lit = trace([a, b], 6, tag, 1, 0, sun);
     eprintln!("VIPT diffuse after second intersection {lit:?}");
     assert!(lit.into_iter().zip([0.25, 0.5, 0.125, -1.]).all(|(x, y)| (x - y).abs() < 0.00001));
-    assert_eq!(trace(blocked, 6, tag, 1, 0, 1.), [0.; 4]);
-    assert_eq!(trace(b, 6, 0, 1, 0, 1.), [0.; 4]);
-    assert_eq!(trace(b, 6, tag, 0, 0, 1.), [0.; 4]);
-    assert_eq!(trace(b, 6, tag, 1, 1, 1.), [0.; 4]);
-    let direct = trace(b, 2, tag, 1, 0, -1.);
+    assert_eq!(trace([b, a], 6, tag, 1, 0, sun), lit);
+    assert_eq!(trace([a, blocked], 6, tag, 1, 0, sun), [0.; 4]);
+    assert_eq!(trace([a, b], 6, 0, 1, 0, sun), [0.; 4]);
+    assert_eq!(trace([a, b], 6, tag, 0, 0, sun), [0.; 4]);
+    assert_eq!(trace([a, b], 6, tag, 1, 1, sun), [0.; 4]);
+    let direct = trace([a, b], 2, tag, 1, 0, other_way);
     assert!(direct[0] > 0.);
-    assert_eq!(trace(b, 6, tag, 1, 0, -1.), direct);
+    assert_eq!(trace([a, b], 6, tag, 1, 0, other_way), direct);
+    // An unsupported, nearer triangle blocks the continuation, even
+    // when the other TLAS has a valid hit. Keep the first sun intact.
+    for pair in [[unsupported, b], [b, unsupported]] {
+        assert_eq!(trace(pair, 6, tag, 1, 0, sun), [0.; 4]);
+        assert_eq!(trace(pair, 6, tag, 1, 0, other_way), direct);
+    }
+    // With normals (-1,0,0) and (1,-1,0)/sqrt(2) both terms are lit.
+    // The second adds only its own radiance multiplied by the first
+    // reflectance, with the same exposure of 1/4 as the direct term.
+    let oblique = [-0.6, -0.8, 0.];
+    let one = trace([a, tilted], 2, tag, 1, 0, oblique);
+    let both = trace([a, tilted], 6, tag, 1, 0, oblique);
+    eprintln!("VIPT direct {one:?} plus continuation {both:?}");
+    for (i, expected) in [0.3, 1.2, 0.075].into_iter().enumerate() {
+        assert!((one[i] - expected).abs() < 1e-5);
+        assert!((both[i] - one[i] - lit[i] * 0.2 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+    }
+    assert_eq!(trace([a, tilted], 6, 0, 1, 0, oblique), one);
     s.d.quiet();
 }
