@@ -110,6 +110,7 @@ mod counted;
 pub mod handed;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
+mod lens;
 mod lower;
 mod made;
 mod meshexact;
@@ -130,6 +131,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use postfx::{Strips, postfx_asked, postfx_key, postfx_strip_flags, postfx_strips_for, with_postfx_strips};
 pub use sampler::StaticSampler;
+pub use lens::has_wide_lens;
 pub use thirds::has_thirds;
 pub use lower::{with_agreed_branches, with_fenced_lds, with_first_bits_of_nothing, with_idle_lds_reads, with_own_turns, with_rooted, with_samplers_as_described, with_samplers_for_rays, with_tables, SAMPLERS_AS_DESCRIBED_FROM, SAMPLERS_FOR_RAYS_FROM, with_typed_counts, with_unknown_rows,
     host_amd, host_float_bits, host_nvidia, host_ray_queries, host_uses_wave32, set_host_amd, set_host_max_wave,
@@ -903,6 +905,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     // The PostFX effects F1 leaves out, as this thread is asked ([`with_postfx_strips`]).
     postfx::apply(&mut native);
     tile_balance::apply(&c, &mut native);
+    lens::apply(&c, &mut native);
     let p = crate::spill::build(&native)?;
     lower::with_exact_thirds(thirds::place(&c), || translated(&c, &native, &p))
 }
