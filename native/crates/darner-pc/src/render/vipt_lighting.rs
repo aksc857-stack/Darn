@@ -13,6 +13,17 @@ const RESOLVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_RESOLVE.dx
 const FLOAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const SLOTS: usize = 4;
 
+// Keep the low-cost shader as a separate PSO. A runtime branch inside
+// the four-sample kernel would still change the one-sample register cost.
+fn four_samples() -> bool {
+    static FOUR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FOUR.get_or_init(|| {
+        let on = std::env::var_os("DARNER_VIPT_SAMPLES").as_deref() == Some(std::ffi::OsStr::new("4"));
+        tracing::info!("VIPT diffuse screen samples on rough surfaces: {}", if on { 4 } else { 1 });
+        on
+    })
+}
+
 pub(super) fn requested() -> bool {
     std::env::var_os("DARNER_VIPT").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
@@ -254,7 +265,8 @@ impl Slot {
         const LOCAL_SUN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_LOCAL_SUN.dxil"));
         let trace = if secondary {
             const HIT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SECOND_TRACE.dxil"));
-            passes::Pass::with_buffers(device, HIT, 24, 7, 2, [3, 2])?
+            const FOUR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_FOUR_TRACE.dxil"));
+            passes::Pass::with_buffers(device, if four_samples() { FOUR } else { HIT }, 24, 7, 2, [3, 2])?
         } else {
             passes::Pass::with_buffers(device, TRACE, 20, 7, 2, [2, 0])?
         };
@@ -358,11 +370,12 @@ struct Control {
 impl Control {
     fn new(device: &ID3D12Device) -> Result<Self, String> {
         const MEASURE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_PROOF_TRACE.dxil"));
+        const FOUR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_FOUR_PROOF.dxil"));
         const CONTROL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_CONTROL.dxil"));
         const CHECK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_WITNESS.dxil"));
         let rgba = || texture(device, [5, 5], FLOAT);
         Ok(Self {
-            trace: passes::Pass::with_buffers(device, MEASURE, 24, 7, 2, [3, 2])?,
+            trace: passes::Pass::with_buffers(device, if four_samples() { FOUR } else { MEASURE }, 24, 7, 2, [3, 2])?,
             resolve: passes::Pass::with_buffers(device, CONTROL, 20, 9, 5, [1, 1])?,
             compare: passes::Pass::with_buffers(device, CHECK, 1, 10, 0, [1, 1])?,
             targets: [rgba()?, rgba()?, rgba()?, rgba()?, texture(device, [5, 5], rr::FORMATS[3])?],

@@ -4,7 +4,10 @@
 // full_pt/path.hlsl: place, shown, onward (USE_PICTURE), together.
 // Experimental. A mirror sample and a bounded diffuse path from
 // supported off-screen hits. One diffuse bounce by default.
-#ifdef PROOF_TRACE
+#ifdef FOUR_PROOF
+#define PROOF_TRACE
+#endif
+#if defined(FOUR_TRACE) || defined(PROOF_TRACE)
 #define SECOND_TRACE
 #endif
 #if defined(SECOND_TRACE) || defined(CONTROL)
@@ -166,7 +169,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         float3 r = reflect(-eye,n);
         float distance = intersect(o,r);
         if (nr.w < 0.4) mir = shown(o,r,distance);
-#ifdef SECOND_TRACE
+#if defined(FOUR_TRACE) || defined(FOUR_PROOF)
         else {
             // The broad diffuse lobe can otherwise project one bright
             // screen hit across a whole patch. Stratify both dimensions,

@@ -280,7 +280,7 @@ fn main() {
         println!("cargo:rerun-if-changed=shaders/vipt_witness.hlsl");
         println!("cargo:rerun-if-changed=shaders/vipt_sky.hlsli");
         println!("cargo:rerun-if-changed=shaders/vipt_sky.hlsl");
-        for step in ["SKY_CAPTURE", "TRACE", "RESOLVE", "RECORDS", "ALBEDO", "EXPOSURE", "SUN", "SECOND_TRACE", "PROOF_TRACE", "LOCAL_SUN", "CONTROL", "WITNESS"] {
+        for step in ["SKY_CAPTURE", "TRACE", "RESOLVE", "RECORDS", "ALBEDO", "EXPOSURE", "SUN", "SECOND_TRACE", "PROOF_TRACE", "FOUR_TRACE", "FOUR_PROOF", "LOCAL_SUN", "CONTROL", "WITNESS"] {
             let source = match step {
                 "RECORDS" | "ALBEDO" | "EXPOSURE" | "SUN" => capture,
                 "WITNESS" => "shaders/vipt_witness.hlsl",

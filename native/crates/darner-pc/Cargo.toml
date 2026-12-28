@@ -17,6 +17,8 @@ vipt-probe = []
 # path including the first hit. Unset or invalid values select one.
 # DARNER_VIPT_GI=materials uses matched raster albedo on later hits.
 # GI=sky additionally lights verified continuation misses.
+# DARNER_VIPT_SAMPLES=4 opts into four stratified screen samples on rough
+# receivers in secondary mode. The normal shader uses one.
 vipt = ["vipt-probe"]
 # The bench kit drives the program from outside (src/bench_remote): never in one for players.
 bench-remote = ["darner-input/bench-remote"]
