@@ -242,6 +242,23 @@ impl Heap {
     fn open(&self) -> bool {
         self.closing.is_none() && !self.beside
     }
+
+    /// Whether it goes, if nobody has anything of it. `spare`: one of this kind may still stay for what comes next. (On a full card a heap that became
+    /// empty went at once, a quarter of a second later the next texture needed one again, and Windows had to put something away for that.)
+    fn goes(&mut self, short: bool, spare: &mut bool) -> bool {
+        let Some(empty) = self.empty else { return false };
+        if empty.elapsed() >= KEPT {
+            return true;
+        }
+        if !short {
+            return self.closing.is_some();
+        }
+        if self.beside || !std::mem::take(spare) {
+            return true;
+        }
+        self.closing = None;
+        false
+    }
 }
 
 /// Whether the other heaps have a stretch for each texture of heap `n`, dealt out as [`Card::take`] does. That much is free in all of them together says
@@ -256,7 +273,8 @@ fn finds_room(heaps: &[Option<Heap>], n: usize, promised: &mut BTreeMap<usize, S
     // (What is free is only copied where something would go.)
     let mut then: BTreeMap<usize, Stretches> = BTreeMap::new();
     let room = all.into_iter().all(|bytes| {
-        heaps.iter().enumerate().filter(|&(o, _)| o != n).filter_map(|(o, h)| Some((o, h.as_ref().filter(|h| h.open())?))).any(|(o, h)| {
+        // (Into an empty one nothing goes to make another empty.)
+        heaps.iter().enumerate().filter(|&(o, _)| o != n).filter_map(|(o, h)| Some((o, h.as_ref().filter(|h| h.open() && h.used > 0)?))).any(|(o, h)| {
             if let Some(is) = then.get_mut(&o) {
                 return is.take(bytes).is_some();
             }
@@ -880,6 +898,7 @@ impl Card {
                     if let Some(h) = h
                         && h.beside == beside
                         && h.closing.is_none()
+                        && (h.used > 0 || moves != Some(Moves::Together))
                         && since.is_none_or(|s| h.born >= s)
                         && let Some(at) = h.stretches.take(bytes)
                     {
@@ -1026,7 +1045,7 @@ impl Card {
                     self.counts.stubborn.fetch_add(1, Relaxed);
                 }
                 closing += if h.closing.is_some() { h.bytes } else { 0 };
-                if !h.beside {
+                if !h.beside && h.used > 0 {
                     all += h.bytes;
                     free += h.bytes - h.used;
                 }
@@ -2087,11 +2106,25 @@ impl Worker {
         let mut gone = Vec::new();
         if !card.keep_heaps.load(Relaxed) {
             let (short, came) = (card.short.load(Relaxed), card.came());
-            for h in lock(&card.heaps).iter_mut().flatten() {
-                // (One whose memory is still on its way stays until that is there.)
-                if h.as_ref().is_some_and(|h| h.ready <= came && h.empty.is_some_and(|e| short || h.closing.is_some() || e.elapsed() >= KEPT)) {
-                    card.counts.emptied.fetch_add(u64::from(h.as_ref().is_some_and(|h| h.closing.is_some())), Relaxed);
-                    gone.extend(h.take());
+            // (While the textures move into new heaps none of the old ones stays.)
+            let moving = card.moving().is_some();
+            for (kind, heaps) in lock(&card.heaps).iter_mut().enumerate() {
+                let mut spare = !moving;
+                for h in heaps {
+                    let Some(is) = h else { continue };
+                    let closed = is.closing.is_some();
+                    let mut one = spare && is.bytes == card.size[kind];
+                    let had = one;
+                    // (One whose memory is still on its way stays until that is there.)
+                    if is.ready > came || is.empty.is_none() {
+                        continue;
+                    }
+                    card.counts.emptied.fetch_add(u64::from(closed), Relaxed);
+                    if is.goes(short, &mut one) {
+                        gone.extend(h.take());
+                    } else if had && !one {
+                        spare = false;
+                    }
                 }
             }
             card.choose();
@@ -2923,5 +2956,45 @@ mod tests {
             assert_eq!(card.read(t, &l, 0).expect("read"), painted[&(0, 0)]);
         }
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0), "{:?}", lock(&card.failures));
+    }
+
+    #[test]
+    fn a_full_card_keeps_one_empty_heap_for_a_moment() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        card.keep_heaps.store(false, Relaxed);
+        let heap = |empty: Option<Instant>, closing: bool| {
+            let (heap, beside, ready, born) = card.new_heap(card.size[1], false).expect("a heap");
+            let closing = closing.then(Instant::now);
+            let (bytes, stretches, of) = (card.size[1], Stretches::of(card.size[1]), BTreeMap::new());
+            Some(Heap { heap, bytes, used: 0, stretches, of, empty, closing, rests: None, no_room: None, beside, born, ready })
+        };
+        let there = || lock(&card.heaps)[1].iter().map(|h| h.as_ref().map(|h| h.closing.is_some())).collect::<Vec<_>>();
+        let now = Some(Instant::now());
+        lock(&card.heaps)[1] = vec![heap(now, true), heap(now, true)];
+        let until = Instant::now() + Duration::from_secs(5);
+        while card.came() < 2 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        card.short.store(true, Relaxed);
+        Worker::tidy(&card);
+        assert_eq!(there(), [Some(false), None], "one stays and may be used again, the other goes");
+        Worker::tidy(&card);
+        assert_eq!(there(), [Some(false), None]);
+        // What only moves together does not go into it, what is new does.
+        assert!(card.take(1, 1 << 20, &Weak::new(), Some(Moves::Together)).expect("asked").is_none());
+        let place = card.take(1, 1 << 20, &Weak::new(), None).expect("asked").expect("a place").1;
+        assert_eq!(place.heap, 0);
+        card.give(place);
+        // Nobody wanted it for long: it goes as well.
+        lock(&card.heaps)[1][0].as_mut().expect("the heap").empty = Instant::now().checked_sub(2 * KEPT);
+        Worker::tidy(&card);
+        assert_eq!(there(), [None, None]);
+        // A card with room lets go what was chosen for it, and keeps the rest for a while.
+        card.short.store(false, Relaxed);
+        lock(&card.heaps)[1] = vec![heap(now, true), heap(now, false)];
+        std::thread::sleep(Duration::from_millis(300));
+        Worker::tidy(&card);
+        assert_eq!(there(), [None, Some(false)]);
     }
 }

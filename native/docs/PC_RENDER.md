@@ -446,7 +446,8 @@ first heap with room is taken, so that the last ones run empty and go. When the 
 left in the emptiest move together: each is copied into a new place, its slots change over, and the old one goes when the last list that read it
 is done. (A trip into the rain went 824 MB over the card's memory before, 52 MB with it.)
 
-A heap is only chosen for that when the others have a stretch for each of its textures, and what moves together never gets a heap made for it. (That much
+On a full card one heap that became empty stays for five seconds, for the next texture that needs one: given back at once it had to be made again a
+moment later. A heap is only chosen for that when the others have a stretch for each of its textures, and what moves together never gets a heap made for it. (That much
 is free in all of them together was enough before. Where one texture of 5 MiB lay alone in a heap and the others had holes of one or two, it went into a
 new heap, which was the emptiest then and the next to go: in the log of a PC with 8 GB up to four times a second, 22,961 heaps and 137 GiB of copies in
 one session.) A heap that has to stay is looked at again after 20 seconds. The line of the files' textures counts those ("left as they are for want of room
