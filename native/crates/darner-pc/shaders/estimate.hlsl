@@ -388,14 +388,14 @@ void surround(uint3 at : SV_DispatchThreadID) {
     cells[FAR_OFF + OLDER + at.x] = cells[FAR_OFF + at.x];
 }
 
-// The camera of the picture whose light is resolved, before all else.
+// The camera of the picture whose light is resolved, before all else, or that there is none to go by.
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void view() {
     cells[VIEW] = float4(right, near_plane);
     cells[VIEW + 1] = float4(up, half_x);
     cells[VIEW + 2] = float4(back, half_y);
-    cells[VIEW + 3] = float4(eye, 1.0);
+    cells[VIEW + 3] = float4(eye, has & 1 ? 1.0 : 0.0);
 }
 
 [RootSignature(RS)]

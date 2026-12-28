@@ -112,6 +112,7 @@ struct Choices {
     reflections: AtomicU32,
     air: AtomicU32,
     mirror: AtomicU32,
+    probes: AtomicU32,
 }
 static CHOICES: Choices = Choices {
     share: AtomicU32::new(0.8f32.to_bits()),
@@ -119,6 +120,7 @@ static CHOICES: Choices = Choices {
     reflections: AtomicU32::new(0),
     air: AtomicU32::new(1f32.to_bits()),
     mirror: AtomicU32::new(1f32.to_bits()),
+    probes: AtomicU32::new(1f32.to_bits()),
 };
 
 /// The player chooses (nothing: as it usually is). They count from the next frame on, and only without rays.
@@ -129,6 +131,7 @@ pub(crate) fn set(of: Light, value: Option<f64>) {
         Light::Reflections => (&CHOICES.reflections, 0.0, 1.0),
         Light::Air => (&CHOICES.air, 1.0, 16.0),
         Light::Mirror => (&CHOICES.mirror, 1.0, 16.0),
+        Light::Probes => (&CHOICES.probes, 1.0, 1.0),
         _ => return,
     };
     let value = value.filter(|v| v.is_finite()).map_or(usual, |v| v as f32).clamp(0.0, most);
@@ -143,19 +146,22 @@ pub(super) struct Wanted {
     pub(super) reflections: f32,
     pub(super) air: f32,
     pub(super) mirror: f32,
+    /// Rays get what was seen where they go.
+    pub(super) probes: bool,
 }
 
 impl Wanted {
     pub(super) fn now() -> Wanted {
         let of = |v: &AtomicU32| f32::from_bits(v.load(Relaxed));
         let c = &CHOICES;
-        Wanted { share: of(&c.share), neutral: of(&c.neutral), reflections: of(&c.reflections), air: of(&c.air), mirror: of(&c.mirror) }
+        Wanted { share: of(&c.share), neutral: of(&c.neutral), reflections: of(&c.reflections), air: of(&c.air), mirror: of(&c.mirror), probes: of(&c.probes) > 0.0 }
     }
 
     /// Whether anything of ours follows the engine's program.
-    fn follows(&self, role: Role) -> bool {
+    pub(super) fn follows(&self, role: Role) -> bool {
         match role {
-            Role::Resolves | Role::ResolvesFurther | Role::Transparent | Role::Measures | Role::Probes => self.share > 0.0,
+            Role::Resolves | Role::ResolvesFurther | Role::Transparent | Role::Measures => self.share > 0.0,
+            Role::Probes => self.share > 0.0 && self.probes,
             Role::Keeps => self.share > 0.0 || self.reflections > 0.0,
             Role::Air => self.share > 0.0 && self.air > 0.0,
             Role::Misses => self.reflections > 0.0,
@@ -225,12 +231,14 @@ struct Given {
     size: [u32; 2],
     count: u32,
     camera: Option<View>,
+    /// Without a camera, the one known before is not gone by any longer.
+    forgets: bool,
     rays: bool,
 }
 
 impl Given {
     fn new([level, other]: [f32; 2], size: [u32; 2]) -> Given {
-        Given { level, other, size, count: 0, camera: None, rays: false }
+        Given { level, other, size, count: 0, camera: None, forgets: false, rays: false }
     }
 
     fn words(&self) -> [u32; WORDS] {
@@ -345,7 +353,7 @@ impl Passes {
             list.SetComputeRootUnorderedAccessView(3, self.cells.GetGPUVirtualAddress());
             list.SetComputeRootUnorderedAccessView(4, self.points.GetGPUVirtualAddress());
             list.SetComputeRootDescriptorTable(5, at.rays);
-            let camera: &[Groups] = if given.camera.is_some() { &[(Part::View, [1, 1], 1)] } else { &[] };
+            let camera: &[Groups] = if given.camera.is_some() || given.forgets { &[(Part::View, [1, 1], 1)] } else { &[] };
             for &(part, [x, y], z) in camera.iter().chain(parts) {
                 list.SetPipelineState(&self.parts[part as usize]);
                 list.Dispatch(x, y, z);
@@ -623,7 +631,9 @@ impl Recorder {
             let volume = matches!(role, Role::Air | Role::Transparent);
             let resolves = matches!(role, Role::Resolves | Role::ResolvesFurther);
             let format = if resolves { 42 } else { 26 };
-            let image = self.seen(1, &roots, written(role));
+            // (Without the light by probes all is as it was before there was any.)
+            let at = if role == Role::ResolvesFurther && !wanted.probes { Role::Resolves } else { role };
+            let image = self.seen(1, &roots, written(at));
             let Some(image) = image.filter(|i| pc_format(i.tex.title.format) == format && i.tex.title.volume() == volume) else {
                 return self.r.why(&format!("light estimate: not where the engine {role:?}: another picture"));
             };
@@ -645,15 +655,16 @@ impl Recorder {
                     let answered = self.r.estimate.answered.load(Relaxed) == self.r.space.frames();
                     let parts = [GATHERED[0], GATHERED[1], GATHERED[2], (Part::Raise, groups, 1)];
                     let parts = &parts[..parts.len() - usize::from(answered)];
-                    let camera = self.camera(pipe, &CAMERA);
-                    if camera.is_none() {
+                    let camera = if wanted.probes { self.camera(pipe, &CAMERA) } else { None };
+                    if camera.is_none() && wanted.probes {
                         self.r.why("light estimate: no camera where the engine resolves its light");
                     }
-                    self.run_passes(list, &image, depth.slot, None, Given { camera, ..Given::new([wanted.share, 0.0], size) }, parts);
+                    self.run_passes(list, &image, depth.slot, None, Given { camera, forgets: !wanted.probes, ..Given::new([wanted.share, 0.0], size) }, parts);
                 }
                 Role::Keeps => {
                     let parts = [(Part::Keep, [64, 36], 1), (Part::Mean, [1, 1], 1), (Part::Remember, [32, 1], 1), (Part::Surround, [32, 1], 1)];
-                    self.run_passes(list, &image, image.slot, None, Given::new([wanted.share, 0.0], size), &parts);
+                    let parts = if wanted.probes { &parts[..] } else { &parts[..2] };
+                    self.run_passes(list, &image, image.slot, None, Given::new([wanted.share, 0.0], size), parts);
                 }
                 Role::Air | Role::Transparent => {
                     let most = if role == Role::Air { wanted.air } else { 1.0 };
@@ -663,11 +674,12 @@ impl Recorder {
                 _ => {
                     // (Its picture is half the scene's.)
                     let twice = |s: &Seen| s.shows_depth(true) && (0..2).all(|i| s.size()[i].abs_diff(2 * size[i]) <= 1);
-                    let rays = self.seen(1, &roots, RAYS).filter(|r| r.shows_words() && r.size() == size);
+                    let rays = if wanted.probes { self.seen(1, &roots, RAYS).filter(|r| r.shows_words() && r.size() == size) } else { None };
                     let parts = [GATHERED[0], GATHERED[1], GATHERED[2], (Part::Reflect, groups, 1)];
                     // The depth among the program's own textures is that of water and glass, and empty where there are none: for all else it is
                     // the one the light was last resolved by, which is drawn by now.
-                    if ctx!(self, pipe.values().1, u32) == OPAQUE
+                    if wanted.probes
+                        && ctx!(self, pipe.values().1, u32) == OPAQUE
                         && let Some(d) = self.depth_of_scene(size)
                     {
                         let whole = [d.tex.title.width as u32, d.tex.title.height];

@@ -183,6 +183,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Exposure | `exposure` | works |
 | Color temperature | `color_temperature` | works; not in Classic |
 | Gamma | `gamma` | works |
+| Light estimate by probes | menu `probe_light` | works |
 | Neutral probe light | menu `neutral_probe` | works |
 | Reflection estimate | menu `reflection_estimate` | works |
 | Fog cap | menu `fog_cap` | works |

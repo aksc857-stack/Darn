@@ -195,6 +195,8 @@
         "look.start.lt_strength.label": "Força da tecla LT (mira / freio)",
         "look.start.mouse_linear_look.about": "Com mouse e teclado, a câmera gira em velocidade constante: remove a aceleração do analógico simulado. Controles não mudam.",
         "look.start.mouse_linear_look.label": "Remover aceleração do mouse",
+        "look.start.probe_light.about": "Ligado: o próprio jogo ilumina as superfícies, com a última luz vista em cada direção. Desligado: a estimativa de luz é posta sobre a imagem. Sem efeito com Ray Tracing ligado ou a estimativa desligada.",
+        "look.start.probe_light.label": "Estimativa de luz por sondas",
         "look.start.rt_strength.about": "Define com quanta força as teclas e botões do mouse pressionam o gatilho direito (atirar, acelerar, aumentar potência em aeronaves). 100% aperta até o fundo; 60% segura a 60%. Não afeta controles. Vale na hora.",
         "look.start.rt_strength.label": "Força da tecla RT (tiro / acelerador)",
         "look.start.strength_step.about": "Quanto cada toque em Aumentar ou Diminuir força dos gatilhos (configure em Atalhos abaixo) muda a força enquanto joga. Um aviso rápido no topo mostra os novos valores.",

@@ -760,7 +760,8 @@ of it is looked at anew from its new place, or the road seen from below would st
 something, as behind the wall beside a door, does not end there but gets the light of the room it goes into. Reflections find in the same directions what is
 where they go. The camera for this is in the constants of the engine's programs.
 
-Where that program did not run, or something it reads is not what we know, the light is put over the picture instead, as before.
+Where that program did not run, or something it reads is not what we know, the light is put over the picture instead, as before. `probe_light` (on) at off
+does that everywhere, to compare the two.
 
 The settings count from the next frame on; their variables are `DARNER_AMBIENT`, `DARNER_PROBE_NEUTRAL`, `DARNER_AMBIENT_AIR`, `DARNER_AMBIENT_SPECULAR` and
 `DARNER_MIRROR_AMBIENT`, with any number. Water keeps the sky it reflects. The log says once for each program

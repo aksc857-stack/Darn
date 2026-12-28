@@ -614,6 +614,7 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "preload_workers", store: Store::Menu, values: PRELOAD_WORKERS, first: Some("DARNER_PRELOAD_JOBS") },
     // Darner's F1 Lighting rows and its ray tracing rows (`super::lighting`).
     Start { key: "light_estimate", store: Store::Menu, values: super::lighting::LIGHT_ESTIMATE, first: Some("DARNER_AMBIENT") },
+    Start { key: "probe_light", store: Store::Menu, values: ON_OFF, first: Some("DARNER_AMBIENT_PROBES") },
     Start { key: "shadow_lift", store: Store::Menu, values: super::lighting::SHADOW_LIFT, first: Some("DARNER_SHADOW_LIFT") },
     Start { key: "neutral_probe", store: Store::Menu, values: super::lighting::NEUTRAL_PROBE, first: Some("DARNER_PROBE_NEUTRAL") },
     Start { key: "reflection_estimate", store: Store::Menu, values: OFF_ON, first: Some("DARNER_AMBIENT_SPECULAR") },

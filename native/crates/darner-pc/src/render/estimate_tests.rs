@@ -257,10 +257,10 @@ fn unpacked(v: u32) -> [f32; 3] {
     [0, 9, 18].map(|at| (v >> at & 511) as f32 * by)
 }
 
-const USUAL: Wanted = Wanted { share: 0.8, neutral: 0.0, reflections: 0.0, air: 1.0, mirror: 1.0 };
+const USUAL: Wanted = Wanted { share: 0.8, neutral: 0.0, reflections: 0.0, air: 1.0, mirror: 1.0, probes: true };
 
 fn choose(w: Wanted) {
-    let of = [(Light::Estimate, w.share), (Light::Neutral, w.neutral), (Light::Reflections, w.reflections), (Light::Air, w.air), (Light::Mirror, w.mirror)];
+    let of = [(Light::Estimate, w.share), (Light::Neutral, w.neutral), (Light::Reflections, w.reflections), (Light::Air, w.air), (Light::Mirror, w.mirror), (Light::Probes, f32::from(u8::from(w.probes)))];
     of.into_iter().for_each(|(l, v)| set(l, Some(v.into())));
 }
 
@@ -307,6 +307,15 @@ fn what_rays_would_find_is_estimated() {
         assert!((half(measured[at]) / want - 1.0).abs() < 0.01 && (half(measured[at] >> 16) / want - 0.5).abs() < 0.01, "{:x?}", &measured[at..at + 2]);
     }
     assert_eq!(measured[28..], [0; 14], "a third nobody measured");
+
+    // Without the light by probes their rays are left alone, and the estimate is over the picture as ever.
+    assert!(USUAL.follows(Role::Probes) && !Wanted { probes: false, ..USUAL }.follows(Role::Probes));
+    assert!(!Wanted { share: 0.0, ..USUAL }.follows(Role::Probes));
+    choose(Wanted { probes: false, ..USUAL });
+    assert!(!Wanted::now().probes);
+    (0..5).for_each(|p| room.run(p, 0));
+    let over = unpacked(room.shows(KEPT).0);
+    assert!(over.iter().zip(light).all(|(a, b)| (a / b - 1.0).abs() < 0.05), "{over:?} for {light:?}");
 
     // Half of the light around in the air, and more light with another share.
     choose(Wanted { share: 0.4, air: 0.5, ..USUAL });

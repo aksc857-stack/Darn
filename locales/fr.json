@@ -199,6 +199,8 @@
         "look.start.lt_strength.label": "Left trigger key strength (aim / brake)",
         "look.start.mouse_linear_look.about": "Avec la souris et le clavier, la caméra tourne à vitesse constante avec la souris : pas de montée en vitesse, pas de courbe de réponse. Les manettes gardent le comportement du jeu.",
         "look.start.mouse_linear_look.label": "Pas d'accélération du stick pour la souris",
+        "look.start.probe_light.about": "Activé : le jeu éclaire lui-même les surfaces, avec la dernière lumière vue dans chaque direction. Désactivé : l’estimation est posée sur l’image. Sans effet avec le lancer de rayons activé ou l’estimation désactivée.",
+        "look.start.probe_light.label": "Estimation de lumière par sondes",
         "look.start.rt_strength.about": "How hard the keys and mouse buttons bound to the right trigger press it: shoot, gas, aircraft throttle up. 100% is a full press, as before; at 60% holding the key holds the trigger at 60%. Controllers are not changed. Applies at once.",
         "look.start.rt_strength.label": "Right trigger key strength (shoot / gas)",
         "look.start.strength_step.about": "How much Trigger strength up and Trigger strength down (bind them in Key bindings below) change both triggers' key strength while playing. A short note at the top of the screen shows the new values.",
