@@ -4107,21 +4107,28 @@ mod tests {
 
     #[test]
     fn ordinary_at_falls_back_when_address_is_busy() {
-        // SAFETY: plain test reservation, released below.
-        let taken = unsafe { VirtualAlloc(None, 2 * GRANULE as usize, MEM_RESERVE, PAGE_NOACCESS) } as usize;
-        assert_ne!(taken, 0);
-        assert_eq!(ordinary_at(taken, GRANULE as usize, true), OrdinaryAt::Busy);
-        assert_eq!(ordinary_at(taken, GRANULE as usize, false), OrdinaryAt::Busy);
-        // SAFETY: releasing the test reservation above.
-        unsafe { VirtualFree(taken as *mut _, 0, MEM_RELEASE) }.expect("freed");
-        let got = ordinary_at(taken, GRANULE as usize, true);
-        assert!(matches!(got, OrdinaryAt::Watched | OrdinaryAt::Plain), "{got:?}");
-        if got == OrdinaryAt::Watched {
-            // SAFETY: valid `MEM_WRITE_WATCH` allocation from `ordinary_at`.
-            assert_eq!(unsafe { windows_sys::Win32::System::Memory::ResetWriteWatch(taken as *const _, GRANULE as usize) }, 0);
-        }
-        // SAFETY: freeing the test allocation placed at `taken`.
-        unsafe { VirtualFree(taken as *mut _, 0, MEM_RELEASE) }.expect("freed");
+        // (Another test may take the address between the two: then it is tried at another.)
+        let free = (0..50).any(|_| {
+            // SAFETY: plain test reservation, released below.
+            let taken = unsafe { VirtualAlloc(None, 2 * GRANULE as usize, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+            assert_ne!(taken, 0);
+            assert_eq!(ordinary_at(taken, GRANULE as usize, true), OrdinaryAt::Busy);
+            assert_eq!(ordinary_at(taken, GRANULE as usize, false), OrdinaryAt::Busy);
+            // SAFETY: releasing the test reservation above.
+            unsafe { VirtualFree(taken as *mut _, 0, MEM_RELEASE) }.expect("freed");
+            let got = ordinary_at(taken, GRANULE as usize, true);
+            if got == OrdinaryAt::Busy {
+                return false;
+            }
+            if got == OrdinaryAt::Watched {
+                // SAFETY: valid `MEM_WRITE_WATCH` allocation from `ordinary_at`.
+                assert_eq!(unsafe { windows_sys::Win32::System::Memory::ResetWriteWatch(taken as *const _, GRANULE as usize) }, 0);
+            }
+            // SAFETY: freeing the test allocation placed at `taken`.
+            unsafe { VirtualFree(taken as *mut _, 0, MEM_RELEASE) }.expect("freed");
+            true
+        });
+        assert!(free, "an address that was given back stayed busy fifty times");
     }
 
     /// Writes through `Space::write` into the cached half of `arena` update the processor's own `MEM_WRITE_WATCH` copy before sending to the card,
