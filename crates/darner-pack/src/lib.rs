@@ -239,6 +239,20 @@ const IDLE_READS: [u64; 26] = [
     0xb208_a056_b297_b48d, 0xc41e_e784_53b1_eed8,
 ];
 
+/// The same for fifty-one more: sums and mips over a group, the reflections' resolves, the screen probes, the particles' makers. Found by Mandy
+/// (commit 9ed213056 by OreoFR, GPL-3.0-or-later), which followed the address of every read lanes outside EXEC come to, in all programs.
+const IDLE_SINCE: [u64; 51] = [
+    0x0494_59e0_c78e_0d50, 0x04e3_6794_ef6f_df63, 0x0687_86c4_b7e0_4851, 0x06cf_47db_d768_27cd, 0x0a5d_4f90_47b3_dce4, 0x1069_ceb5_74bc_92ca,
+    0x17e7_3620_4a05_a105, 0x18d9_57e6_2926_ed3e, 0x1963_cfb4_71a3_cf19, 0x2bed_88a0_3a2f_5558, 0x34d8_8edf_583f_3778, 0x369c_be90_6ea7_2764,
+    0x3999_8898_c908_89b2, 0x407e_ca66_9212_d400, 0x441c_0b39_40dd_fa2d, 0x4e9b_58cc_637d_9272, 0x5053_352a_c437_0ca1, 0x57f1_b81d_e55c_2842,
+    0x5e3d_d99e_0f06_7aee, 0x6547_aeee_f562_cc81, 0x7805_46be_ec57_8f2c, 0x7842_e2ce_8ccd_9280, 0x9662_5151_12a3_f961, 0x9fe7_1156_6bec_0d0a,
+    0xa09f_0c1f_ae2b_5ca3, 0xa40a_e275_9463_1121, 0xa4cb_3ce5_27ad_8569, 0xae0d_eeaf_e219_c15c, 0xaeac_9d88_0daf_f3ba, 0xc042_a10e_d342_8758,
+    0xc907_4ed5_3445_fd20, 0xcd5a_af9c_a7c2_d8ee, 0xcdaa_46da_629c_a631, 0xcf76_6305_7382_2d04, 0xd24a_d002_f525_0958, 0xd2ac_c0ba_d489_16d2,
+    0xd44a_a899_b31c_6491, 0xd894_b34b_8007_0ea1, 0xd89f_f746_914b_8cf7, 0xdd4e_462e_22e1_7379, 0xe328_f21c_870d_6a84, 0xe451_7260_2f62_80b6,
+    0xe52a_6557_e730_c889, 0xe5d3_e62b_d4df_c1fb, 0xe724_89e9_4f2e_167a, 0xedb8_e662_37fc_38e6, 0xf38f_8343_9083_b9ef, 0xfcbb_2e25_040a_325b,
+    0xfcd8_b294_ee41_c57f, 0xfd83_93c7_f4e0_e3da, 0xffa3_a764_5374_474b,
+];
+
 /// The program with a group's wait in a loop its lanes leave one after the other (`emit::with_own_turns`): the projected decals' tiles.
 const TURNS: u64 = 0x1f1f_bd86_759b_3da2;
 
@@ -303,12 +317,12 @@ const PANES: u64 = 0x3499_2f2b_65a7_89a5;
 
 /// Whether the converter makes program `hash` otherwise than for the pack of the version before.
 fn anew(hash: u64) -> bool {
-    COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || PLANTS.contains(&hash) || [GRID, FENCED, GLASS, BALANCE, PANES].contains(&hash) || STOPS.binary_search(&hash).is_ok()
+    IDLE_SINCE.contains(&hash) || COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || PLANTS.contains(&hash) || [GRID, FENCED, GLASS, BALANCE, PANES].contains(&hash) || STOPS.binary_search(&hash).is_ok()
 }
 
 /// Runs `f` with the rules for program `hash` alone.
 fn by_program<R>(hash: u64, f: impl FnOnce() -> R) -> R {
-    emit::with_idle_lds_reads(IDLE_READS.contains(&hash), || {
+    emit::with_idle_lds_reads(IDLE_READS.contains(&hash) || IDLE_SINCE.contains(&hash), || {
         emit::with_typed_counts(COUNTS.contains(&hash), || {
             emit::with_agreed_branches(AGREED.contains(&hash), || {
                 emit::with_fenced_lds(hash == FENCED, || {
@@ -1083,6 +1097,7 @@ mod tests {
             Made { bindings: b"another form".to_vec(), ..one(7, Stage::Mesh, b"unreadable") },
             bound(0x002e_93a6_cc2a_a355, Stage::Compute, false, b"ours, as it was"),
             bound(COUNTS[1], Stage::Compute, false, b"counting raw"),
+            bound(IDLE_SINCE[0], Stage::Compute, false, b"reading anywhere"),
             bound(TURNS, Stage::Compute, false, b"as the version before made it already"),
         ];
         all.iter().for_each(|m| pack.put(m.hash, m).unwrap());
@@ -1092,8 +1107,8 @@ mod tests {
         bytes[damaged] ^= 1;
         std::fs::write(&old, bytes).unwrap();
         let before = Before::open(&old).unwrap();
-        let taken = [1, 2, 3, 4, 5, 6, 7, 0x002e_93a6_cc2a_a355, COUNTS[1], TURNS].map(|hash| before.has(hash).map_or(0, |made| made.len()));
-        assert_eq!(taken, [1, 2, 2, 0, 1, 0, 1, 0, 0, 1]);
+        let taken = [1, 2, 3, 4, 5, 6, 7, 0x002e_93a6_cc2a_a355, COUNTS[1], IDLE_SINCE[0], TURNS].map(|hash| before.has(hash).map_or(0, |made| made.len()));
+        assert_eq!(taken, [1, 2, 2, 0, 1, 0, 1, 0, 0, 0, 1]);
         // Into the new pack, as they stood there; what is not there is made (here: of no container).
         let (next, out) = (at.0.join("next"), at.0.join("new.pack"));
         std::fs::create_dir_all(&next).unwrap();
