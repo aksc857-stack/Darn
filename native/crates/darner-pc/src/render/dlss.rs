@@ -291,6 +291,8 @@ struct Asked {
     last: Option<bool>,
     #[cfg(feature = "vipt")]
     last_pt: Option<(u64, [u32; 2])>,
+    #[cfg(feature = "vipt")]
+    diffuse_history: Option<std::sync::Arc<super::recorder::lighting::temporal::Banks>>,
 }
 
 static CONTEXTS: Mutex<Option<HashMap<usize, Asked>>> = Mutex::new(None);
@@ -738,12 +740,16 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                         let frame = renderer.space.frames();
                         let previous = asked.last_pt.take();
                         let exposure = number(0x194);
+                        let restart = fresh || previous != Some((frame.wrapping_sub(1), render));
+                        let history = super::recorder::lighting::temporal::Request {
+                            banks: &mut asked.diffuse_history, previous: before.as_ref().filter(|_| !restart),
+                            scale, jittered: asked.flags & VECTORS_JITTERED != 0,
+                        };
                         let pt = light.render(&renderer, list, _pair, found, &guides, &color, &depth,
-                            clean.as_ref().map(|c| &c[0]), render, frame, exposure, reset);
+                            clean.as_ref().map(|c| &c[0]), render, frame, exposure, reset, history);
                         if let Some(pt) = pt {
                             names.iter().zip(&pt.guides).for_each(|(name, guide)| map.resource(name, guide.as_raw()));
                             map.resource(c"GBuffer.SpecularMvec", std::ptr::null_mut());
-                            let restart = fresh || previous != Some((frame.wrapping_sub(1), render));
                             let result = make(f, restart, &pt.color);
                             if result.is_ok() {
                                 asked.last_pt = Some((frame, render));

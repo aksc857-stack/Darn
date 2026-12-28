@@ -276,6 +276,7 @@ fn main() {
         println!("cargo:rerun-if-changed={capture}");
         println!("cargo:rerun-if-changed=shaders/vipt_secondary.hlsli");
         println!("cargo:rerun-if-changed=shaders/vipt_reflection.hlsli");
+        println!("cargo:rerun-if-changed=shaders/vipt_temporal.hlsli");
         println!("cargo:rerun-if-changed=shaders/vipt_bounce.hlsli");
         println!("cargo:rerun-if-changed=shaders/vipt_frame.hlsli");
         println!("cargo:rerun-if-changed=shaders/vipt_witness.hlsl");
@@ -283,7 +284,7 @@ fn main() {
         println!("cargo:rerun-if-changed=shaders/vipt_sky.hlsl");
         println!("cargo:rerun-if-changed=shaders/vipt_lamps.hlsli");
         println!("cargo:rerun-if-changed=shaders/vipt_lamps.hlsl");
-        for step in ["LIGHT_MASK", "LIGHT_COPY", "SKY_CAPTURE", "TRACE", "RESOLVE", "RECORDS", "ALBEDO", "EXPOSURE", "SUN", "SECOND_TRACE", "PROOF_TRACE", "FOUR_TRACE", "FOUR_PROOF", "MIRROR_TRACE", "MIRROR_PROOF", "MIRROR_FOUR", "MIRROR_FOUR_PROOF", "LOCAL_SUN", "CONTROL", "WITNESS"] {
+        for step in ["LIGHT_MASK", "LIGHT_COPY", "SKY_CAPTURE", "TRACE", "RESOLVE", "RECORDS", "ALBEDO", "EXPOSURE", "SUN", "SECOND_TRACE", "PROOF_TRACE", "FOUR_TRACE", "FOUR_PROOF", "MIRROR_TRACE", "MIRROR_PROOF", "MIRROR_FOUR", "MIRROR_FOUR_PROOF", "LOCAL_SUN", "CONTROL", "TEMPORAL", "TEMPORAL_CONTROL", "WITNESS"] {
             let source = match step {
                 "RECORDS" | "ALBEDO" | "EXPOSURE" | "SUN" => capture,
                 "WITNESS" => "shaders/vipt_witness.hlsl",

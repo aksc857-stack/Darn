@@ -520,6 +520,24 @@ impl Found {
     }
 
     #[cfg(feature = "vipt")]
+    pub(super) fn history_vectors(&self, size: [u32; 2]) -> Option<(&ID3D12Resource, DXGI_FORMAT)> {
+        let v = &self.vectors;
+        if !self.exact || [v.title.width as u32, v.title.height] != size || v.title.samples > 1 {
+            return None;
+        }
+        let format = v.view_format(0, false, 0)?;
+        if !matches!(format, 16 | 34 | 37) {
+            return None;
+        }
+        Some((&v.resource, DXGI_FORMAT(format as i32)))
+    }
+
+    #[cfg(feature = "vipt")]
+    pub(super) fn history_projection(&self, old: &View) -> (Matrix, [f32; 2]) {
+        (motion::to_before(&self.view, old), old.jitter)
+    }
+
+    #[cfg(feature = "vipt")]
     pub(super) fn lighting_words(&self, size: [u32; 2], tick: u32, exposure: f32) -> [u32; 20] {
         let mut w = [0; 20];
         w[..18].copy_from_slice(&words(size, &self.view, false, false));

@@ -4,6 +4,14 @@
 // full_pt/path.hlsl: place, shown, onward (USE_PICTURE), together.
 // Experimental. A mirror sample and a bounded diffuse path from
 // supported off-screen hits. One diffuse bounce by default.
+#if defined(TEMPORAL) || defined(TEMPORAL_CONTROL)
+#define WITH_HISTORY
+#ifdef TEMPORAL_CONTROL
+#define CONTROL
+#else
+#define LOCAL_SUN
+#endif
+#endif
 #if defined(MIRROR_TRACE) || defined(MIRROR_PROOF) || defined(MIRROR_FOUR) || defined(MIRROR_FOUR_PROOF)
 #define REFLECTION_TRACE
 #define SECOND_TRACE
@@ -20,7 +28,7 @@
 #if (defined(FOUR_TRACE) || defined(PROOF_TRACE)) && !defined(SECOND_TRACE)
 #define SECOND_TRACE
 #endif
-#if defined(SECOND_TRACE) || defined(CONTROL)
+#if defined(SECOND_TRACE) || defined(CONTROL) || defined(WITH_HISTORY)
 #include "vipt_frame.hlsli"
 RWByteAddressBuffer snapshot : register(u0, space1);
 #endif
@@ -29,7 +37,7 @@ RWByteAddressBuffer snapshot : register(u0, space1);
 ByteAddressBuffer orderOK : register(t2, space1);
 RWByteAddressBuffer triangles : register(u1, space1);
 #endif
-#ifdef CONTROL
+#if defined(CONTROL) || defined(WITH_HISTORY)
 ByteAddressBuffer orderOK : register(t0, space1);
 #endif
 cbuffer Frame : register(b0) {
@@ -40,6 +48,10 @@ cbuffer Frame : register(b0) {
     float nearZ; float bias; float2 jitter;
 #ifdef SECOND_TRACE
     uint records; uint poolBytes; uint highTick; uint mode;
+#elif defined(WITH_HISTORY)
+    row_major float4x4 toPrevious;
+    float2 mvScale, previousJitter;
+    uint continuous, vectorsJittered, statistics, reserved;
 #endif
 };
 Texture2D<float4> hdr : register(t0);
@@ -243,6 +255,11 @@ RWTexture2D<float4> specularOut : register(u2);
 RWTexture2D<float4> normalOut : register(u3);
 RWTexture2D<float> hitOut : register(u4);
 
+#ifdef WITH_HISTORY
+static const uint HISTORY_STATS = METRICS + 7*28;
+#include "vipt_temporal.hlsli"
+#endif
+
 [numthreads(8,8,1)]
 void main(uint2 id : SV_DispatchThreadID) {
 #ifdef CONTROL
@@ -267,6 +284,12 @@ void main(uint2 id : SV_DispatchThreadID) {
     }
 #endif
     if (any(id >= size)) return;
+#ifdef TEMPORAL
+    // Invalid pixels cannot be read as history in the next picture.
+    irradianceOut[id] = 0;
+    receiverOut[id] = 0;
+    materialOut[id] = 0;
+#endif
     float4 color = hdr[id], a = albedo[id], s = specular[id], nr = normal[id];
     float dist = flags != 0 ? distanceIn[id] : 65504;
     if (opaque(id,nr.xyz)) {
@@ -329,7 +352,11 @@ void main(uint2 id : SV_DispatchThreadID) {
             + max(0, max(color.r, max(color.g, color.b))) / preExposure;
         if (brightest.w > limit) sum = rest + brightest.rgb * (limit / brightest.w);
         float4 mirror = mirrorRay[id];
-        float3 light = a.rgb * (sum / max(weight,1));
+        float3 screen = sum / max(weight,1);
+#ifdef WITH_HISTORY
+        screen = accumulateScreen(id,screen,z,nr,a.rgb,color.rgb);
+#endif
+        float3 light = a.rgb * screen;
         // 65504 is a miss. Keep a valid current RR distance for that pixel.
         if (mirror.w > 0 && mirror.w < 65504) {
             light += s.rgb * mirror.rgb * saturate(1 - nr.w / 0.4);

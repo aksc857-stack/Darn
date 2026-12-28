@@ -161,6 +161,8 @@ struct Slot {
     // The RR list may be recorded before the producer finishes recording.
     // Submission is the last safe place to test the complete input set.
     ready: AtomicBool,
+    // Identity of the optional two-bank screen history written by this reader.
+    screen: AtomicU64,
     built: Mutex<Option<[Build; 2]>>,
 }
 
@@ -245,6 +247,7 @@ impl Slot {
             sky,
             lamps,
             ready: AtomicBool::new(false),
+            screen: AtomicU64::new(0),
             built: Mutex::default(),
         })
     }
@@ -298,6 +301,7 @@ pub(crate) struct Build {
 pub(crate) struct History {
     picture: super::lighting::Window,
     last: Vec<Build>,
+    screen: Option<(u64, u64)>,
 }
 
 impl History {
@@ -362,6 +366,8 @@ impl Commands {
             }
             if fresh || !hold.reader {
                 hold.queued(history);
+            } else {
+                history.screen = None;
             }
             for b in &self.builds[*at..] {
                 history.built(*b);
@@ -401,17 +407,34 @@ impl Drop for Hold {
 }
 
 impl Hold {
-    fn queued(&self, history: &History) {
+    fn queued(&self, history: &mut History) {
+        // Recording order cannot establish the previous texture contents.
+        // Consume continuity even on a rejected or reordered reader.
+        let id = self.slot.screen.load(Acquire);
+        let adjacent = self.reader && id != 0 && self.frame != 0 && history.screen == Some((id, self.frame.wrapping_sub(1)));
+        if self.reader {
+            history.screen = None;
+        }
         let current = history.current(self.frame, self.near);
         let mut captured = self.slot.built.lock().unwrap_or_else(|e| e.into_inner());
         if !self.reader {
             *captured = if self.slot.ready.load(Acquire) { current } else { None };
         } else if let Some([a, b]) = current
             && *captured == current
-            && self
-                .slot
-                .gate([1, a.serial as u32, b.serial as u32, 0, a.place, b.place, a.count, b.count])
+            && self.slot.gate([
+                1,
+                a.serial as u32,
+                b.serial as u32,
+                u32::from(adjacent),
+                a.place,
+                b.place,
+                a.count,
+                b.count,
+            ])
         {
+            if id != 0 {
+                history.screen = Some((id, self.frame));
+            }
             if let Some(m) = &self.slot.measurement {
                 m.ordered.store(true, Release);
             }
@@ -511,7 +534,10 @@ impl Hold {
                     &metrics[28..43]
                 );
             }
-            for (id, counts) in metrics.chunks_exact(7).enumerate().skip(7) {
+            if self.slot.screen.load(Acquire) != 0 {
+                tracing::info!("VIPT temporal frame={} seeded/reused/age8={:?}", self.frame, &metrics[49..52]);
+            }
+            for (id, counts) in metrics.chunks_exact(7).enumerate().skip(8) {
                 if counts[0] != 0 || counts[6] != 0 {
                     let _ = write!(rows, " {id}={counts:?}");
                 }
@@ -1000,6 +1026,7 @@ impl State {
             m.ordered.store(false, Release);
         }
         slot.ready.store(false, Relaxed);
+        slot.screen.store(0, Release);
         *slot.built.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if !slot.gate([0; 8]) {
             return Err("could not reset secondary gate".into());
@@ -1060,6 +1087,10 @@ impl State {
 }
 
 impl Sample {
+    pub(super) fn screen_history(&self, id: u64) {
+        self.slot.screen.store(id, Release);
+    }
+
     pub(super) fn verify(&self) -> bool {
         self.params[3] & 1 != 0
     }
@@ -1447,8 +1478,14 @@ mod tests {
             (54, false, false, 1),
             (55, false, false, 0), // the sun or exposure was never recorded
             (56, false, false, 1),
+            (57, false, false, 1),
+            (59, false, false, 1), // skipped frame
+            (60, false, false, 1), // replaced bank pair
+            (61, false, false, 1),
         ] {
             let slot = state.acquire(&gpu.device).unwrap();
+            assert_eq!(slot.screen.load(Acquire), 0);
+            slot.screen.store(if frame >= 60 { 10 } else { 9 }, Release);
             let hold = |reader| Hold {
                 slot: slot.clone(),
                 frame,
@@ -1479,6 +1516,10 @@ mod tests {
             }
             let read = gpu.read_buffer(&slot.gate, 0, 32);
             assert_eq!(u32::from_le_bytes(read[..4].try_into().unwrap()), expected);
+            assert_eq!(
+                u32::from_le_bytes(read[12..16].try_into().unwrap()),
+                u32::from(matches!(frame, 57 | 61))
+            );
             if expected != 0 {
                 assert_eq!(&read[16..], &[4096u32, 4096, 32, 32].map(u32::to_le_bytes).concat());
             }

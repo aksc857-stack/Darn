@@ -2,6 +2,8 @@
 //! and resolve run on the same list as NGX. Only an explicit witness
 //! requests a readback. See secondary.rs for producer ordering.
 use super::*;
+#[path = "vipt_temporal.rs"]
+pub(in crate::render) mod temporal;
 use crate::render::{
     desc::Stage,
     passes::{self, Is, plain, texture, turn},
@@ -307,6 +309,7 @@ impl Lighting {
         frame: u64,
         exposure: f32,
         reset: bool,
+        history: temporal::Request<'_>,
     ) -> Option<Output> {
         if self.disabled.load(Relaxed) {
             return None;
@@ -416,7 +419,16 @@ impl Lighting {
         let head_on = (slot.reflections && fits(f0) && f0.view_format(28, false, 0) == Some(28)
             && f0.id != face.id && f0.id != color.id && f0.id != depth.id)
             .then_some((&f0.resource, DXGI_FORMAT_R8G8B8A8_UNORM));
-        Some(slot.record(&r.device, list, &words, reads, scene.addresses, sample, head_on))
+        let temporal = sample.as_ref().and_then(|s| match history.prepare(&r.device, found, &mut slot, s, &words) {
+            Ok(active) => active,
+            Err(why) => {
+                if frame % 300 == 0 {
+                    tracing::warn!("VIPT temporal: retaining current screen light: {why}");
+                }
+                None
+            }
+        });
+        Some(slot.record(&r.device, list, &words, reads, scene.addresses, sample, head_on, temporal))
     }
 }
 
@@ -427,6 +439,7 @@ pub(in crate::render) struct Output {
 }
 
 pub(crate) struct Slot {
+    history: Option<Box<temporal::History>>,
     reflections: bool,
     control: Option<Control>,
     size: [u32; 2],
@@ -458,6 +471,7 @@ impl Slot {
         Ok(Self {
             reflections,
             control: None,
+            history: None,
             size,
             trace,
             resolve: passes::Pass::new(device, if secondary { LOCAL_SUN } else { RESOLVE }, 20, 9, 5)?,
@@ -487,6 +501,7 @@ impl Slot {
         scenes: [u64; 2],
         sample: Option<secondary::Sample>,
         head_on: Option<passes::Seen<'_>>,
+        temporal: Option<temporal::Frame<'_>>,
     ) -> Output {
         let groups = self.size.map(|n| n.div_ceil(8));
         let [a, b] = &self.samples;
@@ -543,13 +558,17 @@ impl Slot {
         all[7] = Some(rays[0]);
         all[8] = Some(rays[1]);
         clock::part("VIPT resolve");
-        self.resolve.run(device, list, words, &all, &writes, groups);
-        if let Some((control, s)) = self.control.as_mut().zip(sample.as_ref().filter(|s| s.verify())) {
-            clock::part("VIPT single-ray control");
-            control.measure(device, list, words, &all, &writes, s);
+        let proof = self.control.as_mut().zip(sample.as_ref().filter(|s| s.verify()));
+        if let (Some(t), Some(h), Some(s)) = (temporal, self.history.as_mut(), sample.as_ref()) {
+            h.run(device, list, t, &all, &writes, &s.buffers[..2], groups, proof);
         } else {
-            for (t, _) in writes {
-                turn(list, t, Is::Written, Is::Home)
+            self.resolve.run(device, list, words, &all, &writes, groups);
+            if let Some((control, s)) = proof {
+                control.measure(device, list, words, &all, &writes, s, None);
+            } else {
+                for (t, _) in writes {
+                    turn(list, t, Is::Written, Is::Home)
+                }
             }
         }
         for &(t, _) in all.iter().flatten() {
@@ -596,22 +615,25 @@ impl Control {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn measure(
         &mut self,
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList7,
-        words: &[u32; 20],
-        inputs: &[Option<passes::Seen<'_>>; 9],
+        words: &[u32],
+        inputs: &[Option<passes::Seen<'_>>],
         result: &[passes::Seen<'_>; 5],
         sample: &secondary::Sample,
+        temporal: Option<&mut passes::Pass>,
     ) {
+        clock::part("VIPT single-ray control");
         let control: [_; 5] = std::array::from_fn(|i| (&self.targets[i], result[i].1));
         for (t, _) in control {
             turn(list, t, Is::Home, Is::Written);
         }
         let buffers = &sample.buffers[..2];
         let pixels = if (sample.params[3] >> 2) & 7 > 1 { secondary::MAX_COMPARE } else { 0 };
-        self.resolve.run_with(device, list, words, inputs, &control, buffers, [1 + pixels.div_ceil(64), 1]);
+        temporal.unwrap_or(&mut self.resolve).run_with(device, list, words, inputs, &control, buffers, [1 + pixels.div_ceil(64), 1]);
         rays::barrier(list);
         let both: [_; 10] = std::array::from_fn(|i| Some(if i < 5 { result[i] } else { control[i - 5] }));
         for &(t, _) in both.iter().flatten() {
