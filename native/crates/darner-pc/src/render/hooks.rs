@@ -15,7 +15,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Acquire, O
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use super::alone;
 use super::buffers::Buffers;
 use super::clock;
 use super::device::Device;
@@ -686,41 +685,8 @@ extern "system" fn frames_shared_out(sizes: *mut [u32; 8], a: u64, b: i32) -> u6
         }
     });
     let answer = original!(O_FRAMES_SHARED_OUT, fn(*mut [u32; 8], u64, i32) -> u64, sizes, a, b);
-    // (Before anybody draws: see below.)
-    listening("the heap only the card writes", |s| cards_heap(s, false));
     HEAPS_LAID.store(true, Release);
     answer
-}
-
-/// The heap of them that only the card writes gets memory of the card's own ([`Space::cards_alone`]). `last`: it is said why not, and not tried again.
-fn cards_heap(s: &State, last: bool) {
-    static OVER: AtomicBool = AtomicBool::new(false);
-    if OVER.load(Relaxed) {
-        return;
-    }
-    // SAFETY: variables of the engine's, which it has set by the time its frame heaps have their memory; before that they are nought.
-    let (places, bytes) = unsafe {
-        let places: [u64; 3] = get(s.base + rva::FRAME_HEAPS_PLACES + 24 * rva::CARDS_HEAP);
-        (places, get::<u32>(s.base + rva::FRAME_HEAPS_BYTES + 4 * rva::CARDS_HEAP))
-    };
-    if let [at, 0, 0] = places
-        && at != 0
-        && bytes != 0
-    {
-        s.r.space.cards_heap_is(at, bytes.into());
-    }
-    let done = match places {
-        _ if !alone::wanted() => Err("DARNER_PC_RENDER_CARDS_HEAP=0".to_owned()),
-        [at, 0, 0] if at != 0 && bytes != 0 => s.r.space.cards_alone(at, bytes.into()),
-        _ => Err(format!("the engine has it at {places:x?} with {bytes} bytes")),
-    };
-    match done {
-        Ok(true) => tracing::info!("PC renderer: the frames' heap only the card writes ({} KiB) is memory of the card's own", bytes >> 10),
-        Ok(false) => {}
-        Err(_) if !last => return,
-        Err(why) => tracing::info!("PC renderer: the frames' heap only the card writes stays where the others are: {why}"),
-    }
-    OVER.store(true, Relaxed);
 }
 
 /// The frame heaps have their sizes and their memory ([`frames_shared_out`]).
@@ -772,7 +738,6 @@ extern "system" fn heaps_turn() {
     let Some(s) = STATE.get() else { return };
     super::reflex::frame_built();
     listening("the frame heaps' turn", |s| {
-        cards_heap(s, true);
         // SAFETY: the engine's image.
         let all = s.r.space.cached().map_or(Vec::new(), |c| unsafe { s.stock.unsaid(c) });
         if !all.is_empty() {

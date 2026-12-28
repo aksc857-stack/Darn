@@ -47,14 +47,12 @@ use super::targets::Targets;
 use super::textures::{Shape, Tex, Textures};
 use super::work;
 use super::decode::BufferView;
-use super::views::{BLOCK, Lowest, Mapped, NULL, RawView, SYSTEM, TITLE, Views, WORDS, short_word};
+use super::views::{BLOCK, Blocks, Mapped, NULL, RawView, SYSTEM, TITLE, Views, WORDS, short_word};
 use crate::d3d::err;
 use crate::title::get;
 
 /// A piece of the tables' buffer a recorder writes words and constants to.
 const PIECE: u64 = 64 << 10;
-/// The most bytes of a view made for one draw that its list looks at and brings with it ([`super::needed`]). Longer ones are read where they are.
-const BROUGHT: u64 = 256 << 10;
 /// Zeros that stand for constants and raw bytes nobody bound.
 const NOTHING: u64 = 1 << 20;
 /// No slot, no place, no value.
@@ -75,10 +73,6 @@ pub(crate) struct Open {
     pub(crate) marks: Vec<u64>,
     /// What its markers stand for, while the runtime keeps its commands ([`crash`]).
     pub(crate) crumbs: Vec<crash::Crumb>,
-    /// What a queue of its own takes to the title's memory when the list has run, and what the list copied there itself ([`super::back`]).
-    pub(crate) back: Vec<super::back::Row>,
-    /// The constants it brought ([`super::needed`]).
-    pub(crate) needs: super::needed::Names,
 }
 
 /// What the engine says of textures' states and of memory.
@@ -160,7 +154,7 @@ pub(crate) struct Renderer {
     pub(crate) textures: Arc<Textures>,
     pub(crate) views: Arc<Views>,
     /// Pieces of the tables' buffer behind the persistent words.
-    pieces: Lowest,
+    pieces: Blocks,
     pub(crate) programs: Programs,
     pub(crate) lists: Arc<dyn Lists>,
     pub(crate) ends: Ends,
@@ -173,25 +167,7 @@ pub(crate) struct Renderer {
     pub(crate) rays: Rays,
     estimate: Estimate,
     pub(crate) counts: Counts,
-    /// Where rows for the title's processor wait for that queue.
-    pub(super) rooms: super::back::Rooms,
     whys: Mutex<HashMap<String, u64>>,
-    /// What programs still fetch over the bus out of the frames' data, by their names and the kind of thing, since the log's last line.
-    stays: Mutex<HashMap<(String, &'static str), Stays>>,
-}
-
-/// How often something of the frames' data was named that stays in ordinary memory, with how many bytes in all, and the most at once.
-#[derive(Clone, Copy, Default)]
-struct Stays {
-    times: u64,
-    bytes: u64,
-    most: u64,
-}
-
-impl Stays {
-    fn add(&mut self, o: Stays) {
-        (self.times, self.bytes, self.most) = (self.times + o.times, self.bytes + o.bytes, self.most.max(o.most));
-    }
 }
 
 /// Makes the numbers since the start ([`Counts`], for all recorders) and those a recorder has counted since it gave its own in ([`Tally`]). A line
@@ -307,7 +283,7 @@ impl Renderer {
                 signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12)?,
                 signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, 12)?,
             ],
-            pieces: Lowest::new((views.tables.bytes - WORDS) / PIECE),
+            pieces: Blocks::new((views.tables.bytes - WORDS) / PIECE),
             nothing: Mapped::new(device, NOTHING)?,
             kept: Kept::new(space.clone()),
             rays: Rays::new(device, space.mapper())?,
@@ -323,9 +299,7 @@ impl Renderer {
             lists,
             ends: Ends::default(),
             counts: Counts::default(),
-            rooms: Default::default(),
             whys: Mutex::default(),
-            stays: Mutex::default(),
         })
     }
 
@@ -485,27 +459,7 @@ impl Renderer {
             n(&c.changes),
             n(&c.entered),
             n(&c.handed)
-        ) + &{
-            let (pieces, bytes) = self.rooms.there();
-            format!("; rows for the title's processor go by way of {pieces} pieces of the card's memory with {} MiB", bytes >> 20)
-        } + &self.stays_line()
-    }
-
-    /// Without Resizable BAR: who reads most of the frames' data over the bus. (Bytes a view shows, which can be more than a program reads.)
-    fn stays_line(&self) -> String {
-        /// So many are named.
-        const NAMED: usize = 12;
-        let all = std::mem::take(&mut *self.stays.lock().unwrap_or_else(|e| e.into_inner()));
-        if all.is_empty() {
-            return String::new();
-        }
-        let mut whole = Stays::default();
-        all.values().for_each(|s| whole.add(*s));
-        let mut all: Vec<_> = all.into_iter().collect();
-        all.sort_by_key(|(_, s)| std::cmp::Reverse(s.bytes));
-        all.truncate(NAMED);
-        let named: Vec<String> = all.into_iter().map(|((who, what), s)| format!("{who} {what} {}x {} KiB (at most {} bytes)", s.times, s.bytes >> 10, s.most)).collect();
-        format!("; of the frames' data in ordinary memory since the last line: {} views of {} KiB: {}", whole.times, whole.bytes >> 10, named.join(" | "))
+        )
     }
 }
 
@@ -535,9 +489,6 @@ pub(crate) enum Work {
     /// Arguments the card reads at a title address: of [`Work::Vertices`], [`Work::Indices`] or [`Work::Groups`] (0, 1, 3).
     Indirect { kind: usize, address: u64 },
 }
-
-/// So many bytes behind an address of its own a program is taken to write at the most.
-const FROM_AN_ADDRESS: u64 = 1 << 20;
 
 /// The pixel program that draws the lit windows of buildings far away.
 const FAR_WINDOWS: u64 = 0xa09d_cf11_2c93_45a7;
@@ -710,8 +661,6 @@ pub(crate) struct Recorder {
     meshes: u32,
     /// Our piece of the tables' buffer and our block of the ring, and what is used of them.
     piece: (u64, u64),
-    /// How far into the piece the card was told of what is there.
-    piece_sent: u64,
     ring: (u64, u32),
     /// What builds of structures work in.
     bench: Option<structures::Bench>,
@@ -719,10 +668,6 @@ pub(crate) struct Recorder {
     pub(super) skin: Option<Arc<Tex>>,
     /// A draw's own buffer view decoded by [`Self::look_up`], for [`Self::slot_of`] to write without decoding the record again.
     last_view: Option<(u64, BufferView)>,
-    /// The constants of the open list that it brings with it ([`super::space::Space::list_brings`]): their place and bytes.
-    needs: super::needed::Names,
-    /// What this thread adds to [`Renderer::stays`] when its list ends: by the pipeline's object, with its programs' names.
-    stays: HashMap<(usize, &'static str), (String, Stays)>,
     /// Words gathered for a table before they are copied into the tables' buffer.
     word_scratch: Vec<u32>,
 }
@@ -790,13 +735,10 @@ impl Recorder {
             asking: Vec::new(),
             meshes: super::drain::UNKNOWN,
             piece: (0, PIECE),
-            piece_sent: PIECE,
             ring: (0, BLOCK),
             bench: None,
             skin: None,
             last_view: None,
-            needs: Vec::new(),
-            stays: HashMap::new(),
             word_scratch: Vec::new(),
         })
     }
@@ -918,13 +860,11 @@ impl Recorder {
         self.state = 0;
         self.targets_of = None;
         self.beside.clear();
-        self.needs.clear();
         // What is left of a piece or a block goes with its frame: some frames on it is another recorder's. (Each of the engine's: a copy shows what a
         // view was then.)
         let frame = r.ends.all();
         if self.frame != frame {
-            self.piece_written();
-            (self.frame, self.piece.1, self.piece_sent, self.ring.1) = (frame, PIECE, PIECE, BLOCK);
+            (self.frame, self.piece.1, self.ring.1) = (frame, PIECE, BLOCK);
             self.copies.clear();
         }
         if std::mem::replace(&mut self.went, r.views.went()) != self.went {
@@ -956,7 +896,7 @@ impl Recorder {
             self.tracker.emit(&open.list);
             if self.compute_queue {
                 // (The frame's end is on the other queue, which this one need not have come to by then.)
-                open.back.extend(read.iter().filter_map(|t| self.put_in_place(&open.list, t, None)));
+                read.iter().for_each(|t| self.put_in_place(&open.list, t));
             } else {
                 r.textures.wrote(read);
             }
@@ -973,16 +913,6 @@ impl Recorder {
                 return;
             }
             self.tally.lists += 1;
-            self.piece_written();
-            // (Of those named again and again once, the longest.)
-            self.needs.sort_unstable_by_key(|&(at, len)| (at, std::cmp::Reverse(len)));
-            self.needs.dedup_by_key(|n| n.0);
-            open.needs = std::mem::take(&mut self.needs);
-            for &(at, len) in &open.needs {
-                // SAFETY: the engine's constants of draws it is through with describing.
-                unsafe { r.space.bring(at, u64::from(len)) };
-            }
-            self.give_stays();
             crash::sent(&mut open);
             r.lists.send(open, self.token);
         } else {
@@ -1436,33 +1366,6 @@ impl Recorder {
         true
     }
 
-    /// Notes that the program at hand reads bytes where the engine wrote them, if they are of the frames' data and that costs a way over the bus.
-    #[inline]
-    fn stays(&mut self, what: &'static str, address: u64, len: u64) {
-        if !self.r.space.over_the_bus(address) {
-            return;
-        }
-        let program = self.program.as_ref();
-        let of = self.stays.entry((program.map_or(0, |(o, _)| *o), what)).or_insert_with(|| (program.map(|(_, p)| p.names()).unwrap_or_default(), Stays::default()));
-        of.1.add(Stays { times: 1, bytes: len, most: len });
-    }
-
-    fn give_stays(&mut self) {
-        /// (Pipelines come and go.)
-        const KNOWN: usize = 4096;
-        if self.stays.values().all(|(_, s)| s.times == 0) {
-            return;
-        }
-        let mut all = self.r.stays.lock().unwrap_or_else(|e| e.into_inner());
-        for (&(_, what), (who, s)) in self.stays.iter_mut().filter(|(_, (_, s))| s.times != 0) {
-            all.entry((who.clone(), what)).or_default().add(std::mem::take(s));
-        }
-        drop(all);
-        if self.stays.len() > KNOWN {
-            self.stays.clear();
-        }
-    }
-
     /// Sees to it that memory stands behind bytes named by an address alone.
     fn reach(&self, who: &'static str, address: u64, len: u64) {
         if address != 0 && !self.r.space.backed(address, len) {
@@ -1828,7 +1731,6 @@ impl Recorder {
                 let (address, count, stride) = (get::<u64>(object + 0x38), get::<u32>(object + 8), u32::from(get::<u16>(object + 0xc)) & 0xfff);
                 let address = self.r.space.title_address(address);
                 self.reach("indices", address, u64::from(count) * u64::from(stride));
-                self.stays("indices", address, u64::from(count) * u64::from(stride));
                 (self.r.space.va(address), count * stride, stride == 4)
             };
             if self.fixed.index != Some(set) {
@@ -1861,7 +1763,6 @@ impl Recorder {
             let bytes = u64::from(stride) * u64::from(elements);
             let address = self.r.space.title_address(address) + offset;
             self.reach("vertices", address, bytes.saturating_sub(offset).max(1));
-            self.stays("vertices", address, bytes.saturating_sub(offset));
             views[n] = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: self.r.space.va(address),
                 SizeInBytes: bytes.saturating_sub(offset) as u32,
@@ -2039,42 +1940,15 @@ impl Recorder {
         let bytes = match constants {
             Some((address, size)) => Some((address, u64::from(size))),
             None => match r.views.raw_view_of(&words) {
-                RawView::Buffer(mut v) => {
-                    // (Texels of twelve bytes want windows of their own, which these addresses have not.)
-                    if !v.unordered
-                        && v.bytes() <= BROUGHT
-                        && !matches!(v.form, super::decode::Form::Typed { texel: 12, .. })
-                        && let Some((va, short, at)) = r.space.list_brings(v.address, v.bytes())
-                    {
-                        self.needs.push((at, v.bytes() as u32));
-                        v.address = short;
-                        if v.form == super::decode::Form::Raw {
-                            self.last_view = Some((record, v));
-                            let shift = u64::from(v.shift);
-                            let short = if shift % 16 == 0 { short_word(short + shift) } else { 0 };
-                            return Cell { record, slot: NONE, short, va: va + shift, known: true };
-                        }
-                    }
+                RawView::Buffer(v) => {
                     let raw = (v.form == super::decode::Form::Raw && !v.unordered)
                         .then(|| (v.address + u64::from(v.shift), v.bytes() - u64::from(v.shift)));
-                    self.stays(if v.unordered { "written" } else { "view" }, v.address, v.bytes());
                     self.last_view = Some((record, v));
                     raw
                 }
                 RawView::Other => {
-                    // (By the processor's address: the engine's own code names the frames' data so in places.)
                     // SAFETY: the caller's: a record the engine wrote.
-                    let raw = unsafe { r.views.raw_bytes(record) };
-                    if let Some((address, len)) = raw.filter(|&(_, len)| len <= BROUGHT)
-                        && let Some((va, short, at)) = r.space.list_brings(address, len)
-                    {
-                        self.needs.push((at, len as u32));
-                        return Cell { record, slot: NONE, short: if address % 16 == 0 { short_word(short) } else { 0 }, va, known: true };
-                    }
-                    if let Some((address, len)) = raw {
-                        self.stays("view", address, len);
-                    }
-                    raw
+                    unsafe { r.views.raw_bytes(record) }
                 }
                 RawView::None => None,
             },
@@ -2082,16 +1956,6 @@ impl Recorder {
         match bytes {
             Some((address, len)) => {
                 let address = r.space.title_address(address);
-                if constants.is_some()
-                    && address % 256 == 0
-                    && let Some((va, short, at)) = r.space.list_brings(address, len)
-                {
-                    self.needs.push((at, len as u32));
-                    return Cell { record, slot: NONE, short: short_word(short), va, known: true };
-                }
-                if constants.is_some() {
-                    self.stays("constants", address, len);
-                }
                 let (short, va) = match r.space.known_bytes(address, len) {
                     Some((va, short)) => (if short != 0 { short_word(short) } else { 0 }, va),
                     None => {
@@ -2120,26 +1984,6 @@ impl Recorder {
         if self.r.views.is_coming(slot) {
             self.r.views.bring(slot);
         }
-        self.may_write(slot);
-    }
-
-    /// The program at hand is given the view in the slot: if it could write constants of the frames' data through it, those are not the card's own
-    /// any more. (For what is looked up from here on: a table that was looked up before keeps its places to the list's end.)
-    #[inline]
-    fn may_write(&self, slot: u32) {
-        if let Some((address, bytes)) = self.r.views.written_through(slot) {
-            self.card_writes("a view", address, bytes);
-        }
-    }
-
-    #[cold]
-    fn card_writes(&self, what: &str, address: u64, bytes: u64) {
-        self.r.space.card_writes(address, bytes, || self.given(what));
-    }
-
-    /// For the log.
-    fn given(&self, what: &str) -> String {
-        format!("{what} given to {}", self.program.as_ref().map_or_else(|| "a program".to_owned(), |(_, p)| p.names()))
     }
 
     /// The slot with the view of an entry, made now if it is a draw's own.
@@ -2321,24 +2165,13 @@ impl Recorder {
         slot
     }
 
-    /// What was put into the piece since this was last asked is all there: the card may have it.
-    fn piece_written(&mut self) {
-        let from = self.piece_sent;
-        if from < self.piece.1 {
-            self.r.views.tables.wrote(self.piece.0 + from, self.piece.1 - from);
-        }
-        self.piece_sent = self.piece.1;
-    }
-
     /// Room in the tables' buffer: its place there and where to write.
     fn room(&mut self, bytes: u64, align: u64) -> (u64, *mut u32) {
         debug_assert!(bytes <= PIECE);
         let mut at = self.piece.1.next_multiple_of(align);
         if at + bytes > PIECE {
-            self.piece_written();
             self.piece.0 = WORDS + self.r.pieces.take() * PIECE;
             at = 0;
-            self.piece_sent = 0;
         }
         self.piece.1 = at + bytes;
         let place = self.piece.0 + at;
@@ -2359,12 +2192,6 @@ impl Recorder {
                 // SAFETY: the caller's.
                 let slot = unsafe { self.slot_of(n, i, e) };
                 self.bring(slot);
-            }
-        } else if r.views.any_writes() {
-            for &(_, e) in numbers {
-                // SAFETY: the caller's.
-                let slot = unsafe { self.slot_of(n, i, e) };
-                self.may_write(slot);
             }
         }
         let run = self.tables[n][i].run;
@@ -2448,7 +2275,6 @@ impl Recorder {
                     let word = if half {
                         let twin = self.ring_slots(1);
                         if c.record != 0 && r.views.twin(twin, c.record) {
-                            self.may_write(twin);
                             r.views.slot_word(twin, packed)
                         } else {
                             let slot = self.slot_after_cell(n, i, e, c);
@@ -2538,11 +2364,6 @@ impl Recorder {
                     if i < count {
                         let address = r.space.title_address(ctx!(self, values + 8 * usize::from(i)));
                         self.reach("a root address", address, 4);
-                        self.stays("address", address, 0);
-                        if matches!(kind, Kind::Unordered) && r.space.asks_who_writes(address, 4) {
-                            // (Nothing says how far it goes.)
-                            r.space.card_writes_from(address, FROM_AN_ADDRESS, || self.given("an address"));
-                        }
                         va = r.space.va(address);
                     }
                     self.set(list, n, v.param, kind, if va == 0 { nothing } else { va });

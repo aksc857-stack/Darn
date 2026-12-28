@@ -317,9 +317,6 @@ pub(crate) mod rva {
     pub(super) const FRAMES_WANTED: usize = 0xA94_3918;
     /// The frame heaps in the second and third part, six words (the first is none): bytes left << 32 | bytes in use.
     pub(in crate::render) const FRAME_HEAPS: usize = 0x77A_E340;
-    /// The heap of them that only the card writes, and the three places a heap can lie in by turns (0: it has fewer).
-    pub(in crate::render) const CARDS_HEAP: usize = 4;
-    pub(in crate::render) const FRAME_HEAPS_PLACES: usize = 0x77A_E1D0;
     /// The bytes of each.
     pub(in crate::render) const FRAME_HEAPS_BYTES: usize = 0x77A_E260;
     /// Where they begin, one address each.

@@ -8,8 +8,6 @@ use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU32;
 
-use super::super::back::{self, Room, Row};
-use super::super::card;
 use super::super::decode::{compressed, family, pc_format, unit};
 use super::super::files::FileTexture;
 use super::super::files;
@@ -361,7 +359,6 @@ impl Recorder {
         self.reach("a copy", from, len);
         let list = self.list();
         self.tracker.emit(&list);
-        r.space.card_writes(to, len, || "a copy of bytes".to_owned());
         while len != 0 {
             let place = |a: u64| r.space.place_of_any(a).ok_or_else(|| "bytes outside the title's space".to_owned());
             let ((a, a_at), (b, b_at)) = (place(to)?, place(from)?);
@@ -377,9 +374,8 @@ impl Recorder {
     }
 
     /// Rows of a texture of ours into the title's memory at `address`: the card's copy, once the memory is shown to it.
-    /// (`shown`: whether it is. `by`: they go by way of a room, from so many bytes on.) What the queues have to know of
-    /// them ([`Open::back`]).
-    fn rows_to(&self, list: &ID3D12GraphicsCommandList7, t: &Tex, part: u32, rows: Rows, shown: Result<bool, String>, by: Option<(&Arc<Room>, &mut u64)>) -> Result<Row, String> {
+    /// (`shown`: whether it is.)
+    fn rows_to(&self, list: &ID3D12GraphicsCommandList7, t: &Tex, part: u32, rows: Rows, shown: Result<bool, String>) -> Result<(), String> {
         let (r, Rows { address, bytes, footprint }) = (self.shared(), rows);
         match shown {
             Ok(true) => {}
@@ -390,26 +386,13 @@ impl Recorder {
         if at % u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) != 0 || r.space.room(address) < bytes {
             return Err(format!("rows for the processor at a place no copy goes to: {:#x}", at % 4096));
         }
-        // (Behind the last texel nothing is ours to write.)
-        let format = footprint.Format.0 as u32;
-        let block = if compressed(format) { 4 } else { 1 };
-        let last = u64::from(footprint.Width.div_ceil(block)) * u64::from(unit(format));
-        let written = bytes - u64::from(footprint.RowPitch) + last;
-        let (row, to, at) = match by {
-            Some((room, used)) => {
-                let from = *used;
-                *used = (from + bytes).next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT.into());
-                (Row { room: Some(room.clone()), from, to: buffer.clone(), at, bytes: written }, room.buffer.clone(), from)
-            }
-            None => (Row { room: None, from: 0, to: buffer.clone(), at, bytes: written }, buffer.clone(), at),
-        };
-        let to = Spot { resource: to, rows: Some(D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: at, Footprint: footprint }), part: 0 };
+        let to = Spot { resource: buffer.clone(), rows: Some(D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: at, Footprint: footprint }), part: 0 };
         let from = Spot { resource: t.resource.clone(), rows: None, part };
         // SAFETY: a texture at home, rows inside a live buffer over the title's memory.
         unsafe { list.CopyTextureRegion(&to.api(), 0, 0, 0, &from.api(), None) };
         r.textures.counts.rows.fetch_add(1, Relaxed);
         r.textures.counts.row_bytes.fetch_add(bytes, Relaxed);
-        Ok(row)
+        Ok(())
     }
 
     /// What the frame's lists wrote into textures that the title's processor reads in place is there for it when the frame is through.
@@ -431,18 +414,9 @@ impl Recorder {
         self.mark(clock::ROWS, || "rows for the title's processor".into());
         let list = self.list();
         self.tracker.emit(&list);
-        // By way of the card's own memory, from where another queue takes them over the bus: this one goes on meanwhile.
-        let align = u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-        let bytes: u64 = written.iter().filter_map(|t| t.in_place.as_ref()).map(|p| p.rows.bytes.next_multiple_of(align)).sum();
-        let r = self.shared();
-        let room = back::wanted().then(|| r.rooms.take(&r.device, bytes, card::full())).flatten();
-        let (mut used, mut behind) = (0, Vec::new());
         for t in &written {
-            behind.extend(self.put_in_place(&list, t, room.as_ref().map(|room| (room, &mut used))));
+            self.put_in_place(&list, t);
             self.tracker.after_visit(t, Range::whole(t));
-        }
-        if let Some(open) = &mut self.open {
-            open.back.append(&mut behind);
         }
         self.tracker.memory();
         self.worked = true;
@@ -490,9 +464,9 @@ impl Recorder {
     }
 
     /// One of those, in a list that has it at home.
-    pub(super) fn put_in_place(&self, list: &ID3D12GraphicsCommandList7, t: &Arc<Tex>, by: Option<(&Arc<Room>, &mut u64)>) -> Option<Row> {
+    pub(super) fn put_in_place(&self, list: &ID3D12GraphicsCommandList7, t: &Arc<Tex>) {
         // (One given up since it was written: nobody reads it there.)
-        let p = t.in_place.as_ref().filter(|p| !p.given_up())?;
+        let Some(p) = t.in_place.as_ref().filter(|p| !p.given_up()) else { return };
         let shown = p.show(&self.r.space);
         // A buffer of the card's lay there until now, and lists that still run may read it. (That memory goes between two frames, so what an
         // asynchronous list wrote is not looked for again before the next frame's end either.) Not every texture is written each frame: one that was
@@ -500,11 +474,11 @@ impl Recorder {
         if shown == Ok(false) && p.waits() {
             self.r.textures.counts.rows_later.fetch_add(1, Relaxed);
             self.r.textures.wrote(vec![t.clone()]);
-            return None;
+            return;
         }
-        self.rows_to(list, t, 0, p.rows, shown, by)
-            .inspect_err(|why| self.r.why_of(why.split(':').next().unwrap_or(why), || format!("{why}: {:?} at {:#x}", t.title, p.rows.address)))
-            .ok()
+        if let Err(why) = self.rows_to(list, t, 0, p.rows, shown) {
+            self.r.why_of(why.split(':').next().unwrap_or(&why), || format!("{why}: {:?} at {:#x}", t.title, p.rows.address));
+        }
     }
 
     /// A level of a slice of a texture of ours for an item of the engine's, which its processor reads from: rows at its pitch.
@@ -536,14 +510,10 @@ impl Recorder {
         let bytes = u64::from(pitch) * u64::from(rows);
         // (Whose memory that is, or until when, nobody says.)
         let shown = self.shared().space.show(to, bytes, Wants::Always("rows for the processor"));
-        let done = self.rows_to(&list, t, level + slice * mips, Rows { address: to, bytes, footprint: at.Footprint }, shown, None);
+        let done = self.rows_to(&list, t, level + slice * mips, Rows { address: to, bytes, footprint: at.Footprint }, shown);
         self.leave(&sides);
         self.worked = true;
-        let row = done?;
-        if let Some(open) = &mut self.open {
-            open.back.push(row);
-        }
-        Ok(())
+        done
     }
 
     /// The copy of one item of the engine's, for its processor: bytes to an address, from an object of its. (It copies the memory. What the card wrote
@@ -608,7 +578,6 @@ impl Recorder {
             let (m, mut at) = r.uploads.take(len, 16)?;
             std::ptr::copy_nonoverlapping(get::<*const u8>(from + end::OBJECT), (m.cpu + at as usize) as *mut u8, len as usize);
             self.reach("an update", address, len);
-            r.space.card_gets(address, len);
             let list = self.list();
             self.tracker.emit(&list);
             while len != 0 {
@@ -822,10 +791,7 @@ impl Recorder {
         let block = if compressed(format) { 4 } else { 1 };
         let [width, height, depth, pitch] = [half(7).max(1).next_multiple_of(block), half(8).max(1).next_multiple_of(block), half(9).max(1), half(10)];
         let at = address + said[2];
-        let len = u64::from(pitch) * u64::from(height / block) * u64::from(depth);
-        self.reach("rows of a texture", at, len);
-        // (To them or from them.)
-        self.r.space.card_gets(at, len);
+        self.reach("rows of a texture", at, u64::from(pitch) * u64::from(height / block) * u64::from(depth));
         let (buffer, offset) = self.r.space.place_of_any(at).ok_or("rows outside the title's space")?;
         Ok(Spot {
             resource: buffer.clone(),
@@ -989,7 +955,6 @@ impl Recorder {
                 let list = self.list();
                 self.tracker.emit(&list);
                 self.reach("a clock's result", to, 8);
-                r.space.card_gets(to, 8);
                 match (r.queries.clock(&r.device), r.space.place_of_any(to)) {
                     (Ok((heap, n)), Some((buffer, at))) => {
                         list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, n);
@@ -1059,7 +1024,6 @@ impl Recorder {
             for (from, count) in runs {
                 let to = address + 8 * u64::from(from);
                 self.reach("a query's result", to, 8 * u64::from(count));
-                r.space.card_gets(to, 8 * u64::from(count));
                 match r.space.place_of_any(to) {
                     Some((buffer, at)) => list.ResolveQueryData(&heap, kind, from, count, buffer, at),
                     None => r.why("answers to queries outside the space"),

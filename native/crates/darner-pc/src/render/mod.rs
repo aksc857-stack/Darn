@@ -21,9 +21,7 @@
 //!   [`broken`]: those its compiler crashes on.
 mod ahead;
 mod alike;
-mod alone;
 mod away;
-mod back;
 pub mod bindings;
 mod broken;
 pub(crate) mod buffers;
@@ -46,8 +44,6 @@ pub(crate) mod created;
 pub mod desc;
 pub(crate) mod dlss;
 pub(crate) mod neural;
-mod needed;
-mod later;
 mod neural_direct;
 mod dlssg;
 mod many;
@@ -86,7 +82,6 @@ pub(crate) mod hdr;
 mod hooks;
 pub(crate) mod kept;
 pub(crate) mod labels;
-mod lines;
 pub(crate) mod laid;
 mod lead;
 mod lend;

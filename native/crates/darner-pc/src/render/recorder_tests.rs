@@ -56,17 +56,13 @@ impl Lists for AtOnce {
             let list: ID3D12GraphicsCommandList = self.gpu.device.CreateCommandList(0, kind, &a, None).unwrap();
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
-            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), back: Vec::new(), needs: Vec::new() })
+            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new() })
         }
     }
     fn send(&self, open: Open, token: usize) {
         let allocator = self.open.lock().unwrap().remove(&open.number);
         listing::ran(open.name, 0);
         self.gpu.execute(&open.list);
-        if !open.back.is_empty() {
-            // SAFETY: places inside live buffers; it is waited for.
-            self.gpu.run(|l| open.back.iter().filter_map(|r| Some((r, r.room.as_ref()?))).for_each(|(r, room)| unsafe { l.CopyBufferRegion(&r.to, r.at, &room.buffer, r.from, r.bytes) }));
-        }
         drop(allocator);
         self.ran.lock().unwrap().tokens.push(token);
     }
@@ -189,11 +185,6 @@ fn words(w: &[u32]) -> Vec<u8> {
 
 impl Desk {
     fn new(name: &str, programs: &[(u64, u8, u8, Vec<u8>, Vec<u8>)], objects: &[Object]) -> Option<Desk> {
-        Desk::with(name, programs, objects, false)
-    }
-
-    /// `copies`: as on a card whose memory the processor cannot write in place, whatever this one can.
-    fn with(name: &str, programs: &[(u64, u8, u8, Vec<u8>, Vec<u8>)], objects: &[Object], copies: bool) -> Option<Desk> {
         let gpu = Arc::new(Gpu::get()?);
         let mut m = Memory(Vec::new());
         // (As large as the engine's: what lies in it is told from what is made for a draw by its address.)
@@ -222,13 +213,13 @@ impl Desk {
             query_ended,
             time_ended: query_ended,
         };
-        let space = Arc::new(if copies { Space::by_copies(&gpu.device) } else { Space::new(&gpu.device) }.expect("the space"));
+        let space = Arc::new(Space::new(&gpu.device).expect("the space"));
         let arena = space.arena(ARENA, (1 << 20) + (64 << 10), 1 << 20, 1 << 20).expect("the arena");
         for address in [HIGH, RESULTS] {
             space.hold(address, 1 << 16).expect("memory");
         }
         let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
-        let tables = Arc::new(space.near_card(WORDS + 16 * PIECE, WORDS + 16 * PIECE).expect("the tables' buffer"));
+        let tables = Arc::new(space.near(WORDS + 16 * PIECE).expect("the tables' buffer"));
         let files = Files::new(&gpu.device).expect("the books");
         let views = Views::new(&gpu.device, space.clone(), textures.clone(), tables, files).expect("views");
         let descriptions: Vec<Arc<[u8]>> = objects.iter().map(description).collect();
@@ -428,16 +419,15 @@ fn only_the_far_windows_wait_unasked() {
 
 #[test]
 fn a_dispatch_reads_everything_the_engine_bound() {
-    let _listed = listing::TESTED.lock().unwrap_or_else(|e| e.into_inner());
     for (flags, raw) in [(0, "plain_raw"), (1, "packed_raw")] {
         let Some(code) = compiled("cs_6_6", &format!("#define raw {raw}\n#define OWN_VIEW\n{FINDS}{READS}")) else { return };
-        if !reads(raw, flags, code.clone(), false) || !reads(&format!("{raw}_by_copies"), flags, code, true) {
+        if !reads(raw, flags, code) {
             return;
         }
     }
 }
 
-fn reads(name: &str, flags: u32, code: Vec<u8>, copies: bool) -> bool {
+fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     let data = Data {
         stage: COMPUTE,
         // (Number, title's parameter, source, dword.)
@@ -458,7 +448,7 @@ fn reads(name: &str, flags: u32, code: Vec<u8>, copies: bool) -> bool {
         ..Data::default()
     };
     let object = Object { programs: vec![(5, 0xc0de)], parts: vec![] };
-    let Some(mut d) = Desk::with(name, &[(0xc0de, 3, 0, data.written(), code)], &[object], copies) else { return false };
+    let Some(mut d) = Desk::new(name, &[(0xc0de, 3, 0, data.written(), code)], &[object]) else { return false };
     persistent(&d);
     let floats = |f: [f32; 8]| f.map(f32::to_bits);
     d.write(HIGH + 0x100, &[0, 70, 71, 72, 73]);
@@ -551,41 +541,6 @@ fn reads(name: &str, flags: u32, code: Vec<u8>, copies: bool) -> bool {
         assert!(tokens.len() > 2 && tokens.iter().all(|t| *t == tokens[0]), "{tokens:x?}");
     }
 
-    // Bytes and constants of the frames' data that a draw names are what they are when its list ends, wherever the card has them. The next list looks
-    // again, also at what nobody bound anew.
-    let of_arena = super::super::records::of_object(false, Name::of(api::buffer(ARENA + 0x480, 12)), None, super::super::records::NOWHERE);
-    let of_arena = d.m.of(of_arena.expect("a record of the view"));
-    d.bind(0, 8, of_arena);
-    d.raise(engine::table_bits(0));
-    for n in 0..3 {
-        // SAFETY: as above.
-        unsafe { d.rec.dispatch([1, 1, 1], None) };
-        d.arena_words(0x480, &[555 + n]);
-        d.arena_words(0x300, &[0, 990 + n]);
-        (want[18], want[1]) = (555 + n, 990 + n);
-        assert_eq!(d.results(want.len()), want, "{n}");
-    }
-    let line = d.r.space.line();
-    assert!(!copies || line.contains("; constants in ") && !line.contains(": 0 looked at"), "{line}");
-    // One of more bytes than a list looks at is read where the engine wrote it, and the log says whose it is.
-    let long = super::super::records::of_object(false, Name::of(api::buffer(ARENA + 0x480, 300 << 10)), None, super::super::records::NOWHERE);
-    let long = d.m.of(long.expect("a record of the view"));
-    d.bind(0, 8, long);
-    d.raise(engine::table_bits(0));
-    d.r.line();
-    // SAFETY: as above.
-    unsafe { d.rec.dispatch([1, 1, 1], None) };
-    assert_eq!(d.results(want.len()), want);
-    let line = d.r.line();
-    assert!(!copies || line.contains(" view 1x 300 KiB (at most 307200 bytes)"), "{line}");
-    (want[18], want[1]) = (111, 99);
-    d.bind(0, 8, own_record);
-    d.raise(engine::table_bits(0));
-    d.arena_words(0x300, &[0, 99]);
-    // SAFETY: as above.
-    unsafe { d.rec.dispatch([1, 1, 1], None) };
-    assert_eq!(d.results(want.len()), want);
-
     // The number of groups by an address of the card's: none is a dispatch of nothing.
     d.write(HIGH + 0x2000, &[0, 1, 1, 1, 1, 1]);
     let looks = crate::render::sheet::Programs::new(&d.gpu.device).unwrap();
@@ -609,20 +564,12 @@ fn reads(name: &str, flags: u32, code: Vec<u8>, copies: bool) -> bool {
     let ours: Vec<&str> = lines.iter().map(|l| l.split('.').next().unwrap()).collect();
     assert_eq!(ran.split(' ').filter(|n| ours.contains(n)).collect::<Vec<_>>(), ours);
     let bytes = d.r.bytes_at(HIGH + 0x2000, 24);
-    // (With copies the bytes are looked for where the engine wrote them, and these are at an address of the test's alone.)
-    let there = bytes.starts_with("     0: 00000000 00000001 00000001 00000001 | 0.000000e0 1.4") && bytes.lines().count() == 2;
-    assert!(there || copies && bytes == "  no memory\n", "{bytes}");
+    assert!(bytes.starts_with("     0: 00000000 00000001 00000001 00000001 | 0.000000e0 1.4") && bytes.lines().count() == 2, "{bytes}");
     for (line, end) in lines.iter().zip([format!("dispatch at {:#x}", HIGH + 0x2000), format!("dispatch at {:#x}", HIGH + 0x200c)]) {
         assert!(line.contains(" cs=") && line.contains(&end), "{line}");
     }
     assert!(lines[0].ends_with(" ARGS [0, 1, 1]") && lines[1].ends_with(" ARGS [1, 1, 1]"), "{list}");
     println!("{list}");
-    if copies {
-        // (What follows is copied from where the engine wrote it, and there is no memory at these addresses of the test's.)
-        d.rec.end();
-        d.quiet();
-        return true;
-    }
     // Constants that begin between two multiples of 256, as in the game's files: read by their address, and from one copy both as a root
     // view and through a slot, for as long as nobody writes them.
     let between = HIGH + 0x1250;
@@ -867,7 +814,6 @@ fn drawing(topology: u32, pixel: u64, writes: bool) -> Object {
 /// Draws of every kind into one picture, read by a dispatch after a barrier of the engine's.
 #[test]
 fn draws_of_every_kind_make_the_picture_they_should() {
-    let _listed = listing::TESTED.lock().unwrap_or_else(|e| e.into_inner());
     let _one = crate::render::rr::MEASURES.lock().unwrap_or_else(|e| e.into_inner());
     let quad = format!("#define QUAD\n{FINDS}{COLOURS}");
     let sources = [("vs_6_0", PLACES), ("ps_6_6", &format!("{FINDS}{COLOURS}")), ("ps_6_6", &quad), ("ps_6_0", SHOWS_DEPTH), ("cs_6_0", READS_PICTURE), ("cs_6_0", WRITES_PICTURE)];
@@ -1712,116 +1658,3 @@ mod structures;
 mod estimate;
 #[path = "smooth_hook_tests.rs"]
 mod smooth;
-
-/// The engine has a view to write the whole block of the frames' data through from the start, and that alone writes nothing: the draws' constants are the
-/// card's own until a program is given such a view (in a register, or by its number in the heap) or an address there, or bytes are copied there.
-#[test]
-fn constants_stay_the_cards_own_until_a_program_is_given_the_means_to_write_there() {
-    const REGISTER: &str = "
-        cbuffer W : register(b0) { uint4 w[1]; };
-        RWByteAddressBuffer o : register(u0, space2);
-        [numthreads(1, 1, 1)] void main() { if (w[0].x == 7) o.Store(0, 1); }";
-    let number = format!(
-        "{FINDS}
-        cbuffer W : register(b0) {{ uint4 w[1]; }};
-        [numthreads(1, 1, 1)] void main() {{
-            RWByteAddressBuffer o = ResourceDescriptorHeap[entry(w[0].y, 1)];
-            if (w[0].x == 7) o.Store(0, 1);
-        }}"
-    );
-    const ADDRESS: &str = "
-        cbuffer W : register(b0) { uint4 w[1]; };
-        RWByteAddressBuffer o : register(u4, space1);
-        [numthreads(1, 1, 1)] void main() { if (w[0].x == 7) o.Store(0, 1); }";
-    let sources = [("cs_6_0", REGISTER), ("cs_6_6", number.as_str()), ("cs_6_0", ADDRESS)];
-    let code: Vec<_> = sources.iter().map_while(|(profile, source)| compiled(profile, source)).collect();
-    let Ok([register, number, address]) = <[Vec<u8>; 3]>::try_from(code) else { return };
-    let a = u32::from(TABLE_A);
-    let words = vec![[0, u32::from(CONSTANTS), FROM_CONSTANTS, 0], [1, a, TABLE, 0]];
-    let of = |data: Data| Data { words: words.clone(), ..data }.written();
-    let programs = [
-        (0x61, 3, 0, of(Data { uavs: vec![[0, a, 1, 11]], ..Data::of(COMPUTE) }), register),
-        (0x62, 3, 0, of(Data { slot_views: vec![[a, 1]], roots: [vec![], vec![252, 253], vec![]], ..Data::of(COMPUTE) }), number),
-        (0x63, 3, 0, of(Data { roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::of(COMPUTE) }), address),
-    ];
-    for how in ["register", "number", "address", "copy"] {
-        let objects = [0x61, 0x62, 0x63].map(|program| Object { programs: vec![(5, program)], parts: vec![] });
-        let Some(mut d) = Desk::with(&format!("frames-written-{how}"), &programs, &objects, true) else { return };
-        let to_write = |address| BufferView { unordered: true, form: Form::Raw, address, count: 64, shift: 0, stride: 1 };
-        assert!(d.r.views.buffer(40, &BufferView { count: (1 << 20) / 4, ..to_write(ARENA) }) && d.r.views.buffer(41, &to_write(HIGH)));
-        let of_dispatches = d.layout(2, &[], &[(2, 1)], &[]);
-        let object = ["register", "number", "address"].iter().position(|h| *h == how).unwrap_or(0) + 1;
-        let p = d.m.take(0x130);
-        put(p + 0xe8, of_dispatches);
-        put(p + 0x108, [TABLE_A, 0xff, 0xff, 0xff]);
-        put(p + 0x10e, [CONSTANTS, 4]);
-        put(p + 0x112, [ROOT_UAV, 1]);
-        put(p + 0x120, object);
-        d.set(at::PROGRAM, p);
-        let mut run = |d: &mut Desk, view: u32, address: u64| {
-            d.bind(1, 2, d.record(view));
-            d.set(Pipe::Compute.values().3, address);
-            d.raise(engine::table_bits(0));
-            // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
-            unsafe { d.rec.dispatch([1, 1, 1], None) };
-        };
-        let apart = |d: &Desk| d.r.space.list_brings(ARENA + 0x100, 256).is_some();
-        // A program that writes elsewhere, with the engine's view of the block there all the time.
-        run(&mut d, 41, RESULTS);
-        assert!(apart(&d), "{how}: a view nobody was given");
-        match how {
-            // SAFETY: as above.
-            "copy" => d.rec.copy_bytes(ARENA + 0x100, RESULTS, 16).expect("copied"),
-            "address" => run(&mut d, 41, ARENA + 0x100),
-            _ => run(&mut d, 40, RESULTS),
-        }
-        assert!(!apart(&d), "{how}: the card writes there");
-        d.rec.end();
-        d.quiet();
-    }
-    // Once it is known where the heap is that only the card writes: neither a view of the whole block nor room in that heap takes constants away. A
-    // view of a part elsewhere does.
-    for (how, object) in [("register", 1usize), ("number", 2), ("address", 3)] {
-        let objects = [0x61, 0x62, 0x63].map(|program| Object { programs: vec![(5, program)], parts: vec![] });
-        let Some(mut d) = Desk::with(&format!("frames-whole-{how}"), &programs, &objects, true) else { return };
-        const HEAP: u64 = 0x8_0000;
-        d.r.space.cards_heap_is(d.arena as u64 + HEAP, 0x2_0000);
-        // What lies in it is read where the card writes it, also while it has no memory of its own. What ends or begins beside it is brought.
-        let brought = |at: u64, len: u64| d.r.space.list_brings(ARENA + at, len).is_some();
-        let inside = [(HEAP, 256), (HEAP + 0x1_ff00, 256), (HEAP - 256, 512), (HEAP + 0x1_ff00, 512)].map(|(at, len)| brought(at, len));
-        assert_eq!((inside, brought(HEAP - 256, 256), brought(HEAP + 0x2_0000, 256)), ([false; 4], true, true), "{how}");
-        let view = |address, bytes: u32| BufferView { unordered: true, form: Form::Raw, address, count: bytes / 4, shift: 0, stride: 1 };
-        for (place, address, bytes) in [(40, ARENA, 0x11_0000), (41, HIGH, 256), (42, ARENA + HEAP + 512, 0x1_0000), (43, ARENA + 0x100, 256)] {
-            assert!(d.r.views.buffer(place, &view(address, bytes)));
-        }
-        let of_dispatches = d.layout(2, &[], &[(2, 1)], &[]);
-        let p = d.m.take(0x130);
-        put(p + 0xe8, of_dispatches);
-        put(p + 0x108, [TABLE_A, 0xff, 0xff, 0xff]);
-        put(p + 0x10e, [CONSTANTS, 4]);
-        put(p + 0x112, [ROOT_UAV, 1]);
-        put(p + 0x120, object);
-        d.set(at::PROGRAM, p);
-        let of = |how: &str, view: u32, address: u64| if how == "address" { (41, address) } else { (view, RESULTS) };
-        // (The last kilobyte of that heap: nothing says that it goes no further.)
-        for (view, address, stays) in [(40, ARENA + HEAP, true), (42, ARENA + HEAP + 0x1_fc00, true), (43, ARENA + 0x100, false)] {
-            let (view, address) = of(how, view, address);
-            d.bind(1, 2, d.record(view));
-            d.set(Pipe::Compute.values().3, address);
-            d.raise(engine::table_bits(0));
-            // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
-            unsafe { d.rec.dispatch([1, 1, 1], None) };
-            let apart = |at: u64| d.r.space.list_brings(ARENA + at, 256).is_some();
-            assert_eq!([apart(0x100), apart(0xf_0000)], [stays; 2], "{how}: {view} {address:#x}");
-        }
-        d.rec.end();
-        d.quiet();
-    }
-    // A slot that shows something else by then is no way to write there.
-    let Some(d) = Desk::with("frames-written-before", &programs, &[], true) else { return };
-    let view = BufferView { unordered: true, form: Form::Raw, address: ARENA, count: 64, shift: 0, stride: 1 };
-    assert!(d.r.views.buffer(40, &view) && d.r.views.buffer(40, &BufferView { unordered: false, ..view }));
-    assert_eq!(d.r.views.written_through(40), None);
-    assert!(d.r.views.buffer(40, &view));
-    assert_eq!((d.r.views.written_through(40), d.r.views.written_through(40)), (Some((ARENA, 256)), None));
-}

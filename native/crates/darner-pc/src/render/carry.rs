@@ -6,21 +6,15 @@
 //!
 //! Some 70 writes with 10 MiB make up a frame. They are gathered for a moment and copied by a thread that does nothing else ([`Carrier::work`]), or at
 //! the latest when lists are submitted.
-//!
-//! One piece of memory serves one batch after the other ([`Stock`]), as most batches are far smaller than it: else a few dozen small ones on their way
-//! at once hold hundreds of MiB, nearly all of it empty. And a new piece is made while nobody who writes or submits stands behind it, as Windows can
-//! take milliseconds for that.
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
-use super::later::Later;
-use super::lines::Lines;
 use crate::d3d::err;
 
 /// The bytes wait for their copy in pieces of memory of this size.
@@ -31,8 +25,6 @@ const FULL: u64 = 32 << 20;
 const MOST: u64 = 256 << 20;
 /// So many pieces of memory stay when nothing is in them.
 const KEPT: usize = 8;
-/// So many of them are there ahead of need.
-const AHEAD: usize = 2;
 /// So long others may come with the first.
 const GATHER: Duration = Duration::from_micros(300);
 
@@ -40,69 +32,6 @@ struct Chunk {
     buffer: ID3D12Resource,
     cpu: usize,
 }
-
-/// The pieces of memory: the one that is being filled, and those with nothing in them. Batches share them, and one is free when the last batch with
-/// bytes in it is through.
-struct Stock<C> {
-    /// And how much of it is taken.
-    open: Option<(Arc<C>, u64)>,
-    free: Vec<C>,
-}
-
-impl<C> Default for Stock<C> {
-    fn default() -> Stock<C> {
-        Stock { open: None, free: Vec::new() }
-    }
-}
-
-impl<C> Stock<C> {
-    /// A place for up to `len` bytes: the piece of memory, where in it, and for how many. `None`: a new one has to be made ([`Self::add`]).
-    fn room(&mut self, len: u64) -> Option<(Arc<C>, u64, u64)> {
-        // (Nobody else has it, so nothing in it is waited for: from the start again. Others get it only from here, under the same lock.)
-        if let Some((chunk, used)) = &mut self.open
-            && Arc::get_mut(chunk).is_some()
-        {
-            *used = 0;
-        }
-        if self.open.as_ref().is_none_or(|(_, used)| *used >= CHUNK) {
-            let next = self.free.pop()?;
-            // (The full one goes with the last batch that has it.)
-            self.open = Some((Arc::new(next), 0));
-        }
-        let (chunk, used) = self.open.as_mut()?;
-        let (from, n) = (*used, (CHUNK - *used).min(len));
-        *used = (from + n).next_multiple_of(16);
-        Some((chunk.clone(), from, n))
-    }
-
-    fn add(&mut self, chunk: C) {
-        self.free.push(chunk);
-    }
-
-    /// A batch is through with these. Gives back what is too much, for the caller to let go of where nobody waits for him.
-    fn back(&mut self, chunks: Vec<Arc<C>>) -> Vec<C> {
-        self.free.extend(chunks.into_iter().filter_map(Arc::into_inner));
-        let more = self.free.len().saturating_sub(KEPT);
-        self.free.drain(..more).collect()
-    }
-}
-
-/// Memory the processor writes without end, piece by piece, and what the card has in its place ([`super::cached`]). Its bytes need no chunk: they are
-/// copied from where they lie, so what goes over is the newest there is. That is what a cache would write back, too.
-pub(crate) struct Area {
-    pub(super) from: ID3D12Resource,
-    pub(super) to: ID3D12Resource,
-    /// Where it begins in `to`.
-    pub(super) at: u64,
-    pub(super) lines: Lines,
-    /// The memory there is made as something comes, not all at once.
-    pub(super) later: Option<Arc<Later>>,
-}
-
-// SAFETY: D3D12 resources are free-threaded.
-unsafe impl Send for Area {}
-// SAFETY: as above.
-unsafe impl Sync for Area {}
 
 /// One copy: where to, and where its bytes wait.
 struct Piece {
@@ -118,7 +47,9 @@ struct Piece {
 /// What goes with the next list.
 #[derive(Default)]
 struct Batch {
-    chunks: Vec<Arc<Chunk>>,
+    chunks: Vec<Chunk>,
+    /// Of the last one.
+    used: u64,
     pieces: Vec<Piece>,
     /// Where the pieces go since the last one that lay over another, by title address. None of them lies over another.
     places: BTreeMap<u64, u64>,
@@ -143,7 +74,7 @@ impl Batch {
 #[derive(Default)]
 struct Books {
     batch: Batch,
-    stock: Stock<Chunk>,
+    free: Vec<Chunk>,
     /// The thread that sends sleeps until somebody wakes it.
     asleep: bool,
 }
@@ -156,7 +87,7 @@ struct List {
 struct Sent {
     value: u64,
     bytes: u64,
-    chunks: Vec<Arc<Chunk>>,
+    chunks: Vec<Chunk>,
     list: List,
 }
 
@@ -177,25 +108,15 @@ pub(super) struct Carrier {
     fence: ID3D12Fence,
     books: Mutex<Books>,
     some: Condvar,
-    /// Who makes a piece of memory because there is none. (Taken before the books, and never by who submits lists.)
-    making: Mutex<()>,
     /// (One batch after the other, and the fence's values go up. Taken before the books.)
     under: Mutex<Under>,
     /// As [`Under::value`], for who has no lock.
     told: AtomicU64,
-    areas: Mutex<Vec<Arc<Area>>>,
-    /// Copies of the areas' lines, and their bytes.
-    rows: AtomicU64,
-    row_bytes: AtomicU64,
     pieces: AtomicU64,
     bytes: AtomicU64,
     over: AtomicU64,
     waits: AtomicU64,
     held_up: AtomicU64,
-    /// Pieces of memory that were made, how many of them while a writer waited, and the longest such wait in microseconds.
-    made: AtomicU64,
-    late: AtomicU64,
-    longest: AtomicU64,
 }
 
 impl Carrier {
@@ -212,30 +133,14 @@ impl Carrier {
             fence,
             books: Mutex::default(),
             some: Condvar::new(),
-            making: Mutex::new(()),
             under: Mutex::default(),
             told: AtomicU64::new(0),
-            areas: Mutex::default(),
-            rows: AtomicU64::new(0),
-            row_bytes: AtomicU64::new(0),
             pieces: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             over: AtomicU64::new(0),
             waits: AtomicU64::new(0),
             held_up: AtomicU64::new(0),
-            made: AtomicU64::new(0),
-            late: AtomicU64::new(0),
-            longest: AtomicU64::new(0),
         })
-    }
-
-    /// From now on what is marked there goes along with every batch.
-    pub(super) fn follows(&self, area: Arc<Area>) {
-        self.areas().push(area);
-    }
-
-    fn areas(&self) -> MutexGuard<'_, Vec<Arc<Area>>> {
-        self.areas.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn books(&self) -> MutexGuard<'_, Books> {
@@ -255,22 +160,20 @@ impl Carrier {
         let (mut done, mut full) = (0, false);
         while done < len {
             let (cpu, n, writers, wake) = {
-                let mut guard = self.books();
-                let b = &mut *guard;
-                let Some((room, from, n)) = b.stock.room(len - done) else {
-                    // (Without the books: who has room, and who submits lists, goes on meanwhile.)
-                    drop(guard);
-                    self.one_more()?;
-                    continue;
-                };
-                let batch = &mut b.batch;
-                if batch.chunks.last().is_none_or(|last| !Arc::ptr_eq(last, &room)) {
-                    batch.chunks.push(room);
+                let mut b = self.books();
+                let b = &mut *b;
+                if b.batch.chunks.is_empty() || b.batch.used >= CHUNK {
+                    let chunk = b.free.pop().map_or_else(|| self.chunk(), Ok)?;
+                    b.batch.chunks.push(chunk);
+                    b.batch.used = 0;
                 }
-                let chunk = batch.chunks.len() - 1;
+                let batch = &mut b.batch;
+                let (chunk, from) = (batch.chunks.len() - 1, batch.used);
+                let n = (CHUNK - from).min(len - done);
                 let behind = batch.lies_over(address + done, n);
                 self.over.fetch_add(behind.into(), Relaxed);
                 batch.pieces.push(Piece { to: to.clone(), at: at + done, chunk, from, len: n, behind });
+                batch.used = (from + n).next_multiple_of(16);
                 batch.bytes += n;
                 full |= batch.bytes >= FULL;
                 // (Under the lock: who takes the batch waits until these bytes are there.)
@@ -292,28 +195,6 @@ impl Carrier {
         }
         self.bytes.fetch_add(len, Relaxed);
         Ok(full)
-    }
-
-    /// There was no room. Makes a piece of memory, unless somebody else did meanwhile.
-    fn one_more(&self) -> Result<(), String> {
-        let since = Instant::now();
-        let _one = self.making.lock().unwrap_or_else(|e| e.into_inner());
-        if self.books().stock.free.is_empty() {
-            let chunk = self.chunk()?;
-            self.books().stock.add(chunk);
-        }
-        self.late.fetch_add(1, Relaxed);
-        self.longest.fetch_max(since.elapsed().as_micros() as u64, Relaxed);
-        Ok(())
-    }
-
-    /// Makes pieces of memory before somebody needs them.
-    fn ahead(&self) -> Result<(), String> {
-        while self.books().stock.free.len() < AHEAD {
-            let chunk = self.chunk()?;
-            self.books().stock.add(chunk);
-        }
-        Ok(())
     }
 
     fn chunk(&self) -> Result<Chunk, String> {
@@ -339,7 +220,6 @@ impl Carrier {
             buffer.Map(0, None, Some(&mut cpu)).map_err(err("its mapping"))?;
             buffer
         };
-        self.made.fetch_add(1, Relaxed);
         Ok(Chunk { buffer, cpu: cpu as usize })
     }
 
@@ -359,65 +239,47 @@ impl Carrier {
         unsafe { self.fence.GetCompletedValue() }
     }
 
-    /// What the card is through with is there for the next ones. What is too much goes to `gone`, for the caller to let go of without a lock.
-    fn land(&self, u: &mut Under, gone: &mut Vec<Chunk>) {
+    /// What the card is through with is there for the next ones.
+    fn land(&self, u: &mut Under) {
         let done = self.done();
         while u.sent.front().is_some_and(|s| s.value <= done)
             && let Some(s) = u.sent.pop_front()
         {
             u.bytes -= s.bytes;
             u.lists.push(s.list);
-            gone.extend(self.books().stock.back(s.chunks));
+            let mut b = self.books();
+            b.free.extend(s.chunks);
+            // (What is left over goes here, and not under the lock.)
+            let more = b.free.len().saturating_sub(KEPT);
+            let gone: Vec<Chunk> = b.free.drain(..more).collect();
+            drop(b);
+            drop(gone);
         }
     }
 
     /// Gives the queue what was written so far. `mapped` lets it wait for the memory behind the card's addresses.
     pub(super) fn send(&self, mapped: impl FnOnce(&ID3D12CommandQueue) -> Result<(), String>) -> Result<(), String> {
-        // (Declared first: it goes last, when others have the lock again.)
-        let mut gone = Vec::new();
         let mut u = self.under();
         let batch = {
             let mut b = self.books();
+            if b.batch.pieces.is_empty() {
+                return Ok(());
+            }
             std::mem::take(&mut b.batch)
         };
-        // (Under the lock of the lists: who finds nothing new here waits for the one who took it.)
-        let areas = self.areas().clone();
-        let mut rows = Vec::new();
-        for (i, area) in areas.iter().enumerate() {
-            area.lines.take(|at, n| {
-                let (at, n) = (at as u64, n as u64);
-                match &area.later {
-                    // (Before the wait for mappings below.)
-                    Some(later) if later.comes(at, n) => {
-                        let mut from = at;
-                        while from < at + n {
-                            let some = later.room(from).min(at + n - from);
-                            if !later.is_beside(from) {
-                                rows.push((i, from, some));
-                            }
-                            from += some;
-                        }
-                    }
-                    _ => rows.push((i, at, n)),
-                }
-            });
-        }
-        if batch.pieces.is_empty() && rows.is_empty() {
-            return Ok(());
-        }
         while batch.writers.load(Acquire) != 0 {
             std::thread::yield_now();
         }
         // (Behind taking the batch: whoever wrote asked for that memory before.)
         mapped(&self.queue)?;
-        self.land(&mut u, &mut gone);
+        self.land(&mut u);
         while u.bytes + batch.bytes > MOST
             && let Some(first) = u.sent.front().map(|s| s.value)
         {
             self.held_up.fetch_add(1, Relaxed);
             // SAFETY: our fence; without an event the call returns when it has come so far.
             unsafe { self.fence.SetEventOnCompletion(first, Default::default()) }.map_err(err("a wait for copies"))?;
-            self.land(&mut u, &mut gone);
+            self.land(&mut u);
         }
         let l = u.lists.pop().map_or_else(|| self.list(), Ok)?;
         // SAFETY: a list the card is through with; places inside the callers' buffers and our own, all of which live until the card is through.
@@ -430,16 +292,10 @@ impl Carrier {
                 }
                 l.list.CopyBufferRegion(&p.to, p.at, &batch.chunks[p.chunk].buffer, p.from, p.len);
             }
-            // (Nothing else goes to the areas, and none of their rows lies over another.)
-            for &(i, at, n) in &rows {
-                l.list.CopyBufferRegion(&areas[i].to, areas[i].at + at, &areas[i].from, at, n);
-            }
             l.list.Close().map_err(err("a list of copies"))?;
             self.queue.ExecuteCommandLists(&[Some(l.list.cast().map_err(err("a list of copies"))?)]);
         }
         self.signal(&mut u)?;
-        self.rows.fetch_add(rows.len() as u64, Relaxed);
-        self.row_bytes.fetch_add(rows.iter().map(|(.., n)| n).sum(), Relaxed);
         u.bytes += batch.bytes;
         let value = u.value;
         u.sent.push_back(Sent { value, bytes: batch.bytes, chunks: batch.chunks, list: l });
@@ -485,8 +341,6 @@ impl Carrier {
     /// Sends what was written, a moment after the first of it, until the process ends.
     pub(super) fn work(&self, mapped: impl Fn(&ID3D12CommandQueue) -> Result<(), String>) {
         loop {
-            // (If there is no memory, who needs it says so.)
-            let _ = self.ahead();
             let mut b = self.books();
             while b.batch.pieces.is_empty() {
                 b.asleep = true;
@@ -506,19 +360,13 @@ impl Carrier {
     pub(super) fn line(&self) -> String {
         let n = |v: &AtomicU64| v.load(Relaxed);
         format!(
-            "copies in place of Resizable BAR: {} with {} MiB in {} lists, {} over another, and {} with {} MiB of the frames' data; a queue waited for them {} times, a writer for the card {} times; {} pieces \
-             of memory made, {} waits for one, the longest {} us",
+            "copies in place of Resizable BAR: {} with {} MiB in {} lists, {} over another; a queue waited for them {} times, a writer for the card {} times",
             n(&self.pieces),
             n(&self.bytes) >> 20,
             n(&self.told),
             n(&self.over),
-            n(&self.rows),
-            n(&self.row_bytes) >> 20,
             n(&self.waits),
-            n(&self.held_up),
-            n(&self.made),
-            n(&self.late),
-            n(&self.longest)
+            n(&self.held_up)
         )
     }
 }
@@ -560,59 +408,5 @@ mod tests {
             assert_eq!(b.places.len(), 1);
             assert!(b.lies_over(at, 1) && !b.lies_over(5000, 1));
         }
-    }
-
-    /// Takes `len` bytes, and gives the pieces of memory they lie in, as a batch has them.
-    fn take(stock: &mut Stock<u32>, len: u64, made: &mut u32) -> Vec<Arc<u32>> {
-        let (mut done, mut chunks) = (0, Vec::<Arc<u32>>::new());
-        while done < len {
-            let Some((chunk, from, n)) = stock.room(len - done) else {
-                *made += 1;
-                stock.add(*made);
-                continue;
-            };
-            assert!(n > 0 && from.is_multiple_of(16) && from + n <= CHUNK);
-            if chunks.last().is_none_or(|last| !Arc::ptr_eq(last, &chunk)) {
-                chunks.push(chunk);
-            }
-            done += n;
-        }
-        chunks
-    }
-
-    #[test]
-    fn small_batches_share_a_piece_of_memory() {
-        let (mut stock, mut made) = (Stock::default(), 0);
-        // Forty batches of 100 KiB, and the card is through with none of them yet.
-        let sent: Vec<_> = (0..40).map(|_| take(&mut stock, 100 << 10, &mut made)).collect();
-        assert_eq!(made, 1, "3.9 MiB lie in one piece of 8");
-        // It is not free as long as one batch has it, and no byte of it is given twice.
-        let mut sent = sent.into_iter();
-        let last = sent.next_back().unwrap();
-        for chunks in sent {
-            assert!(stock.back(chunks).is_empty() && stock.free.is_empty());
-        }
-        assert_eq!(stock.room(16).map(|(_, from, _)| from), Some(40 * (100 << 10)));
-        assert!(stock.back(last).is_empty());
-        // Then it begins at its start again.
-        assert_eq!(stock.room(16).map(|(_, from, n)| (from, n)), Some((0, 16)));
-        assert_eq!(made, 1);
-    }
-
-    #[test]
-    fn a_full_piece_of_memory_comes_back_with_its_last_batch() {
-        let (mut stock, mut made) = (Stock::default(), 0);
-        let first = take(&mut stock, CHUNK - 16, &mut made);
-        // It lies in the rest of the first and in a second.
-        let second = take(&mut stock, 48, &mut made);
-        assert_eq!((first.len(), second.len(), made), (1, 2, 2));
-        assert!(stock.back(first).is_empty() && stock.free.is_empty(), "the second has bytes in it");
-        assert!(stock.back(second).is_empty());
-        assert_eq!(stock.free, [1]);
-        // Of many at once only some stay.
-        let many = take(&mut stock, 20 * CHUNK, &mut made);
-        assert_eq!(made, 20);
-        assert_eq!(stock.back(many).len() + stock.free.len(), 19, "all but the open one");
-        assert_eq!(stock.free.len(), KEPT);
     }
 }

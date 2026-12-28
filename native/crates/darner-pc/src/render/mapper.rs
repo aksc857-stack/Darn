@@ -11,15 +11,14 @@
 //! frames on players' PCs had more than 5 ms in handing lists over, which was that and the driver's own call.)
 use std::cmp::Reverse;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
 use windows::core::Interface;
 
-use super::carry::{Area, Carrier};
-use super::needed::{Names, Needed};
+use super::carry::Carrier;
 use crate::d3d::err;
 use crate::engine::order::above_the_rest;
 
@@ -70,8 +69,6 @@ pub(crate) struct Mapper {
     waits: AtomicU64,
     /// Who copies what the processor writes for the card, where it cannot write there itself.
     carrier: Option<Carrier>,
-    /// The constants that lists bring with them ([`Needed`]).
-    needed: OnceLock<Arc<Needed>>,
 }
 
 // SAFETY: D3D12 queues and fences are free-threaded.
@@ -128,7 +125,6 @@ impl Mapper {
             asked: AtomicU64::new(0),
             waits: AtomicU64::new(0),
             carrier,
-            needed: OnceLock::new(),
         });
         #[cfg(test)]
         tests::ALL.lock().unwrap_or_else(|e| e.into_inner()).push((Interface::as_raw(device) as usize, Arc::downgrade(&made)));
@@ -301,41 +297,10 @@ impl Mapper {
         Ok(())
     }
 
-    /// What is marked in the area from now on goes to the card before the lists that are submitted after that ([`Carrier::follows`]).
-    pub(super) fn follows(&self, area: Arc<Area>) -> Result<(), String> {
-        self.carrier.as_ref().ok_or("nobody copies what the processor writes")?.follows(area);
-        Ok(())
-    }
-
     /// The engine's processor says a word: `true` if it gets its value from the card, behind what is on its way there.
     pub(super) fn says(&self, word: &ID3D12Fence, value: u64) -> bool {
         // (If that fails the device is gone, and the next call says it.)
         self.carrier.as_ref().is_some_and(|c| c.say(word, value, |own| self.mapped(own).map(drop)).unwrap_or(false))
-    }
-
-    /// Lists name constants in there from now on.
-    pub(super) fn names(&self, needed: Arc<Needed>) {
-        let _ = self.needed.set(needed);
-    }
-
-    /// [`Needed::goes`].
-    ///
-    /// # Safety
-    /// As there.
-    pub(super) unsafe fn goes(&self, names: &Names) -> bool {
-        // SAFETY: the caller's.
-        self.needed.get().is_some_and(|n| unsafe { n.goes(names) })
-    }
-
-    /// [`Needed::over`].
-    ///
-    /// # Safety
-    /// As there.
-    pub(super) unsafe fn over(&self, names: &Names) {
-        if let Some(n) = self.needed.get() {
-            // SAFETY: the caller's.
-            unsafe { n.over(names) };
-        }
     }
 
     /// Sends such copies a moment after they were asked for, until the process ends. (At once back where there are none.)
