@@ -485,5 +485,60 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
             .zip([32. / 255., 256. / 255., 0.125, -1.])
             .all(|(x, y)| (x - y).abs() < 1e-5)
     );
+    // Exercise the production sky miss with known clear samples and a
+    // real blocker in either TLAS. No shader needs any title assets.
+    let shader = concat!(
+        r#"
+        #define SECOND_TRACE
+        RaytracingAccelerationStructure scene:register(t0,space1);
+        RaytracingAccelerationStructure scene1:register(t1,space1);
+        RWByteAddressBuffer snapshot:register(u0,space1);
+        Texture2D<float4> surface:register(t0), normal:register(t1);
+        Texture2D<float> depth:register(t2);
+        static const uint SKY_DATA=32;
+        cbuffer Camera:register(b0) { uint tick; };
+        static const uint highTick=0;
+        static const float3 right=float3(0,1,0), up=float3(0,0,1), back=float3(-1,0,0);
+        static const float scaleX=1,scaleY=1;
+        static const uint2 size=3;
+        static const float2 jitter=0;
+        "#,
+        include_str!("../../shaders/vipt_sky.hlsli"),
+        r#"
+        [numthreads(1,1,1)] void main(){
+            float3 sky=viptSkyMiss(0,normalize(float3(1,0,0.01)));
+            snapshot.Store3(0,asuint(sky));
+        }"#,
+    );
+    let code = compiled("cs_6_6", shader).unwrap();
+    let mut sky = passes::Pass::with_buffers(device, &code, 1, 3, 0, [2, 1]).unwrap();
+    let pixels = passes::texture(device, [3, 3], rgba).unwrap();
+    let upload = rays::own_buffer(device, 768).unwrap();
+    let buffer = rays::own_buffer(device, 32 + 16400).unwrap();
+    let mut rgb = vec![0u32; 12];
+    rgb[8..12].copy_from_slice(&[1, 7, 0, 0]);
+    for _ in 0..1024 {
+        rgb.extend([1., 2., 3., 0.].map(f32::to_bits));
+    }
+    let mut sample = |left, right, frame, blocked: u8| {
+        gpu.write_buffer(&buffer, 0, &words(&rgb));
+        gpu.write_buffer(&upload, 0, &[blocked; 768]);
+        gpu.copy_rows(&pixels, &upload, rgba, [3, 3], 256, true);
+        // SAFETY: private textures, read-only acceleration structures and
+        // a UAV owned by this test through completion.
+        let binds = unsafe { [left, right, buffer.GetGPUVirtualAddress()] };
+        gpu.run(|list| {
+            turn(list, &pixels, Is::Home, Is::Read);
+            sky.run_with(device, list, &[frame], &[Some((&pixels, rgba)); 3], &[], &binds, [1, 1]);
+            rays::barrier(list);
+            turn(list, &pixels, Is::Read, Is::Home);
+        });
+        gpu.read_buffer(&buffer, 0, 12)
+    };
+    assert_eq!(sample(b, aligned, 7, 0), words(&[1., 2., 3.].map(f32::to_bits)));
+    assert_eq!(sample(b, aligned, 6, 0), [0; 12]);
+    assert_eq!(sample(b, aligned, 7, 255), [0; 12]);
+    assert_eq!(sample(a, b, 7, 0), [0; 12]);
+    assert_eq!(sample(b, a, 7, 0), [0; 12]);
     s.d.quiet();
 }
