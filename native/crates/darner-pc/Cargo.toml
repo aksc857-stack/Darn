@@ -22,6 +22,8 @@ vipt-probe = []
 # local lights, with full traversal outside the grid. Both require depth >= 2.
 # DARNER_VIPT_GI=visible also tests the runner-up when the strongest
 # candidate is blocked. A maximum of one emitter contributes per hit.
+# DARNER_VIPT_GI=indirect uses visible and tries the second diffuse hit
+# only when the first receives no local light. Requires depth >= 2.
 # DARNER_VIPT_SAMPLES=4 opts into four stratified screen samples on rough
 # receivers in secondary mode. The normal shader uses one.
 vipt = ["vipt-probe"]

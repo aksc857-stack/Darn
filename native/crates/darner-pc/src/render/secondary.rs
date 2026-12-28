@@ -82,6 +82,11 @@ fn continuations(opaque: bool, value: Option<&str>) -> usize {
     }
 }
 
+// The control and the trace agree on what is subtracted at the RR input.
+fn trace_stage(gi: u32) -> u32 {
+    if gi == 6 { 4 } else { gi.min(3) }
+}
+
 struct Witness {
     steps: usize,
     gi: u32,
@@ -471,7 +476,14 @@ impl Hold {
             if m.witness.gi >= 2 {
                 tracing::info!("VIPT sky frame={} misses/up/added={:?}", self.frame, &metrics[..3]);
             }
-            if m.witness.gi == 3 {
+            if m.witness.gi == 4 {
+                tracing::info!(
+                    "VIPT second lamp frame={} eligible/lit/outside/matched_albedo={:?}",
+                    self.frame,
+                    &metrics[3..7]
+                );
+            }
+            if m.witness.gi >= 3 {
                 tracing::info!(
                     "VIPT lamps frame={} active0..3/share0..3/eligible/facing/lit/special/planes/beam={:?}",
                     self.frame,
@@ -645,7 +657,7 @@ fn valid_gi(w: &[u32; PROOF / 4], b: &[u32]) -> bool {
     let g = |i: usize| f32::from_bits(b[i]);
     let reached = w[39] & 255;
     if b[31] != w[39] >> 8
-        || !matches!(b[31], 1 | 2 | 3)
+        || !matches!(b[31], 1 | 2 | 3 | 4)
         || b[39] != 1
         || b[27] > 1
         || b[0] < if b[31] == 3 { 1 } else { 2 }
@@ -672,7 +684,12 @@ fn valid_gi(w: &[u32; PROOF / 4], b: &[u32]) -> bool {
     } else if !material_ok(b[1], b[2], &b[4..7]) {
         return false;
     }
-    if b[31] == 3 {
+    if b[31] == 4 {
+        // The texel still occupies word 3 on a projected hit.
+        if b[0] != 2 || b[15] & 255 >= 248 || b[15] >> 8 > 2 || !(dot > 0.0) || b[8..11] != w[32..35] {
+            return false;
+        }
+    } else if b[31] == 3 {
         if b[0] != 1 || b[3] & 255 >= 248 || b[3] >> 8 > 2 || !(dot > 0.0) {
             return false;
         }
@@ -856,12 +873,13 @@ impl State {
             (1.., Ok("lights")) => 3,
             (1.., Ok("cells")) => 4,
             (1.., Ok("visible")) => 5,
+            (1.., Ok("indirect")) => 6,
             _ => 0,
         };
         let witness = std::env::var_os("DARNER_VIPT_WITNESS").filter(|p| !p.is_empty()).map(|file| {
             Arc::new(Witness {
                 steps,
-                gi: gi.min(3),
+                gi: trace_stage(gi),
                 file: file.into(),
                 writer: Mutex::default(),
             })
@@ -944,8 +962,8 @@ impl State {
                 r.rays.pool(),
             ]
         };
-        let mut gi = self.gi.min(3);
-        if gi == 3 && (a.slot.lamps.is_none() || !a.slot.set_eye(eye)) {
+        let mut gi = trace_stage(self.gi);
+        if gi >= 3 && (a.slot.lamps.is_none() || !a.slot.set_eye(eye)) {
             gi = 2;
         }
         if a.slot.sky.is_none() {
@@ -1186,7 +1204,7 @@ impl Recorder {
                 p.colors = true;
             } else {
                 let cells = u32::from(state.gi >= 4);
-                let test_runner_up = u32::from(state.gi == 5);
+                let test_runner_up = u32::from(state.gi >= 5);
                 let Some(p) = state.pending.as_mut().filter(|p| p.frame == frame && p.list == self.number) else {
                     return;
                 };

@@ -16,7 +16,8 @@ Darner is free software under the **GNU General Public License, version 3 or lat
   Native traces up to eight hits against the current near structures, evaluating direct sunlight at each supported surface.
   The local-light experiment adapts the active light masks, bounce share, point, spot and tube attenuation,
   room bounds and shadow distance from VIPT's `full_pt/lamps.hlsl` and `full_pt/trace.hlsl`.
-  Native uses a private frame snapshot and tests one emitter at the first off-screen hit.
+  Native uses a private frame snapshot. The optional indirect mode uses the second diffuse hit only when
+  the first gets no lamp contribution, with the wider distance term from VIPT's `full_pt/path.hlsl`.
 
 - **The original base:** the `larp` source by CNF, commit `1c2a608` (GPL-3.0-or-later).
 - **The new base (branch `base-next`):** LarpCity, `github.com/larpcity/larp`, branch `main` at commit `0fb659f67` (GPL-3.0-or-later), which was built on the original base. Darner renamed it (crates, program, folders and `DARNER_*` switches) and carries its own changes on top.

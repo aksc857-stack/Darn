@@ -140,8 +140,8 @@ bool closest(inout NearQuery a, inout NearQuery b, float3 o, float3 d, out bool 
 }
 
 #include "vipt_sky.hlsli"
-#include "vipt_bounce.hlsli"
 #include "vipt_lamps.hlsli"
+#include "vipt_bounce.hlsli"
 
 float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
     NearQuery a, b;
@@ -188,26 +188,34 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
     }
     float3 reflectance = hit.reflectance;
     float3 outgoing = direct ? reflectance * energy * (cosine / 3.14159265) : 0;
-    // Bit 0 controls, bit 1 opaque, bits 2..4 extra hits, bits 5..6 GI stage.
+    // Bit 0 controls, bit 1 opaque, bits 2..4 extra hits, bits 5..7 GI stage.
     uint steps = (mode & 2u) ? ((mode >> 2) & 7u) : 0;
+    // Only the first off-screen hit or its continuation can use a
+    // lamp. Screen hits already contain the title's illumination.
+    uint stage = mode >> 5;
+    LocalLight lamp = (LocalLight)0;
+    [branch] if (stage >= 3) lamp = directLamp(p,hit,false,false);
+    bool seekLamp = stage == 4 && !any(lamp.value > 0);
     Continuation path = (Continuation)0;
     path.radiance = outgoing;
     [branch] if (steps)
-        path = continueDiffuse(pixel,p,hit,material,l,energy,outgoing,steps,false);
-    // The local term belongs only to the first validated off-screen
-    // surface. Screen hits already contain the title's illumination.
-    LocalLight lamp = (LocalLight)0;
-    [branch] if ((mode >> 5) == 3) {
-        lamp = directLamp(p,hit);
+        path = continueDiffuse(pixel,p,hit,material,l,energy,outgoing,steps,seekLamp,false);
+    if (stage >= 3) {
 #ifdef PROOF_TRACE
         // In retry mode compare against the original one-shadow result.
         // A visible winner must be identical in both resolves.
         path.baseline = path.radiance;
-        if (lamp.retryMode && !lamp.recovered) path.baseline += lamp.value;
-        path.selectHit = (!lamp.retryMode || lamp.recovered) && any(lamp.value > 0);
+        if (stage == 4) {
+            path.baseline += lamp.value;
+            path.selectHit = any(path.secondLight > 0);
+        } else {
+            if (lamp.retryMode && !lamp.recovered) path.baseline += lamp.value;
+            path.selectHit = (!lamp.retryMode || lamp.recovered) && any(lamp.value > 0);
+        }
         if (any(lamp.value > 0)) snapshot.InterlockedAdd(LAMP_STATS+40,1,previous);
 #endif
         path.radiance += lamp.value;
+        if (stage == 4) path.radiance += path.secondLight;
     }
     float3 exposed = path.radiance * pair.y;
     if (!all(isfinite(exposed)) || !any(exposed > 0)) return 0;
@@ -246,7 +254,8 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
                     snapshot.Store4(PATH+96,uint4(asuint(path.baseline),direct));
                     snapshot.Store4(PATH+112,uint4(asuint(path.radiance),3));
                 } else if (steps) {
-                    Continuation saved = continueDiffuse(pixel,p,hit,material,l,energy,outgoing,steps,true);
+                    Continuation saved = continueDiffuse(pixel,p,hit,material,l,energy,outgoing,steps,seekLamp,true);
+                    if (stage == 4) saved.radiance += saved.secondLight;
                     // The reported terms must match the path that was actually used.
                     if (saved.reached == path.reached && all(asuint(saved.radiance) == asuint(path.radiance)))
                     {

@@ -48,5 +48,7 @@ bool maskedLayer(uint id) {
            id == 203 || id == 236 || id == 278 || id == 293 || id == 331;
 }
 
+// Material zero is reserved for sky and continuation measurements.
+static const uint LATER_STATS = METRICS + 12;
 static const uint LAMP_STATS = METRICS + 28;
 uint lampBounds(uint id) { return LAMP_DATA + 64 + LAMP_COUNT*64 + id*192; }

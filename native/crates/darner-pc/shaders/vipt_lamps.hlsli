@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Experimental one-lamp estimate on the first off-screen hit. See
+// Experimental one-lamp estimate on a diffuse path. See
 // VIPT v0.3.4 full_pt/trace.hlsl::lampLight and path.hlsl::onward.
 struct LocalLight {
     float3 value;
@@ -37,10 +37,10 @@ float spotWeight(uint slot, float3 axis, float3 v, float3 l, float r2, inout flo
     return cone*(1-x*x*(3-2*x));
 }
 
-float lampFactor(float d2, float distanceTerm, float inv, float r2, float2 fade, float cosine, float travel) {
+float lampFactor(float d2, float distanceTerm, float inv, float r2, float2 fade, float cosine, float travel, bool later) {
     float x = d2*inv;
     float window = saturate(1 - x*x);
-    float close = min(1.0,0.0064*travel*travel);
+    float close = min(1.0,(later ? 0.04 : 0.0064)*travel*travel);
     return window*window * saturate(fade.x+d2*fade.y) * saturate(cosine) * r2 /
         ((distanceTerm+0.01+close)*3.14159265);
 }
@@ -55,7 +55,7 @@ bool preferred(Candidate a, Candidate b) {
     return a.score > b.score || (a.score == b.score && (a.number&255) < (b.number&255));
 }
 
-LocalLight directLamp(float3 p, SurfaceHit h) {
+LocalLight directLamp(float3 p, SurfaceHit h, bool later, bool replay) {
     LocalLight result = (LocalLight)0;
     uint4 header = snapshot.Load4(LAMP_DATA+32);
     if (!header.x || header.x > LAMP_COUNT || any(header.zw != uint2(tick, highTick))) return result;
@@ -116,7 +116,7 @@ LocalLight directLamp(float3 p, SurfaceHit h) {
         float profile = 1;
         if (type == 1) profile = spotWeight(params.z,shape.xyz,v,l,rgb.a,distanceTerm);
         if (profile <= 0) continue;
-        float gain = lampFactor(d2,distanceTerm,lamp.w,rgb.a,asfloat(params.xy),cosine,h.distance);
+        float gain = lampFactor(d2,distanceTerm,lamp.w,rgb.a,asfloat(params.xy),cosine,h.distance,later);
         gain *= profile * roomWeight(params.z,params.w,-centre);
         float score = dot(rgb.rgb*h.reflectance,float3(.2126,.7152,.0722))*gain;
         if (!(score > 0 && isfinite(score))) continue;
@@ -128,28 +128,30 @@ LocalLight directLamp(float3 p, SurfaceHit h) {
     }
 #ifdef PROOF_TRACE
     uint ignored;
-    snapshot.InterlockedAdd(CELL_STATS,1,ignored);
-    if (useCell) snapshot.InterlockedAdd(CELL_STATS+4,1,ignored);
-    snapshot.InterlockedAdd(CELL_STATS+8,header.x,ignored);
-    snapshot.InterlockedAdd(CELL_STATS+12,tested,ignored);
-    if (missing) snapshot.InterlockedAdd(CELL_STATS+16,missing,ignored);
+    if (!replay) {
+        snapshot.InterlockedAdd(CELL_STATS,1,ignored);
+        if (useCell) snapshot.InterlockedAdd(CELL_STATS+4,1,ignored);
+        snapshot.InterlockedAdd(CELL_STATS+8,header.x,ignored);
+        snapshot.InterlockedAdd(CELL_STATS+12,tested,ignored);
+        if (missing) snapshot.InterlockedAdd(CELL_STATS+16,missing,ignored);
+    }
 #endif
     if (best.score == 0) return result;
 #ifdef PROOF_TRACE
-    snapshot.InterlockedAdd(LAMP_STATS+36,1,ignored);
+    if (!later) snapshot.InterlockedAdd(LAMP_STATS+36,1,ignored);
 #endif
     RayDesc shadow={p + h.geometric*0.012,0.004,best.direction,max(best.distance-0.35,0.01)};
     if (viptSkyBlocked(scene,shadow) || viptSkyBlocked(scene1,shadow)) {
         if (runner.score == 0) return result;
 #ifdef PROOF_TRACE
-        snapshot.InterlockedAdd(CELL_STATS+24,1,ignored);
+        if (!replay) snapshot.InterlockedAdd(CELL_STATS+24,1,ignored);
 #else
         if (!retry) return result;
 #endif
         RayDesc other={shadow.Origin,shadow.TMin,runner.direction,max(runner.distance-0.35,0.01)};
         if (viptSkyBlocked(scene,other) || viptSkyBlocked(scene1,other)) return result;
 #ifdef PROOF_TRACE
-        snapshot.InterlockedAdd(CELL_STATS+20,1,ignored);
+        if (!replay) snapshot.InterlockedAdd(CELL_STATS+20,1,ignored);
         if (!retry) return result;
         result.recovered = true;
 #endif

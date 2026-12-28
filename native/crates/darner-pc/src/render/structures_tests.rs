@@ -383,6 +383,7 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
         Point,
         Cells(bool),
         Retry(bool),
+        Later(f32),
         Tube,
         Spot(f32),
         Room(bool),
@@ -418,6 +419,10 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
                 header[lamp + 32] = (-1.5f32).to_bits();
                 header[lamp + 36..lamp + 39].copy_from_slice(&[1., 2., 0.5].map(f32::to_bits));
                 header[lamp + 42] = 1;
+            }
+            Emitter::Later(x) => {
+                // Both triangles face x=0. Only the second faces x=4.
+                header[lamp + 16..lamp + 19].copy_from_slice(&[x, 3.6, -1.8].map(f32::to_bits));
             }
             Emitter::Tube => {
                 // Centre offset by 1.5 along Y. The closest point is the same as the point light.
@@ -598,6 +603,26 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
             assert!((sample[i] - weight * point[i]).abs() < 1e-5);
         }
     }
+    // The local term at surface two uses the first surface's throughput.
+    // The secondary hit is about 6 m from the emitter. Its footprint
+    // saturates the second-segment distance softening at 1.
+    source.set(Emitter::Later(4.));
+    assert_eq!(trace([a, b], 102, tag, 1, 0, down), [0.; 4]);
+    let local_two = trace([a, b], 134, tag, 1, 0, down);
+    eprintln!("VIPT local second {local_two:?}");
+    let expected = (1.0f32 - 0.36 * 0.36).powi(2) / (37.01 * std::f32::consts::PI);
+    for (i, power) in [0.25, 0.5, 0.125].into_iter().enumerate() {
+        assert!((local_two[i] - expected * power).abs() < 3e-5);
+    }
+    assert_eq!(trace([b, a], 134, tag, 1, 0, down), local_two);
+    assert_eq!(trace([a, blocked], 134, tag, 1, 0, down), [0.; 4]);
+    assert_eq!(trace([a, b], 134, 0, 1, 0, down), [0.; 4]);
+    assert_eq!(trace([a, b], 134, tag, 0, 0, down), [0.; 4]);
+    source.set(Emitter::Later(0.));
+    let shared = trace([a, b], 102, tag, 1, 0, down);
+    assert!(shared[0] > 0.);
+    assert_eq!(trace([a, b], 134, tag, 1, 0, down), shared);
+
     // Exercise the production sky miss with known clear samples and a
     // real blocker in either TLAS. No shader needs any title assets.
     let shader = concat!(

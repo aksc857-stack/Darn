@@ -24,6 +24,7 @@ float2 continuationSample(uint2 pixel, uint step) {
 
 struct Continuation {
     float3 radiance;
+    float3 secondLight;
 #ifdef PROOF_TRACE
     float3 twoHits;
     float3 baseline;
@@ -74,7 +75,7 @@ void saveSegment(uint at, uint depth, SurfaceHit h, uint material, float3 p,
 // Sampling with pdf cos(theta)/pi cancels the Lambertian term at each
 // departure. Direct sun at the arrival still has its own cosine and 1/pi.
 Continuation continueDiffuse(uint2 pixel, float3 p, SurfaceHit prev, uint prevMaterial,
-    float3 light, float3 energy, float3 firstSun, uint steps, bool replay) {
+    float3 light, float3 energy, float3 firstSun, uint steps, bool seekLamp, bool replay) {
     Continuation result = (Continuation)0;
     result.radiance = firstSun;
     float3 through = prev.reflectance;
@@ -137,6 +138,20 @@ Continuation continueDiffuse(uint2 pixel, float3 p, SurfaceHit prev, uint prevMa
             hit.geometry == prev.geometry && hit.primitive == prev.primitive) break;
 
         float3 q = o + hit.distance*d;
+        // A later hit is evaluated from its own geometry, never from HDR.
+        // Throughput here is exactly the first surface's reflectance.
+        [branch] if (seekLamp && step == 0) {
+            LocalLight secondLamp = directLamp(q,hit,true,replay);
+            result.secondLight = through * secondLamp.value;
+#ifdef PROOF_TRACE
+            if (replay && any(result.secondLight > 0)) {
+                recordGI(2,material,hit.tag,hit.texel,hit.reflectance,hit.sceneIndex,
+                    through,secondLamp.factor,secondLamp.source,q,secondLamp.distance,
+                    hit.geometric,hit.record,secondLamp.direction);
+                snapshot.Store(PATH+60,secondLamp.number);
+            }
+#endif
+        }
         float c = dot(hit.geometric,light);
         bool lit = false;
         if (c > 0) lit = !occluded(q + 0.012 * hit.geometric,light);
@@ -147,6 +162,15 @@ Continuation continueDiffuse(uint2 pixel, float3 p, SurfaceHit prev, uint prevMa
         float z = -dot(back,q);
         float2 ndc = float2(dot(q,right)*scaleX, dot(q,up)*scaleY) / max(z,0.1) - jitter;
         bool outside = z < 0 || (z > 0.1 && any(abs(ndc) > 1));
+        if (seekLamp && !step && !replay) {
+            uint unused;
+            snapshot.InterlockedAdd(LATER_STATS,1,unused);
+            if (any(result.secondLight > 0)) {
+                snapshot.InterlockedAdd(LATER_STATS+4,1,unused);
+                if (outside) snapshot.InterlockedAdd(LATER_STATS+8,1,unused);
+                if (hit.tag & 0x40000000u) snapshot.InterlockedAdd(LATER_STATS+12,1,unused);
+            }
+        }
         result.reached = step + 2;
         if (!step) result.twoHits = result.radiance + term;
         if (gi == 1 && (hit.tag & 0x40000000u)) {
