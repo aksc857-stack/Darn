@@ -10,6 +10,7 @@
 //! When there is not enough of the card's memory for everybody, Windows puts away what counts least, and what was ever drawn into counts more than all the
 //! rest by itself: so the textures of the files went, which the picture is made of, and the forgotten ones stayed. What is surely over with counts least
 //! instead. Nothing of it is lost, and it counts as before from the moment something is done with it again.
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -115,10 +116,38 @@ pub(super) fn over_with(all: &[Lies], now: u32) -> Vec<bool> {
     all.iter().map(|l| (now.saturating_sub(l.last) >= OLD_PICTURE && picture(l)) || (is_old(l.last, now) && over(l))).collect()
 }
 
+/// How large a picture that counts most may be.
+const SMALL: u64 = 16 << 20;
+
+/// Whether a texture of so many bytes with these flags comes before all the rest when the card has not enough: small, and the card writes it. Windows
+/// ranks what is drawn into by its size, so the small ones are the first of them to go, and reading them over the bus costs as much.
+pub(super) fn goes_last(bytes: u64, flags: u32) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on_trial(std::env::var("DARNER_SMALL_PICTURES_STAY").ok().as_deref())) && small_and_written(bytes, flags)
+}
+
+fn on_trial(said: Option<&str>) -> bool {
+    said.is_some_and(|v| v.trim() == "1")
+}
+
+fn small_and_written(bytes: u64, flags: u32) -> bool {
+    const WRITTEN: i32 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+    flags & WRITTEN as u32 != 0 && bytes <= SMALL
+}
+
+/// These count most.
+pub(super) fn count_most(these: &[&ID3D12Resource]) {
+    rank(these, D3D12_RESIDENCY_PRIORITY_MAXIMUM);
+}
+
 /// These count least when the card has not enough for everybody, or as much as others that are drawn into.
 pub(super) fn count(these: &[&ID3D12Resource], least: bool) {
+    rank(these, if least { D3D12_RESIDENCY_PRIORITY_MINIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH });
+}
+
+fn rank(these: &[&ID3D12Resource], how: D3D12_RESIDENCY_PRIORITY) {
     let Some(one) = these.first() else { return };
-    let how = vec![if least { D3D12_RESIDENCY_PRIORITY_MINIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH }; these.len()];
+    let how = vec![how; these.len()];
     let all: Vec<Option<ID3D12Pageable>> = these.iter().map(|r| r.cast().ok()).collect();
     let mut device: Option<ID3D12Device1> = None;
     // SAFETY: live textures with memory of their own; both lists live for the call. (If it fails they count as they did.)
@@ -139,6 +168,17 @@ mod tests {
 
     fn lies(at: u64, size: [u64; 2], ago: u32) -> Lies {
         Lies { at, bytes: size[0] * size[1] * 4, size, last: NOW_IS - ago }
+    }
+
+    #[test]
+    fn small_pictures_the_card_writes_come_first_on_trial() {
+        assert!(!on_trial(None) && !on_trial(Some("0")) && on_trial(Some(" 1 ")));
+        let [target, depth, unordered] = [1, 2, 4];
+        for flags in [target, depth, unordered, target | unordered] {
+            assert!(small_and_written(64 << 10, flags) && small_and_written(SMALL, flags) && !small_and_written(SMALL + 1, flags));
+        }
+        // What is only read (8: no shader reads it).
+        assert!(!small_and_written(64 << 10, 0) && !small_and_written(64 << 10, 8));
     }
 
     #[test]

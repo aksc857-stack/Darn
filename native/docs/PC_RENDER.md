@@ -438,6 +438,11 @@ hour with 10.3 of 11.2 GB in use, up to 2.2 GB of that by textures nobody showed
 (an eighth of a smaller card), and take one such step back after ten minutes without any. The log says so each time. Textures that are shown stay as they
 are. `DARNER_MAKE_ROOM=0` turns it off. Seen in logs only so far, not measured in the game.
 
+Which memory is outside counts for more than how much. A player's card of 4 GB was some 430 MiB over what Windows gives in fast runs and in slow ones. In the
+slow ones three programs of the sky and clouds took five times as long (`a64f464c`: 0.3 ms, then 1.5 to 2.3), and so did some that gather light. Windows ranks what is drawn into by its size, so small
+pictures are the first of them to go. `DARNER_SMALL_PICTURES_STAY=1` puts those of up to 16 MiB before all the rest. On trial: that these pictures were
+outside is a guess, and it is not measured.
+
 Graphics inside a processor has no memory but the PC's, and all of it would pass for moved out: nothing of this runs there.
 
 Windows does not say what it took. With `DARNER_FETCH_BACK=1`, when 192 MiB or more are outside, and 384 MiB of what Windows gives us have been free for ten seconds (whatever

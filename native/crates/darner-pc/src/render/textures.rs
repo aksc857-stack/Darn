@@ -183,7 +183,11 @@ impl Tex {
     #[inline]
     pub(super) fn touch(&self) {
         if self.used.again() {
-            stale::count(&self.memory(), false);
+            if stale::goes_last(self.bytes, self.flags) {
+                stale::count_most(&self.memory());
+            } else {
+                stale::count(&self.memory(), false);
+            }
         }
     }
 
@@ -624,6 +628,10 @@ impl Textures {
         // SAFETY: as above.
         let mips = unsafe { resource.GetDesc() }.MipLevels.into();
         self.counts.bytes.fetch_add(all, Relaxed);
+        if stale::goes_last(all, flags) {
+            let these: Vec<&ID3D12Resource> = [Some(&resource), twins[0].as_ref(), twins[1].as_ref()].into_iter().flatten().collect();
+            stale::count_most(&these);
+        }
         let id = self.next.fetch_add(1, Relaxed);
         super::listing::made(id, title.width, title.height, format);
         if super::crash::watched() {
