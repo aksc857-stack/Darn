@@ -1004,7 +1004,7 @@ memory given by its address alone has no length the card could hold them to: the
 
 A frame has two to three thousand dispatches. In a few places, most of all where many people stand together, it has ten to seventeen thousand, and then the
 card takes a third longer. After a frame with 6,000 and more the next one is looked at (`many.rs`), at most once in 1,800 frames and 40 times in a run: "very
-many dispatches: 16715 in a frame, of 212 programs: 8210x cs=<program> (4 groups each), ..." with the eight programs that have the most.
+many dispatches: 16715 in a frame, of 212 programs: 8210x cs=<program> (4 groups each), ..." with the forty programs that have the most.
 
 ## Long frames
 
