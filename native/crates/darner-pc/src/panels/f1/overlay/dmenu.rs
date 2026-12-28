@@ -4,7 +4,7 @@
 //! and E in boxes at either end; the rows of the tab on the left, the row picked lit by the
 //! gradient with a pink edge, a switch for what is off or on and `< value >` with its place
 //! among the values for the rest; beside them what the row picked is and does, the values it
-//! takes with the current one marked; the note and the build at the foot.
+//! takes with the current one marked; the build under the title, the note at the foot.
 //!
 //! What the box shows comes from the menu's own state (`darner-hle`'s settings, which keeps
 //! the rows, their values and the keys) as a [`MenuView`]; this file only lays it out and
@@ -1001,6 +1001,10 @@ fn render_in(v: &MenuView, height: u32, out_h: u32) -> Option<(Canvas, Hits)> {
         theme::TEXT,
         false,
     );
+    // The version under it, small: what a player is asked for first.
+    let version = font(12.0, false);
+    let build = cut(&mut c, &v.build, version, px(200.0));
+    c.text_mid(px(84.0), px(63.5), &build, version, theme::MUTED, false);
     // The search box right of the title: what was typed, or how to open it.
     let title_end = px(84.0) + c.text_size(&v.title, font(32.0, true)).0;
     let (sx0, sx1, sy0, sy1) = if g.dock {
