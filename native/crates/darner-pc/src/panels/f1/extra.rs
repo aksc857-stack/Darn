@@ -673,7 +673,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "pace",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("auto", "menu.choice.auto"), ("1", "look.pace.1"), ("2", "look.pace.2"), ("4", "look.pace.4")],
+        values: &[("0", "menu.choice.off"), ("auto", "menu.choice.auto"), ("even", "look.pace.even"), ("1", "look.pace.1"), ("2", "look.pace.2"), ("4", "look.pace.4")],
         first: Some("DARNER_PACE"),
     },
     Start { key: "keep_awake", store: Store::Menu, values: ON_OFF, first: Some("DARNER_KEEP_AWAKE") },
