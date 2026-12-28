@@ -785,13 +785,13 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
         trans = saturate(trans) * 0.45f;
     }
 
-    // BUG-17(a) + BUG-17(b) + BUG-21 + BUG-35: Upstream `BxDF.hlsli` has `kMinRoughness = 0.04f`.
-    // Preserve true sharp mirror reflections (`0.004f`) ONLY on pure `STANDARD` isotropic metals
-    // (`rawRough < 0.04f && metal > 0.70f`) so `CLEARCOAT`/`WETCOAT`/`HAZE`/`ANISO` metals never
-    // enter FalcorBSDF's delta-specular branch where `eval()` returns `(0,0,0)`!
-    bool isSharpMirrorMetal = (m.darnerMatClass == DARNER_BSDF_CLASS_STANDARD)
-        && (abs(m.anisotropy) <= 0.01f)
-        && (rawRough < 0.04f && metal > 0.70f);
+    // BUG-17(a) + BUG-17(b) + BUG-21 + BUG-35 + BUG-38: Upstream `BxDF.hlsli` has `kMinRoughness = 0.04f`.
+    // Preserve true sharp mirror reflections (`0.004f`) on pure `STANDARD` isotropic metals AND
+    // `matId == 10` (`DARNER_BSDF_CLASS_HAZE`, bit 5 == 0) dusty bathroom/vanity mirrors whose base
+    // mirror lobe was explicitly decoded as `effRough = 0.004f` (with delta-safe `StandardBSDF.hlsli`!).
+    bool isSharpMirrorMetal = ((m.darnerMatClass == DARNER_BSDF_CLASS_STANDARD && rawRough < 0.04f && metal > 0.70f)
+        || (m.darnerMatClass == DARNER_BSDF_CLASS_HAZE && m.darnerParam6 < (31.5f / 63.0f) && effRough < 0.04f))
+        && (abs(m.anisotropy) <= 0.01f);
     float minRough = isSharpMirrorMetal ? 0.004f : 0.045f;
     m.normalW = n;
     m.diffuse = baseAlb;
@@ -1397,7 +1397,11 @@ inline void RageDecodeSecondarySurface(
                 hasUv = true;
                 if (!hasStudioPed && !hasPedTint && !isPedHair)
                 {
-                    hasVtxTint = RageEvaluate1DVertexPaletteTintFromIndices(routeBase, vbSlot, vbShift, v0, v1, v2, bary, vtxTint);
+                    uint sidecarPal1DSrv = (hasSidecar && ((sidecar.shaderTypeFlags & (1u << 25u)) != 0u))
+                        ? sidecar.tintSrv
+                        : 0u;
+                    hasVtxTint = RageEvaluate1DVertexPaletteTintFromIndices(
+                        routeBase, vbSlot, vbShift, v0, v1, v2, bary, vtxTint, instanceID, sidecarPal1DSrv);
                 }
             }
         }
@@ -1970,7 +1974,8 @@ inline void RageDecodeSecondarySurface(
                     float3 prm = saturate(prmAcc / prmW);
                     mat.metallic = (prm.r > 0.5f) ? prm.r : 0.0f;
                     mat.roughness = clamp(prm.g, 0.12f, 0.98f);
-                    mat.diffuse *= lerp(0.45f, 1.0f, prm.b);
+                    // Retail `7514cdc54e3c9502`: on `standard_uber_{2,4,8}lyr*`, PRM `.b` is HBB height
+                    // (NOT baked AO!) — never multiply diffuse albedo by `prm.b`!
                 }
             }
         }

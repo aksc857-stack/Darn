@@ -220,9 +220,13 @@ unsafe fn lookup_shader_layered_kind(type_id: u16) -> u8 {
                     f6_uber4 = f_counts[6],
                     "hook: initialized retail multi-layer ground/road & fur-grass shader registry (BUG-17a/36)"
                 );
+                SHADER_LAYERED_INIT.store(2, Ordering::Release);
+            } else {
+                SHADER_LAYERED_INIT.store(0, Ordering::Release);
             }
+        } else {
+            SHADER_LAYERED_INIT.store(0, Ordering::Release);
         }
-        SHADER_LAYERED_INIT.store(2, Ordering::Release);
     }
     let idx = usize::from(type_id);
     if idx < SHADER_LAYERED_TABLE.len() {
@@ -553,20 +557,29 @@ extern "system" fn mat_build_hit_record_detour(
             && rec_addr >= recs_base
             && (rec_addr - recs_base) < 16384 * 0x74
             && (rec_addr - recs_base).is_multiple_of(0x74);
+        let cached_static_build = !in_hit_table && entity.is_null();
         let route_idx = if in_hit_table {
             (rec_addr - recs_base) / 0x74
+        } else if cached_static_build {
+            0usize
         } else {
-            if entity.is_null() {
-                return;
-            }
             usize::from(*(route_global as *const u16)) & 0x3FFF
         };
         let out_rec_38 = *(out_rec.add(0x38) as *const u32);
         let diffuse_srv = (*(out_rec.add(0x34) as *const u32)) & 0x07FF_FFFF;
+        // Cached static drawables (CBaseModelInfo::BuildCachedHitRecords, 0x1452ED350, entity == NULL)
+        // have no per-frame route_idx and are indexed solely via the diffuse_srv hash table (16384..81920).
+        if cached_static_build && diffuse_srv < 16 {
+            return;
+        }
         // During Stock (!is_enabled() while armed), fast-skip already-captured static routes (~1 atomic load)
         // so Stock FPS pays zero steady-state overhead while still capturing boot-time static routes (BUG-35/39)!
         if !crate::render::rtxpt_v2::is_enabled()
-            && crate::render::rtxpt_v2::material_sidecar::has_exact_route_diff(route_idx, diffuse_srv)
+            && if cached_static_build {
+                crate::render::rtxpt_v2::material_sidecar::has_hash_diff(diffuse_srv)
+            } else {
+                crate::render::rtxpt_v2::material_sidecar::has_exact_route_diff(route_idx, diffuse_srv)
+            }
         {
             return;
         }
@@ -680,6 +693,9 @@ extern "system" fn mat_build_hit_record_detour(
         };
 
         if (ctx_flags & 0x138) != 0 {
+            if cached_static_build {
+                return;
+            }
             if is_ped_entity
                 && ((raw_ped_rows & 0xFF) == 0xFF || ped_tint_srv < 36)
                 && let Some((rows, srv, desc)) = match_ped_comp_rows(diffuse_srv, ped_tint_srv)
@@ -950,34 +966,50 @@ extern "system" fn mat_build_hit_record_detour(
         }
 
 
-        crate::render::rtxpt_v2::material_sidecar::publish(
-            route_idx,
-            crate::render::rtxpt_v2::material_sidecar::RageMaterialSidecar {
-                bump_srv,
-                spec_srv,
-                emissive_srv,
-                spec2_srv: out_spec2,
-                tint_srv: if is_studio_ped {
-                    studio_off
-                } else if effective_ped_tint {
-                    tint_srv
-                } else {
-                    0
-                },
-                shader_type_flags: u32::from(type_id)
-                    | ((schema_kind & 3) << 16)
-                    | (u32::from(is_alpha_glass) << 18)
-                    | (u32::from(diff_is_non_albedo) << 19)
-                    | (u32::from(has_diffuse_alpha) << 20)
-                    | {
-                        let lp = lookup_shader_layered_kind(type_id);
-                        (u32::from(if schema_kind == 0 || schema_kind == 2 { lp & 7 } else { 0 }) << 21)
-                            | (u32::from((lp >> 3) & 1) << 24)
-                    },
-                pbr_packed0: flags,
-                diffuse_srv_check: diffuse_srv,
+        // BUG-39: Cached static tinted props (standard, standard_dirt 0ee452e7, etc. built via
+        // 0x1452ED350 with entity == NULL) never set word0 & 0x10000 or R[+0x3C], yet their
+        // entry[+0x2D] (shader_tint_srv) IS their live 1D TintPaletteTex SRV! Preserve it in
+        // sidecar.tint_srv with bit 25 (has_1d_tint_pal) so HLSL resolves live t_EntityTintTable
+        // -> t_TintRowTable (fallback t_RageMatHeap[R[+0x60]+0]) 1:1 with retail Stage-2 resolve!
+        let has_1d_tint_pal = !is_ped_entity
+            && !is_studio_ped
+            && !effective_ped_tint
+            && entity_type != 1
+            && schema_kind == 0
+            && shader_tint_srv >= 36;
+        let sidecar_entry = crate::render::rtxpt_v2::material_sidecar::RageMaterialSidecar {
+            bump_srv,
+            spec_srv,
+            emissive_srv,
+            spec2_srv: out_spec2,
+            tint_srv: if is_studio_ped {
+                studio_off
+            } else if effective_ped_tint {
+                tint_srv
+            } else if has_1d_tint_pal {
+                shader_tint_srv
+            } else {
+                0
             },
-        );
+            shader_type_flags: u32::from(type_id)
+                | ((schema_kind & 3) << 16)
+                | (u32::from(is_alpha_glass) << 18)
+                | (u32::from(diff_is_non_albedo) << 19)
+                | (u32::from(has_diffuse_alpha) << 20)
+                | {
+                    let lp = lookup_shader_layered_kind(type_id);
+                    (u32::from(if schema_kind == 0 || schema_kind == 2 { lp & 7 } else { 0 }) << 21)
+                        | (u32::from((lp >> 3) & 1) << 24)
+                }
+                | (u32::from(has_1d_tint_pal) << 25),
+            pbr_packed0: flags,
+            diffuse_srv_check: diffuse_srv,
+        };
+        if cached_static_build {
+            crate::render::rtxpt_v2::material_sidecar::publish_hash_only(sidecar_entry);
+        } else {
+            crate::render::rtxpt_v2::material_sidecar::publish(route_idx, sidecar_entry);
+        }
         if missed_veh_dh != 0 {
             let late_hit = {
                 let cache = veh_paint_cache().lock().unwrap_or_else(|e| e.into_inner());

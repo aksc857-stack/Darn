@@ -313,9 +313,12 @@ inline bool RageComputeSmoothNormalFromIndices(
     return true;
 }
 
-// Exact GTA VI 1D vertex-color palette tint (`3592426e3e9142d8:7870-8154`, `R[r]+0 bit 16 == 1`):
-// Resolves live per-entity palette row via 2-level indirection (`R[+108]` -> `t_EntityTintTable` 48B ->
-// `t_TintRowTable` 8B), falling back to fp16 `R[+112]` ONLY when `liveRow < 0.0f`, and interpolates
+// Exact GTA VI 1D vertex-color palette tint (`3592426e3e9142d8:7870-8154` AND retail Stage-2
+// `standard_dirt` `0ee452e79fc5b98c` / `standard` `32738648a576fea0` for cached static props
+// built via `0x1452ED350` where `word0 & 0x10000 == 0`!):
+// Resolves live per-entity palette row via 2-level indirection (`R[+108]` or `t_RageAttributes[+20]`
+// -> `t_EntityTintTable` 48B -> `t_TintRowTable` 8B), falling back to fp16 `R[+112]` (dynamic) or
+// `t_RageMatHeap[R[+0x60]+0]` (cached static) ONLY when `liveRow < 0.0f`, and interpolates
 // triangle vertex palette colors with exact hit barycentrics.
 inline bool RageEvaluate1DVertexPaletteTintFromIndices(
     uint routeBase,
@@ -325,13 +328,18 @@ inline bool RageEvaluate1DVertexPaletteTintFromIndices(
     uint v1,
     uint v2,
     float2 bary,
-    out float3 outTintRgb)
+    out float3 outTintRgb,
+    uint instanceID = 0u,
+    uint sidecarPal1DSrv = 0u)
 {
     outTintRgb = float3(1.0f, 1.0f, 1.0f);
     uint heapLim = RageViewHeapLimit();
-    if (heapLim <= 1024u || (((t_RageRouting.Load(routeBase + 0u) >> 16u) & 1u) == 0u))
+    if (heapLim <= 1024u)
         return false;
-    uint palSlot = t_RageRouting.Load(routeBase + 60u) & 0x07FFFFFFu;
+    bool hasRoutingBit16 = (((t_RageRouting.Load(routeBase + 0u) >> 16u) & 1u) != 0u);
+    uint palSlot = hasRoutingBit16
+        ? (t_RageRouting.Load(routeBase + 60u) & 0x07FFFFFFu)
+        : sidecarPal1DSrv;
     if (palSlot < 16u || palSlot >= heapLim)
         return false;
     ByteAddressBuffer vb = ResourceDescriptorHeap[NonUniformResourceIndex(vbSlot)];
@@ -350,19 +358,53 @@ inline bool RageEvaluate1DVertexPaletteTintFromIndices(
     t_TintRowTable.GetDimensions(rowTblBytes);
     if (entTintBytes >= 48u && rowTblBytes >= 8u)
     {
-        uint tintEntIdx = t_RageRouting.Load(routeBase + 108u);
-        uint entOff = tintEntIdx * 48u;
-        if (entOff + 4u <= entTintBytes)
+        uint tintEntIdx = 0u;
+        bool hasTintEntIdx = false;
+        if (hasRoutingBit16)
         {
-            uint tintSlot = t_EntityTintTable.Load(entOff) & 0xFFFFu;
-            uint rowOff = tintSlot * 8u;
-            if (rowOff + 4u <= rowTblBytes)
-                rowF = asfloat(t_TintRowTable.Load(rowOff));
+            tintEntIdx = t_RageRouting.Load(routeBase + 108u);
+            hasTintEntIdx = true;
+        }
+        else
+        {
+            uint attrBytes = 0u;
+            t_RageAttributes.GetDimensions(attrBytes);
+            uint entitySlot = (instanceID >> 10u) & 0x1FFFu;
+            uint attrOff = entitySlot * 68u;
+            if (attrOff + 24u <= attrBytes)
+            {
+                tintEntIdx = t_RageAttributes.Load(attrOff + 20u);
+                hasTintEntIdx = true;
+            }
+        }
+        if (hasTintEntIdx)
+        {
+            uint entOff = tintEntIdx * 48u;
+            if (entOff + 4u <= entTintBytes)
+            {
+                uint tintSlot = t_EntityTintTable.Load(entOff) & 0xFFFFu;
+                uint rowOff = tintSlot * 8u;
+                if (rowOff + 4u <= rowTblBytes)
+                    rowF = asfloat(t_TintRowTable.Load(rowOff));
+            }
         }
     }
     if (!isfinite(rowF) || rowF < 0.0f)
-        rowF = f16tof32(t_RageRouting.Load(routeBase + 112u) & 0xFFFFu);
-    if (!isfinite(rowF) || rowF < 0.0f)
+    {
+        if (hasRoutingBit16)
+        {
+            rowF = f16tof32(t_RageRouting.Load(routeBase + 112u) & 0xFFFFu);
+        }
+        else
+        {
+            uint matHeapBytes = 0u;
+            t_RageMatHeap.GetDimensions(matHeapBytes);
+            uint matCbv0Off = t_RageRouting.Load(routeBase + 96u);
+            if (matCbv0Off > 0u && matCbv0Off + 4u <= matHeapBytes)
+                rowF = asfloat(t_RageMatHeap.Load(matCbv0Off + 0u));
+        }
+    }
+    if (!isfinite(rowF) || rowF < 0.0f || rowF > 256.0f)
         rowF = 0.0f;
 
     Texture1D<float4> pal1D = ResourceDescriptorHeap[NonUniformResourceIndex(palSlot)];

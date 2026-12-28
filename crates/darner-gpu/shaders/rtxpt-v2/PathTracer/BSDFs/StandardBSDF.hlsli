@@ -469,7 +469,7 @@ struct DarnerFalcorBSDF
         else if (darnerClass == DARNER_BSDF_CLASS_HAZE && (darnerParam6Raw & 32u) == 0u)
         {
             // Exact GTA VI `be640574342f9145` (`TL_PS_PBR_MATERIAL_HAZE`, `matId 10`, bit 5 == 0):
-            // Dual-lobe GGX specular sharing N and F0: `lerp(specSharp(r~0.045), specHaze(roughHaze), hazeWeight)`.
+            // Dual-lobe specular sharing N and F0: `lerp(specSharp(r~0.004/0.045), specHaze(roughHaze), hazeWeight)`.
             float hazeW = darnerAux;
             float rHaze = clamp(((float)(darnerParam6Raw & 31u) * (1.0f / 31.0f)) * 0.2f, 0.032f, 0.2f);
             if (hazeW > 0.004f && (activeLobes & (uint)LobeType::SpecularReflection) != 0u && base.pSpecularReflection > 0.0f)

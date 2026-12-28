@@ -140,6 +140,79 @@ pub fn has_exact_route_diff(route_idx: usize, diffuse_srv: u32) -> bool {
     (slot[6].load(Ordering::Acquire) & 1) != 0 && slot[7].load(Ordering::Relaxed) == diffuse_srv
 }
 
+/// O(1) fast hash-table check used during `00-stock` for cached static drawable builds
+/// (`0x1452ED350`, `entity == NULL`) so already-captured static materials skip re-extraction.
+#[inline]
+pub fn has_hash_diff(diffuse_srv: u32) -> bool {
+    if diffuse_srv < 16 {
+        return false;
+    }
+    let Some(st) = SIDECAR.get() else {
+        return false;
+    };
+    let mask = SIDECAR_HASH_SLOTS - 1;
+    let base = (diffuse_srv.wrapping_mul(2_654_435_761) as usize) & mask;
+    for probe in 0..8usize {
+        let slot = &st.slots[SIDECAR_DIRECT_SLOTS + ((base + probe) & mask)];
+        let d = slot[7].load(Ordering::Relaxed);
+        if d == 0 {
+            return false;
+        }
+        if d == diffuse_srv && (slot[6].load(Ordering::Acquire) & 1) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Publishes a cached static drawable's PBR sidecar (`CBaseModelInfo::BuildCachedHitRecords`,
+/// `0x1452ED350`, `entity == NULL`) ONLY into the `diffuse_srv` hash table (`16384..81920`)
+/// without touching any live direct `route_idx` slot (`0..16384`).
+pub fn publish_hash_only(entry: RageMaterialSidecar) {
+    let diff = entry.diffuse_srv_check;
+    if diff < 16 {
+        return;
+    }
+    let st = store();
+    let entry_has_studio_ped = (entry.pbr_packed0 & 32) != 0;
+    let entry_is_veh = ((entry.shader_type_flags >> 16) & 3) == 1 || (entry.shader_type_flags & 0xFFFF) == 478;
+    let mask = SIDECAR_HASH_SLOTS - 1;
+    let base = (diff.wrapping_mul(2_654_435_761) as usize) & mask;
+    let mut hash_entry = entry;
+    if entry_is_veh && (hash_entry.pbr_packed0 & 128) != 0 {
+        hash_entry.pbr_packed0 &= !128;
+        hash_entry.spec2_srv = 0;
+    }
+    if entry.bump_srv != 0
+        || entry.spec_srv != 0
+        || entry.emissive_srv != 0
+        || entry.tint_srv != 0
+        || entry_has_studio_ped
+        || (entry.pbr_packed0 & 0xC0) != 0
+        || (((entry.shader_type_flags >> 16) & 3) == 0
+            || ((entry.shader_type_flags >> 16) & 3) == 2
+            || (entry.shader_type_flags & (0xFF << 18)) != 0)
+    {
+        for probe in 0..8usize {
+            let idx = SIDECAR_DIRECT_SLOTS + ((base + probe) & mask);
+            let slot = &st.slots[idx];
+            let cur_diff = slot[7].load(Ordering::Relaxed);
+            if cur_diff == 0 || cur_diff == diff {
+                // Never let an untinted cached static write clobber a live ped tint / StudioPed entry.
+                if cur_diff == diff {
+                    let cur_pbr = slot[6].load(Ordering::Acquire);
+                    if (cur_pbr & (16 | 32 | 64)) != 0 && (hash_entry.pbr_packed0 & (16 | 32 | 64)) == 0 {
+                        return;
+                    }
+                }
+                write_slot(st, idx, hash_entry);
+                st.writes.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+        }
+    }
+}
+
 /// Publishes one resolved PBR sidecar entry for `route_idx` (`0..16384`) AND inserts it into the
 /// `diffuse_srv` hash table (`16384..81920`) so cached static BLAS records also resolve in O(1).
 pub fn publish(route_idx: usize, mut entry: RageMaterialSidecar) {
@@ -194,10 +267,10 @@ pub fn publish(route_idx: usize, mut entry: RageMaterialSidecar) {
             || entry.tint_srv != 0
             || entry_has_studio_ped
             || (entry.pbr_packed0 & 0xC0) != 0
-            || (diff >= 36
+            || (diff >= 16
                 && (((entry.shader_type_flags >> 16) & 3) == 0
                     || ((entry.shader_type_flags >> 16) & 3) == 2
-                    || (entry.shader_type_flags & (0x7F << 18)) != 0))
+                    || (entry.shader_type_flags & (0xFF << 18)) != 0))
         {
             // Strip per-vehicle instance paint `cbv_tint` before storing into the shared `diffuse_srv`
             // hash table so PBR bump/spec/schema flags remain available without poisoning other cars' colors.
