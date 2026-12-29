@@ -145,6 +145,93 @@ impl Tiles {
 /// A granule of a window: its step, how many granules the window begins earlier, and the number in it.
 type Place = (u32, u8, u32);
 
+/// Committed or reserved Win32 virtual memory released automatically on drop.
+struct OwnedRam {
+    ptr: *mut std::ffi::c_void,
+}
+
+// SAFETY: process virtual memory owned solely by `Arena` (or temporary `MEM_RESERVE` plugs) until `Drop`.
+unsafe impl Send for OwnedRam {}
+// SAFETY: read/written by the engine and `Cached` under the engine's synchronization; address stays valid until `Drop`.
+unsafe impl Sync for OwnedRam {}
+
+impl OwnedRam {
+    fn alloc(at: Option<usize>, bytes: u64, flags: VIRTUAL_ALLOCATION_TYPE, protect: PAGE_PROTECTION_FLAGS) -> Option<Self> {
+        let addr = at.map(|a| a as *const std::ffi::c_void);
+        // SAFETY: standard Win32 VirtualAlloc reservation/commit; returns null on failure with no side effects.
+        let ptr = unsafe { VirtualAlloc(addr, bytes as usize, flags, protect) };
+        if ptr.is_null() {
+            return None;
+        }
+        if let Some(want) = at
+            && ptr as usize != want
+        {
+            // SAFETY: `ptr` was just returned by `VirtualAlloc(..., MEM_RESERVE, ...)`.
+            let _ = unsafe { VirtualFree(ptr, 0, MEM_RELEASE) };
+            return None;
+        }
+        Some(Self { ptr })
+    }
+}
+
+impl Drop for OwnedRam {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` was returned by `VirtualAlloc(..., MEM_RESERVE, ...)`.
+            let _ = unsafe { VirtualFree(self.ptr, 0, MEM_RELEASE) };
+        }
+    }
+}
+
+/// Temporarily reserves (`MEM_RESERVE`, 0 RAM, 0 VRAM) any `MEM_FREE` holes of usable size in
+/// `[card, card + own)` from `start` until the first `MEM_FREE` region of size `>= card + own`.
+fn plug_narrow_holes(start: usize, card: u64, own: u64, plugs: &mut Vec<OwnedRam>) {
+    let gran = GRANULE as usize;
+    let need_one = card as usize;
+    let need_both = (card + own) as usize;
+    let mut addr = start.max(gran);
+    for _ in 0..8192 {
+        if plugs.len() >= 256 || addr >= 0x7FFF_0000_0000 {
+            break;
+        }
+        let mut m = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: plain `VirtualQuery` into our own stack-allocated struct.
+        if unsafe { VirtualQuery(Some(addr as *const _), &mut m, size_of_val(&m)) } == 0 || m.RegionSize == 0 {
+            break;
+        }
+        let end = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+        if m.State == MEM_FREE {
+            let aligned = (m.BaseAddress as usize).next_multiple_of(gran);
+            let usable = end.saturating_sub(aligned) & !(gran - 1);
+            if usable >= need_both {
+                break;
+            }
+            if usable >= need_one
+                && let Some(plug) = OwnedRam::alloc(Some(aligned), usable as u64, MEM_RESERVE, PAGE_NOACCESS)
+            {
+                plugs.push(plug);
+            }
+        }
+        if end <= addr {
+            break;
+        }
+        addr = end;
+    }
+}
+
+/// Checks whether `[at - total, at)` is completely `MEM_FREE` (for top-down drivers).
+fn free_below(at: usize, total: u64) -> bool {
+    let Some(want_start) = at.checked_sub(total as usize) else { return false };
+    let mut m = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: plain `VirtualQuery` into our own stack-allocated struct.
+    if unsafe { VirtualQuery(Some(want_start as *const _), &mut m, size_of_val(&m)) } == 0 {
+        return false;
+    }
+    m.State == MEM_FREE
+        && (m.BaseAddress as usize) <= want_start
+        && (m.BaseAddress as usize).saturating_add(m.RegionSize) >= at
+}
+
 /// The block the engine writes its frames' data into, in one piece for the processor: the arena, and the frame heaps behind it.
 struct Arena {
     /// Where the processor sees it.
@@ -157,8 +244,12 @@ struct Arena {
     short: u64,
     /// How much from its beginning on is memory of the card, which the processor writes in place.
     on_card: u64,
+    /// Bytes of `ORDINARY` D3D12 heap counted in `counts.heaps` (`0` when `own` uses `OwnedRam`, `len` on fallback/`copies`).
+    ordinary_heap: u64,
     /// The rest, which the processor reads too.
     cached: Option<Cached>,
+    /// Owned Win32 RAM for the read-back tail behind `on_card`, kept alive for the lifetime of `Space`.
+    _owned_ram: Option<OwnedRam>,
 }
 
 /// Second addresses, below [`SHORT`].
@@ -1359,14 +1450,16 @@ impl Space {
         // (The tile both kinds share is of the second.)
         let card = (read / GRANULE).min(tiles);
         let own = tiles - card;
-        let heaps = self.in_a_row(card * GRANULE, own * GRANULE)?;
-        let cpu = heaps[0].1.cpu;
-        let on_card = if !self.copies && (heaps.len() == 2 || own == 0) { card * GRANULE } else { 0 };
+        let (heaps, owned_ram, on_card, ordinary_heap) = self.arena_backing(card * GRANULE, own * GRANULE)?;
+        let cpu = match heaps.first() {
+            Some(h) => h.cpu,
+            None => owned_ram.as_ref().expect("own != 0").ptr as usize,
+        };
         let copy = (own != 0).then(|| self.heap(own * GRANULE)).transpose()?;
-        // SAFETY: two mappings that stay (below), on 64 KiB each; memory of a new heap is nought.
+        // SAFETY: two mappings that stay (below), on 64 KiB each; memory of a new heap or VirtualAlloc is nought.
         let cached = copy.as_ref().map(|c| unsafe { Cached::new(cpu + (card * GRANULE) as usize, c.cpu, (own * GRANULE) as usize) });
         let first = b.heaps.len() as u32;
-        b.heaps.extend(heaps.into_iter().map(|(_, h)| Tiles::whole(h)));
+        b.heaps.extend(heaps.into_iter().map(Tiles::whole));
         let second = b.heaps.len() as u32;
         b.heaps.extend(copy.map(Tiles::whole));
         let mut runs = Vec::new();
@@ -1395,7 +1488,17 @@ impl Space {
         }
         drop(b);
         let short = self.short(address, named).unwrap_or(0);
-        let _ = self.arena.set(Arena { cpu: cpu as u64, address, len, named, short, on_card, cached });
+        let _ = self.arena.set(Arena {
+            cpu: cpu as u64,
+            address,
+            len,
+            named,
+            short,
+            on_card,
+            ordinary_heap,
+            cached,
+            _owned_ram: owned_ram,
+        });
         Ok(cpu)
     }
 
@@ -1519,25 +1622,66 @@ impl Space {
         place(n)
     }
 
-    /// Memory of the card and ordinary memory behind it, in one piece for the processor. (Heaps made one after the other are mapped so unless
-    /// something else is mapped in between.) Else ordinary memory for all of it: slower for the card, and right.
-    fn in_a_row(&self, card: u64, own: u64) -> Result<Vec<(u64, Heap)>, String> {
-        let ordinary = cvv::ORDINARY;
+    /// Memory of the card (`card` bytes) and CPU-cached ordinary RAM (`own` bytes) directly behind it
+    /// in one contiguous CPU virtual-address range. The GPU never maps the `own` read-back tail directly
+    /// (it maps `copy` instead), so committing `own` via Win32 `VirtualAlloc(a.cpu + card)` after plugging
+    /// narrow `[card, card + own)` VA holes avoids the 30 ms D3D12 `ORDINARY` heap race, saves 100 MiB of
+    /// WDDM non-local memory, and eliminates the ~45% launch-time PCIe fallback lottery.
+    fn arena_backing(&self, card: u64, own: u64) -> Result<(Vec<Heap>, Option<OwnedRam>, u64, u64), String> {
         if own == 0 {
-            return Ok(vec![(card, self.heap(card)?)]);
+            let a = self.heap(card)?;
+            let on_card = if self.copies { 0 } else { card };
+            return Ok((vec![a], None, on_card, 0));
         }
-        if card != 0 && !self.copies {
-            // (What does not fit is kept until the end: it fills the holes between others' addresses that the next would go to.)
-            let mut others = Vec::new();
-            while others.len() < 64 && (others.len() as u64 + 1) * (card + own) <= TRIED {
-                let (a, b) = (self.heap(card)?, self.heap_of(own, ordinary, D3D12_HEAP_FLAG_NONE)?);
-                if b.cpu == a.cpu + card as usize {
-                    return Ok(vec![(card, a), (own, b)]);
+        if card == 0 {
+            let ram = OwnedRam::alloc(None, own, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                .ok_or_else(|| format!("no {own} bytes of ordinary memory for the frames' data"))?;
+            return Ok((Vec::new(), Some(ram), 0, 0));
+        }
+        if !self.copies {
+            let mut plugs = Vec::new();
+            plug_narrow_holes(GRANULE as usize, card, own, &mut plugs);
+            let mut others: Vec<Heap> = Vec::new();
+            let mut pre_topdown: Option<OwnedRam> = None;
+            let max_tries = (TRIED / card).clamp(1, 24) as usize;
+            while others.len() < max_tries {
+                let a = self.heap(card)?;
+                if let Some(ref pre) = pre_topdown
+                    && a.cpu.checked_add(card as usize) == Some(pre.ptr as usize)
+                {
+                    let tries = others.len() + 1;
+                    let discarded = others.len() as u64 * card;
+                    drop(others);
+                    self.counts.heaps.fetch_sub(discarded, Relaxed);
+                    tracing::info!(tries, card_mib = card >> 20, own_mib = own >> 20, "space: frames' data placed on card (top-down)");
+                    return Ok((vec![a], pre_topdown.take(), card, 0));
                 }
-                others.push((a, b));
+                pre_topdown = None;
+                if a.cpu.is_multiple_of(GRANULE as usize)
+                    && let Some(target) = a.cpu.checked_add(card as usize)
+                    && let Some(ram) = OwnedRam::alloc(Some(target), own, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                {
+                    let tries = others.len() + 1;
+                    let discarded = others.len() as u64 * card;
+                    drop(others);
+                    self.counts.heaps.fetch_sub(discarded, Relaxed);
+                    tracing::info!(tries, card_mib = card >> 20, own_mib = own >> 20, "space: frames' data placed on card");
+                    return Ok((vec![a], Some(ram), card, 0));
+                }
+                if a.cpu.is_multiple_of(GRANULE as usize) && free_below(a.cpu, card + own) {
+                    pre_topdown = OwnedRam::alloc(Some(a.cpu - own as usize), own, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                } else if let Some(after) = a.cpu.checked_add(card as usize) {
+                    plug_narrow_holes(after, card, own, &mut plugs);
+                }
+                others.push(a);
             }
+            let discarded = others.len() as u64 * card;
+            drop(others);
+            self.counts.heaps.fetch_sub(discarded, Relaxed);
+            tracing::warn!(card_mib = card >> 20, own_mib = own >> 20, tries = max_tries, "space: frames' data fell back to ordinary memory");
         }
-        Ok(vec![(card + own, self.heap_of(card + own, ordinary, D3D12_HEAP_FLAG_NONE)?)])
+        let fallback = self.heap_of(card + own, cvv::ORDINARY, D3D12_HEAP_FLAG_NONE)?;
+        Ok((vec![fallback], None, 0, card + own))
     }
 
     /// Memory the processor writes in place: the card's, or where that cannot be, ordinary memory that the card reads over the bus.
@@ -1686,7 +1830,7 @@ impl Space {
 
     /// Bytes of the heaps, without what of the frames' data lies in ordinary memory.
     pub(super) fn bytes_on_card(&self) -> u64 {
-        self.counts.heaps.load(Relaxed).saturating_sub(self.arena.get().map_or(0, |b| b.len - b.on_card) + self.counts.beside.load(Relaxed))
+        self.counts.heaps.load(Relaxed).saturating_sub(self.arena.get().map_or(0, |b| b.ordinary_heap) + self.counts.beside.load(Relaxed))
     }
 
     /// The counters in one line.
@@ -2186,6 +2330,47 @@ mod tests {
             let (window, at) = space.place(address + len - 4).expect("a window");
             assert_eq!((gpu.read_buffer(window, at, 4), space.arena.get().map(|b| b.on_card)), (vec![77, 0, 0, 0], Some(read)));
         }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_arena_lands_on_card_even_with_fragmented_holes() {
+        let Some(gpu) = Gpu::get() else { return };
+        // Pre-fragment low free VA space with alternating 110 MiB and 150 MiB trap holes
+        // (matching the exact boot fragmentation that caused ~45% failure in the old `in_a_row`).
+        let mut fences = Vec::new();
+        for _ in 0..8 {
+            if let Some(chunk) = OwnedRam::alloc(None, 300 << 20, MEM_RESERVE, PAGE_NOACCESS) {
+                let base = chunk.ptr as usize;
+                drop(chunk);
+                // Re-reserve narrow fences leaving a 150 MiB hole (`card <= 150 < card+own`) and a 110 MiB hole.
+                if let Some(f0) = OwnedRam::alloc(Some(base), 1 << 20, MEM_RESERVE, PAGE_NOACCESS) {
+                    fences.push(f0);
+                }
+                if let Some(f1) = OwnedRam::alloc(Some(base + (151 << 20)), 1 << 20, MEM_RESERVE, PAGE_NOACCESS) {
+                    fences.push(f1);
+                }
+                if let Some(f2) = OwnedRam::alloc(Some(base + (262 << 20)), 1 << 20, MEM_RESERVE, PAGE_NOACCESS) {
+                    fences.push(f2);
+                }
+            }
+        }
+        let space = Space::new(&gpu.device).expect("the space");
+        let (address, len, card, own) = (0x2ff3_0000u64, 220 << 20, 120 << 20, 100 << 20);
+        let cpu = space.arena(address, len, 27 << 20, card).expect("the arena");
+        assert_eq!(space.arena.get().map(|b| b.on_card), Some(card), "frames' data fell back to ordinary memory");
+        assert_eq!(space.counts.heaps.load(Relaxed), card + own, "phantom heap leak on retries");
+        assert_eq!(space.bytes_on_card(), card + own);
+        let bytes = bytes_of(91, 200_000);
+        let seam = address + card - 3000;
+        let own_ptr = cpu + (seam - address) as usize;
+        // SAFETY: inside the contiguous arena mapping (`card` + `own`).
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), own_ptr as *mut u8, bytes.len()) };
+        // SAFETY: inside the `own` read-back half and synchronized here.
+        assert!(unsafe { space.written_back(own_ptr, bytes.len()) });
+        let (window, at) = space.place(seam).expect("a window");
+        assert_eq!(gpu.read_buffer(window, at, bytes.len() as u64), bytes);
+        drop(fences);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
