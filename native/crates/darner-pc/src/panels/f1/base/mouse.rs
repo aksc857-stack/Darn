@@ -1103,6 +1103,18 @@ pub(crate) fn clear_control(row: &str) -> Result<PathBuf, String> {
     write(row, &[])
 }
 
+/// The keys a row goes back to when Space is pressed on it.
+fn reset_keys(row: &str) -> Vec<String> {
+    names(usual(row))
+}
+
+/// Puts one row back to its default keys, saved like a rebind.
+pub(crate) fn reset_control(row: &str) -> Result<(String, PathBuf), String> {
+    let keys = reset_keys(row);
+    let path = write(row, &keys)?;
+    Ok((joined(&keys), path))
+}
+
 /// The labels of the other rows with that key.
 pub(crate) fn rows_sharing_key(row: &str, vk: u8) -> Vec<&'static str> {
     let key = vk_name(normalize_rebind_vk(vk));
@@ -1455,5 +1467,19 @@ mod tests {
             assert_eq!((shares_with(one), shares_with(other)), (Some(other), Some(one)));
         }
         assert_eq!((shares_with("jump"), shares_with("screenshot")), (None, None));
+    }
+
+    #[test]
+    fn a_row_resets_to_its_own_default_keys() {
+        for (row, expected) in [
+            ("show_menu", "F1, F10"),
+            ("show_limits", "F2"),
+            ("show_stats", "F3"),
+            ("show_fps", "F4"),
+            ("show_panels", "F9"),
+            ("screenshot", "F12"),
+        ] {
+            assert_eq!(joined(&reset_keys(row)), expected, "{row}");
+        }
     }
 }
