@@ -733,9 +733,13 @@ fn tick(frame: u32, ped_exists: bool, world: &dyn World) {
         let Ok(mut scene) = SCENE.try_lock() else { return };
         let Some(scene) = scene.as_mut() else { return };
         match scene.tick(frame, ped_exists, world) {
-            Some(End::Done) => tracing::info!("scene: finished"),
+            Some(End::Done) => {
+                tracing::info!("scene: finished");
+                RUNNING.store(false, Ordering::Release);
+            }
             Some(End::Lost(why)) => {
                 tracing::error!("scene: lost: {why}");
+                RUNNING.store(false, Ordering::Release);
                 if bench::runs() {
                     return bench::stopped(&why);
                 }

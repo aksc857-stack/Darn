@@ -4,8 +4,10 @@
 //! `DARNER_SCENE`.
 //!
 //! Off by default: the idle camera is the title's own behaviour for an idle
-//! player, and the keeper sends control values while idle, including in menus.
-//! `DARNER_IDLE_CAMERA=1` (or `on`) turns it on.
+//! player. `DARNER_IDLE_CAMERA=1` (or `on`) turns it on.
+//!
+//! The keeper holds back while the player is in a menu, a cutscene, without a
+//! ped, or while a scene of ours runs (two steppers would add up).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -15,8 +17,9 @@ use crate::scripthook::{self, Native};
 
 const SET_CONTROL_VALUE_NEXT_FRAME: Native = Native { rva: 0x4BD_5E70, hash: 0x045C_4FA1_175D_A798 };
 const IS_CINEMATIC_IDLE_CAM_RENDERING: Native = Native { rva: 0x3CD_3DC0, hash: 0x7A1B_32DF_74B5_2D9A };
+const IS_CUTSCENE_PLAYING: Native = Native { rva: 0x4BF_56C0, hash: 0x5729_0336_25ED_A6F2 };
 
-const NATIVES: [Native; 2] = [SET_CONTROL_VALUE_NEXT_FRAME, IS_CINEMATIC_IDLE_CAM_RENDERING];
+const NATIVES: [Native; 3] = [SET_CONTROL_VALUE_NEXT_FRAME, IS_CINEMATIC_IDLE_CAM_RENDERING, IS_CUTSCENE_PLAYING];
 
 /// The player is walked this often so the idle camera does not come.
 const STEP_EVERY: u32 = 120;
@@ -28,11 +31,15 @@ const LEAST: f32 = 0.01;
 const WALK: [(u32, f32); 2] = [(0x8FD0_15D8, 1.0), (0xFDA8_3190, -1.0)];
 /// The player has the controls until this long after the last touch.
 const THEIRS: Duration = Duration::from_secs(10);
+/// The player ped's pointer in the title's data (`scene/natives.rs`).
+const PLAYER_PED: usize = 0xAB5_6E38;
 
 static WANTED: OnceLock<bool> = OnceLock::new();
 static TICKS: AtomicU32 = AtomicU32::new(0);
 static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 static IDLE: AtomicBool = AtomicBool::new(false);
+/// Whether the last tick was held back (for the transition line).
+static HELD: AtomicBool = AtomicBool::new(false);
 
 /// Whether the keeper is on (`DARNER_IDLE_CAMERA`).
 pub(crate) fn wanted_of(value: &str) -> bool {
@@ -57,19 +64,29 @@ pub(crate) fn install() {
         tracing::warn!("idle camera keeper: the script update is not hooked or a script function is not where it should be; no stepping");
         return;
     }
+    if !crate::engine::cutscene_question::safe() {
+        tracing::warn!("idle camera keeper: the cutscene question is not hooked; no stepping");
+        return;
+    }
     scripthook::each_update(tick);
     tracing::info!("idle camera keeper: the player steps without a scene");
 }
 
-/// One script update: once per frame, never inside a scene.
+/// One script update: once per frame, never inside a scene, menu, cutscene or without a ped.
 fn tick() {
     if crate::scene::running() {
+        held("scene");
         return;
     }
     let frame = crate::render::frames::now();
     if LAST_FRAME.swap(frame, Ordering::Relaxed) == frame {
         return;
     }
+    if let Some(why) = held_back(menu(), cutscene(), ped()) {
+        held(why);
+        return;
+    }
+    released();
     let ticks = TICKS.fetch_add(1, Ordering::Relaxed);
     let theirs = darner_input::untouched_for().is_some_and(|ago| ago < THEIRS);
     // SAFETY: on the script thread, after its update; the function was checked in `install`.
@@ -80,6 +97,51 @@ fn tick() {
     }
     if let Some(forward) = step_of(ticks, idle, theirs) {
         step(forward);
+    }
+}
+
+/// Why the keeper holds back: the player is in a menu, a cutscene plays, or there is no ped. `None`: the keeper may step.
+fn held_back(menu: bool, cutscene: bool, ped: bool) -> Option<&'static str> {
+    if menu {
+        Some("menu")
+    } else if cutscene {
+        Some("cutscene")
+    } else if !ped {
+        Some("no ped")
+    } else {
+        None
+    }
+}
+
+/// The player is in a menu: the title's own (pause, map, frontend, shop, modal) or Darner's F1 panel.
+fn menu() -> bool {
+    darner_input::menu_or_paused().is_some() || darner_input::paused() || crate::panels::open()
+}
+
+/// Whether a cutscene plays. The title's cutscene question is hooked (`install` checked `safe()`), so it answers 0 while the world loads.
+fn cutscene() -> bool {
+    // SAFETY: on the script thread, after its update; the function was checked in `install`.
+    unsafe { scripthook::call(IS_CUTSCENE_PLAYING, &[])[0] & 0xFF != 0 }
+}
+
+/// Whether the player ped exists (the pointer `scene/natives.rs` reads).
+fn ped() -> bool {
+    let base = scripthook::base();
+    // SAFETY: the title's image is mapped and the pointer is in its data.
+    base != 0 && unsafe { ((base + PLAYER_PED) as *const usize).read_volatile() != 0 }
+}
+
+/// Log the transition to held and remember it.
+fn held(why: &'static str) {
+    if !HELD.swap(true, Ordering::Relaxed) {
+        tracing::info!("idle camera keeper: held back ({why})");
+    }
+}
+
+/// Log the transition to free and remember it.
+fn released() {
+    if HELD.swap(false, Ordering::Relaxed) {
+        tracing::info!("idle camera keeper: free again");
     }
 }
 
@@ -149,5 +211,15 @@ mod tests {
         for off in ["", "0", "off", "no", "false", "maybe"] {
             assert!(!wanted_of(off), "{off:?}");
         }
+    }
+
+    #[test]
+    fn the_keeper_holds_back_in_a_menu_a_cutscene_or_without_a_ped() {
+        assert_eq!(held_back(false, false, true), None);
+        assert_eq!(held_back(true, false, true), Some("menu"));
+        assert_eq!(held_back(false, true, true), Some("cutscene"));
+        assert_eq!(held_back(false, false, false), Some("no ped"));
+        assert_eq!(held_back(true, true, false), Some("menu"), "a menu comes first");
+        assert_eq!(held_back(false, true, false), Some("cutscene"), "then a cutscene");
     }
 }
