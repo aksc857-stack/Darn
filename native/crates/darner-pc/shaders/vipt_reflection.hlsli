@@ -10,7 +10,7 @@ struct ReturnLight {
     SurfaceHit hit;
     float3 projection;
     uint material;
-    bool outside;
+    bool outside, hidden, clearSky;
 #endif
 };
 
@@ -20,16 +20,36 @@ ReturnLight reflectedHit(float3 o, float3 d) {
     ReturnLight result = (ReturnLight)0;
     NearQuery a, b;
     bool second;
-    if (!closest(a,b,o,d,second)) return result;
+    if (!closest(a,b,o,d,second)) {
+        // No guessed distance for a miss. Require two actual sky windows
+        // and long, conservative visibility in both current near scenes.
+        if (flags&4) {
+            result.sky = viptSkyMiss(o,d);
+#ifdef PROOF_TRACE
+            result.clearSky = any(result.sky>0);
+#endif
+        }
+        return result;
+    }
     float t = second ? b.CommittedRayT() : a.CommittedRayT();
     result.distance = t;
     if (!(t > 0.03 && t <= 250)) return result;
     float3 p = o + t*d;
     float z = -dot(back,p);
     float2 ndc = float2(dot(p,right)*scaleX,dot(p,up)*scaleY)/max(z,0.1) - jitter;
-    if (!(z < 0 || (z > 0.1 && any(abs(ndc) > 1)))) return result;
+    bool outside = z < 0 || (z > 0.1 && any(abs(ndc)>1));
+    if (!outside) {
+        if (!(flags&4) || z<=0.1) return result;
+        float2 uv=ndc*float2(0.5,-0.5)+0.5;
+        if (any(uv<=0) || any(uv>=1)) return result;
+        uint2 at=uint2(uv*size);
+        // Only a distinct opaque foreground can hide a valid endpoint.
+        // A screen-lit hit and this path are mutually exclusive.
+        if (!opaque(at,normal[at].xyz) || !(linearDepth(at)+0.02+0.012*z < z)) return result;
+    }
 #ifdef PROOF_TRACE
-    result.outside = true;
+    result.hidden = !outside;
+    result.outside = outside;
     result.projection = float3(ndc,z);
 #endif
     // Do not skip an unsupported foreground hit to shade one behind it.
@@ -47,7 +67,7 @@ ReturnLight reflectedHit(float3 o, float3 d) {
     float3 l = asfloat(snapshot.Load3(16));
     float cosine = saturate(dot(n,l));
     if (snapshot.Load(28) == 1 && cosine > 0 && !occluded(origin,l))
-        result.sun = h.reflectance * asfloat(snapshot.Load3(32)) * (cosine / 3.14159265);
+        result.sun = responseAt(h,l) * asfloat(snapshot.Load3(32)) * (cosine / 3.14159265);
     // Lamp shadows and room bounds are evaluated at this exact hit.
     result.lamp = directLamp(p,h,false,true).value;
     // One deterministic diffuse sky approximation. The sky helper requires
@@ -69,6 +89,9 @@ void measureMirror(uint2 id, ReturnLight q, float3 r, float3 n, float rough, flo
     float3 f0, float3 sides, float blend, float3 exposed, float support) {
     uint old;
     mirrorCount(4);
+    if (q.hidden) snapshot.InterlockedAdd(GLOSS_STATS,1,old);
+    if (rough>=0.4) snapshot.InterlockedAdd(GLOSS_STATS+4,1,old);
+    if (q.clearSky) snapshot.InterlockedAdd(GLOSS_STATS+8,1,old);
     if (q.hit.tag & 0x20000000) mirrorCount(5);
     if (any(q.sun > 0)) mirrorCount(6);
     if (any(q.lamp > 0)) mirrorCount(7);
@@ -81,9 +104,13 @@ void measureMirror(uint2 id, ReturnLight q, float3 r, float3 n, float rough, flo
         snapshot.InterlockedAdd(COMPARE,1,old);
         if (old < MAX_COMPARE) {
             uint subset = ((q.hit.tag >> 29) & 1u) | (bright ? 2u : 0u) | (rough >= 0.15 ? 4u : 0u);
+            subset |= (q.hidden ? 8u : 0u) | (rough>=0.4 ? 16u : 0u) | (q.clearSky ? 32u : 0u);
             snapshot.Store4(compareRow(old),uint4(id.x | (id.y<<16),subset,f32tof16(q.distance),0));
         }
     }
+    // Retain the original centre-hit witness contract. The comparison
+    // list above covers misses, hidden points and the wider lobe as well.
+    if (!q.outside || rough>=0.4 || (q.hit.tag&0x40000000u)) return;
     if (any(id < 2) || any(id+2 >= size)) return;
     // Rotate the example only. Population counts cover all valid rays.
     uint pick = (tick / 60) % 4;
@@ -154,12 +181,14 @@ float4 reflectOutside(uint2 id, float3 o, float3 eye, float3 n, float rough) {
             if (dot(d,n)>0) sides += returned(reflectedHit(o,d));
         }
     }
-    float support = 1-smoothstep(0.28,0.4,rough);
+    // A broad lobe is useful only where the actual opaque guide reflects.
+    float support = (flags&4) ? 1-smoothstep(0.32,any(f0>=0.5) ? 0.58 : 0.48,rough)
+                               : 1-smoothstep(0.28,0.4,rough);
     float3 exposed = (centre + blend*sides) * (support*pair.y/(1+2*blend));
     if (!viptSkyFinite(exposed) || !any(exposed>0)) return fallback;
     exposed = min(exposed,65000);
 #ifdef PROOF_TRACE
     measureMirror(id,q,r,n,rough,nv,f0,sides,blend,exposed,support);
 #endif
-    return float4(exposed,-t);
+    return float4(exposed,t>0 ? -t : -65504);
 }

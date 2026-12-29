@@ -155,7 +155,13 @@ Continuation continueDiffuse(uint2 pixel, float3 p, SurfaceHit prev, uint prevMa
         float c = dot(hit.geometric,light);
         bool lit = false;
         if (c > 0) lit = !occluded(q + 0.012 * hit.geometric,light);
-        float3 reflected = lit ? hit.reflectance * energy * (c / 3.14159265) : 0;
+#if defined(PROOF_TRACE) && defined(WEIGHTED_LAMPS)
+        if (!replay && lit && hit.finish) {
+            uint counted;
+            snapshot.InterlockedAdd(FINISH_STATS+16,1,counted);
+        }
+#endif
+        float3 reflected = lit ? responseAt(hit,light) * energy * (c / 3.14159265) : 0;
         float3 term = through * reflected;
         if (!all(isfinite(result.radiance + term))) break;
 #ifdef PROOF_TRACE

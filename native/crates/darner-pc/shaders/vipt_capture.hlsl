@@ -96,10 +96,13 @@ uint4 identify(uint id, bool wide) {
     uint number = head >> 22;
     bool tyre = number == 16 || number == 147;
     uint family = head & 7;
-    if (!tyre && (!wide || family != 0 || (!baseLayer(number) && !maskedLayer(number)))) return 0;
+    bool paint = wide && (params.y&1024u) && family==2 && paintedPart(number);
+    if (!tyre && !paint && (!wide || family != 0 || (!baseLayer(number) && !maskedLayer(number)))) return 0;
     if (family == 3 || (head & (4096 | 2048 | 245760 | 512))) return 0;
     if ((head & 256) && (family == 0 || family == 2) && !(asfloat(source.Load(at + 84)) <= 0)) return 0;
     if (tyre) return uint4(number,0,0,0);
+    // Mark as requiring an actual raster match. A paint mask is never RGB.
+    if (paint) return uint4(0x10000000u | number,0,0,0);
     if (maskedLayer(number)) {
         if (!(params.y & 64u)) return 0;
         if ((params.y & 512u) && reflectionBase(number))

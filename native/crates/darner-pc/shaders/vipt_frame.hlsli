@@ -31,6 +31,10 @@ static const uint WEIGHT_STATS = METRICS + 43*4; // six words before HISTORY_STA
 static const uint WEIGHT_ROW = 0x80000000u;
 static const uint PROFILE_ROW = 0x40000000u;
 // Unused words before continuation counters at byte 192 in each record.
+static const uint GRID_STATS = PATH + 4*PATH_BYTES + 160;
+static const uint FINISH_STATS = PATH + 5*PATH_BYTES + 160;
+static const uint GLOSS_STATS = PATH + 6*PATH_BYTES + 160;
+static const uint GRID_BYTES = 80;
 static const uint PROFILE_STATS = PATH + PATH_BYTES + 160;
 static const uint PROFILE_RR = PATH + 2*PATH_BYTES + 160;
 static const uint PROFILE_SIDE = 16;
@@ -54,6 +58,11 @@ bool baseLayer(uint id) {
 
 // Opaque world surfaces measured in both Native test routes. Their
 // raster albedo includes the material masks and instance tint.
+// VIPT colour.hlsli::carPart (tyres use their existing path).
+bool paintedPart(uint id) {
+    return id==1 || id==10 || id==40 || id==58 || id==145 || id==156 ||
+           id==186 || id==191 || id==204 || id==264 || id==300;
+}
 bool maskedLayer(uint id) {
     // Further texture-and-tint records seen on the street and under
     // cover. Their palette and worn edges are already in the opaque MRT.

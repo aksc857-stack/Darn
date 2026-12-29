@@ -453,6 +453,7 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     let response = pixel(rgba, &[180, 90, 50, 255]);
     let raw = [pixel(rgba, &[192, 153, 95, 255]), pixel(rgba, &[0; 4])];
     let receiver = std::cell::Cell::new((0usize, 0usize));
+    let options = std::cell::Cell::new(0u32);
     let endpoint = std::cell::Cell::new(0x80010400 | 98);
     let start = secondary::MEASURED / 4;
     let lamp = start + 32768 * 4 + 16400 / 4;
@@ -575,13 +576,18 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
             constants[16] = 0.12f32.to_bits();
             constants[7] = 0.5f32.to_bits();
         }
+        constants[15] = options.get();
         constants[20..].copy_from_slice(&[11, r.pool_end(), 0, mode]);
         // SAFETY: the desk owns both TLAS and the pool through completion.
         let buffers = unsafe { [left, right, gate.GetGPUVirtualAddress(), snapshot.GetGPUVirtualAddress(), r.pool()] };
         let inspect = matches!(source.get(), Emitter::Weighted { .. }) && mode & 1 != 0;
-        let shiny_ray = (mode >> 5) == 5 && !inspect;
+        let finish = options.get() & 8 != 0;
+        let shiny_ray = (mode >> 5) == 5 && !inspect && !finish;
         let mut reads = reads;
-        let pass = if shiny_ray {
+        let pass = if finish {
+            reads[5] = Some((&raw[receiver.get().1], rgba));
+            &mut spatial
+        } else if shiny_ray {
             let (index, f0) = receiver.get();
             let (nr, face) = &surface[index];
             reads[3] = Some((&response, rgba));
@@ -814,6 +820,22 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     assert!(wide[0] > 0. && wide[0] < polished[0] && wide[3] == polished[3]);
     receiver.set((3, 0));
     assert_eq!(trace([a, b], 166, tag, 1, 0, other_way), unlit);
+    options.set(4);
+    let glossy = trace([a, b], 166, tag, 1, 0, other_way);
+    assert!(glossy[0] > 0. && glossy[0] < polished[0]);
+    assert_eq!(glossy[3], polished[3]);
+    assert_eq!(trace([a, b], 166, tag, 1, 1, other_way), [0.; 4]);
+    receiver.set((0, 0));
+    options.set(8);
+    let vehicle = 0x10000000 | 40;
+    let painted = trace([tiny, aligned], 166, vehicle, 1, 0, sun);
+    assert_eq!(trace([tiny, behind], 166, vehicle, 1, 0, sun), [0.; 4]);
+    receiver.set((0, 1));
+    let black_f0 = trace([tiny, aligned], 166, vehicle, 1, 0, sun);
+    eprintln!("VIPT broad lobe {glossy:?}, raster finish {painted:?}, zero F0 {black_f0:?}");
+    assert!(painted[0] > black_f0[0] && black_f0[0] > 0.);
+    assert_eq!(painted[3], -1.);
+    options.set(0);
     receiver.set((0, 0));
     for id in [77, 81, 132, 198, 236, 278, 293, 331] {
         endpoint.set(0x40000000 | id);

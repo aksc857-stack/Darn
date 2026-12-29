@@ -28,6 +28,14 @@ Darner is free software under the **GNU General Public License, version 3 or lat
   from typed 2D file views only. Cube maps and vehicle beams remain excluded.
   In weighted and profile witness runs a diagnostic CPU cache compares reflected lamp radiance
   at matching world surfaces with fresh tracing. Its estimates are never supplied to RR.
+  Additional experimental `profiles` options may be combined with `+gloss` (extended
+  glossy reflections, hidden surfaces and validated sky), `+finish` (raster-matched
+  secondary albedo, head-on reflectance and roughness), `+grid` (weighted per-cell
+  proposals rebuilt on the GPU each frame) and `+filter` (a current-frame peak guard).
+  The grid draws on `trace.hlsl`'s grid and weighted direct-light sampling.
+  The vehicle part IDs come from `colour.hlsli::carPart`. Only verified raster
+  samples include masked paint and tint. The full off-screen vehicle paint stack
+  requires vertex and instance paint inputs that this implementation does not read.
   The optional off-screen reflection draws on the mirror directions and roughness in `full_pt/path.hlsl`.
   Native uses its opaque specular guide and symmetric samples around the centre ray. For selected
   texture-and-tint materials it estimates the base texture only, without reconstructing paint or wear.

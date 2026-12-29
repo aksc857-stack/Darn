@@ -422,6 +422,9 @@ impl Lighting {
         let head_on = (slot.reflections && fits(f0) && f0.view_format(28, false, 0) == Some(28)
             && f0.id != face.id && f0.id != color.id && f0.id != depth.id)
             .then_some((&f0.resource, DXGI_FORMAT_R8G8B8A8_UNORM));
+        if head_on.is_some() && sample.as_ref().is_some_and(|s| s.params[3] >> 5 == 5) {
+            words[15] |= secondary::refinements();
+        }
         let temporal = sample.as_ref().and_then(|s| match history.prepare(&r.device, found, &mut slot, s, &words) {
             Ok(active) => active,
             Err(why) => {
@@ -824,12 +827,15 @@ mod tests {
             ("single", 0x3a40u16, 0u16, 0),
             ("pair", 0x3640, 0, 0),
             ("bright", 0x4800, 0, 0),
+            ("limited", 0x4800, 0, 0),
+            ("detail", 0x3400, 0, 1),
             ("group", 0x3400, 0, 1),
             ("field", 0x3400, 0, 4),
             ("step", 0x3a40, 0, 0),
             ("paint", 0x3a40, 0, 0),
             ("local", 0x3800, 0xbc00, 0),
         ] {
+            camera[15] = if matches!(case, "limited" | "detail") { 32 } else { 0 };
             let ray = image(FLOAT, &[0; 8], &[red, 0, 0, kind].map(u16::to_le_bytes).concat(), radius, false);
             let d = if case == "step" { &step } else { &depth };
             let a = if case == "paint" { &paint } else { &albedo };
@@ -880,7 +886,7 @@ mod tests {
                             }
                         }
                         "field" => 0.25,
-                        "group" => 0.25 * overlap(dx) * overlap(dy) / 25.,
+                        "group" | "detail" => 0.25 * overlap(dx) * overlap(dy) / 25.,
                         _ if !nearby => 0.,
                         "step" => {
                             if x > 4 {
@@ -891,6 +897,7 @@ mod tests {
                         }
                         "paint" if x > 4 => (64. / 255.) / 32.,
                         "pair" => 1. / 64.,
+                        "limited" => if centre { 8. / 25. } else { 0.4 / 25. },
                         "bright" => {
                             if centre {
                                 8. / 25.
@@ -910,6 +917,35 @@ mod tests {
                 field[2][2],
                 field.iter().flatten().sum::<f32>()
             );
+        }
+        // The extra shiny-pixel guard changes amplitude only. A second
+        // agreeing sample, a guide discontinuity or a miss retains detail.
+        let spec = solid(rgba, &[255; 4]);
+        let miss = solid(DXGI_FORMAT_R16_FLOAT, &0x4400u16.to_le_bytes());
+        for (flag, radius, distance, expected) in [(0,0,0xbc00u16,0.5), (32,0,0xbc00,0.12), (32,1,0xbc00,0.5), (5,0,0xfbff,0.5)] {
+            camera[15]=flag;
+            let shine=image(FLOAT, &[0,0,0,distance].map(u16::to_le_bytes).concat(),
+                &[0x3800,0x3400,0x3000,distance].map(u16::to_le_bytes).concat(),radius,false);
+            let reads = [
+                Some((&hdr, rgba)), Some((&depth, DXGI_FORMAT_R32_FLOAT)), Some((&albedo,rgba)), Some((&spec,rgba)),
+                Some((&n,rgba)), Some((&miss,DXGI_FORMAT_R16_FLOAT)), Some((&f,rgba)), Some((&mirror,FLOAT)), Some((&shine,FLOAT)),
+            ];
+            gpu.run(|list| {
+                for &(t,_) in reads.iter().flatten() { turn(list,t,Is::Home,Is::Read); }
+                for &(t,_) in &writes { turn(list,t,Is::Home,Is::Written); }
+                resolve.run(device,list,&camera,&reads,&writes,[2,2]);
+                for &(t,_) in &writes { turn(list,t,Is::Written,Is::Home); }
+                for &(t,_) in reads.iter().flatten() { turn(list,t,Is::Read,Is::Home); }
+            });
+            gpu.copy_rows(&out[0],&upload,targets(0),size,256,false);
+            let rgb=gpu.read_buffer(&upload,4*256+4*16,12);
+            for (i,c) in rgb.chunks_exact(4).enumerate() {
+                let added=f32::from_le_bytes(c.try_into().unwrap())-1.;
+                assert!((added-expected/(1<<i) as f32).abs()<2e-6, "flag {flag} {added}");
+            }
+            gpu.copy_rows(&out[4],&upload,targets(4),size,256,false);
+            let guide=gpu.read_buffer(&upload,4*256+4*2,2);
+            assert_eq!(guide, if distance==0xfbff {0x4400u16} else {0x3c00u16}.to_le_bytes());
         }
         assert!(gpu.complaints().is_empty());
     }

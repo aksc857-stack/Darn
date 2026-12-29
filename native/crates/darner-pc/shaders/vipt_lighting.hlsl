@@ -214,7 +214,7 @@ void main(uint2 id : SV_DispatchThreadID) {
 #endif
         float3 r = reflect(-eye,n);
 #ifdef REFLECTION_TRACE
-        [branch] if ((mode >> 5) == 5 && nr.w >= 0 && nr.w < 0.4) {
+        [branch] if ((mode >> 5) == 5 && nr.w >= 0 && nr.w < ((flags&4) ? 0.58 : 0.4)) {
             mir = reflectOutside(id,o,eye,n,nr.w);
         } else
 #endif
@@ -224,7 +224,7 @@ void main(uint2 id : SV_DispatchThreadID) {
             mir.w = t > 0 ? t : 65504;
         }
 #if defined(FOUR_TRACE) || defined(FOUR_PROOF)
-        if (nr.w >= 0.4) {
+        if (nr.w >= 0.4 && mir.w>=0) {
             // The broad diffuse lobe can otherwise project one bright
             // screen hit across a whole patch. Stratify both dimensions,
             // keeping the same pixel, footprint and normalization.
@@ -266,6 +266,7 @@ RWTexture2D<float4> specularOut : register(u2);
 RWTexture2D<float4> normalOut : register(u3);
 RWTexture2D<float> hitOut : register(u4);
 
+#include "vipt_peaks.hlsli"
 #ifdef WITH_HISTORY
 static const uint HISTORY_STATS = METRICS + 7*28;
 #include "vipt_temporal.hlsli"
@@ -302,11 +303,12 @@ void main(uint2 id : SV_DispatchThreadID) {
     materialOut[id] = 0;
 #endif
     float4 color = hdr[id], a = albedo[id], s = specular[id], nr = normal[id];
-    float dist = flags != 0 ? distanceIn[id] : 65504;
+    float dist = (flags&1) != 0 ? distanceIn[id] : 65504;
     if (opaque(id,nr.xyz)) {
         float z = linearDepth(id);
         float3 sum = 0;
         float4 brightest = 0;
+        float nextPower=0, centrePower=0;
 #if defined(LOCAL_SUN) || defined(CONTROL)
         float3 localSun = 0;
 #endif
@@ -349,7 +351,10 @@ void main(uint2 id : SV_DispatchThreadID) {
                 if (i != 0 || j != 0) {
                     float3 received = a.rgb * term;
                     float power = max(received.r, max(received.g, received.b));
+                    nextPower=max(nextPower,min(power,brightest.w));
                     brightest = power > brightest.w ? float4(term, power) : brightest;
+                } else {
+                    centrePower=peakEnergy(a.rgb*term);
                 }
                 weight += w;
             }
@@ -361,6 +366,14 @@ void main(uint2 id : SV_DispatchThreadID) {
         float3 received = a.rgb * rest;
         float limit = max(received.r, max(received.g, received.b))
             + max(0, max(color.r, max(color.g, color.b))) / preExposure;
+        // Preserve the central sample and any neighbouring highlight
+        // supported by another tap. Only tighten the borrowed peak.
+        bool limited=false;
+        if ((flags&32) && weight>=8 && brightest.w>0) {
+            float ratio=peakRatio(brightest.w,max(nextPower,centrePower),0.4*peakEnergy(max(color.rgb,0))/preExposure,4);
+            limited=ratio*brightest.w<min(brightest.w,limit);
+            limit=min(limit,ratio*brightest.w);
+        }
         if (brightest.w > limit) sum = rest + brightest.rgb * (limit / brightest.w);
         float4 mirror = mirrorRay[id];
         float3 screen = sum / max(weight,1);
@@ -374,8 +387,21 @@ void main(uint2 id : SV_DispatchThreadID) {
             dist = mirror.w;
         }
 #if defined(LOCAL_SUN) || defined(CONTROL)
-        bool reflected = mirror.w < 0 && mirror.w >= -250;
-        if (reflected) dist = -mirror.w;
+        bool finiteHit = mirror.w < 0 && mirror.w >= -250;
+        bool reflected = finiteHit || ((flags&4) && mirror.w == -65504);
+        if (finiteHit) dist = -mirror.w;
+        [branch] if ((flags&32) && reflected) {
+            float keep=mirrorLimit(id,mirror,nr,z,s.rgb,color.rgb);
+            limited=limited || keep<1;
+            mirror.rgb*=keep;
+#ifdef CONTROL
+            if (!row && all(id==selected) && keep<1) {
+                // Preserve the CPU witness's pre-quantization reconstruction.
+                snapshot.Store(PATH+60,asuint(asfloat(snapshot.Load(PATH+60))*keep));
+                snapshot.Store3(PATH+112,asuint(asfloat(snapshot.Load3(PATH+112))*keep));
+            }
+#endif
+        }
 #endif
         // Keep stock direct lighting; bound the extra indirect energy in
         // camera space. Reapply the same exposure once, before RR.
@@ -383,13 +409,19 @@ void main(uint2 id : SV_DispatchThreadID) {
         if (row) {
             // Include the same screen samples, mirror and energy limiter
             // as in the actual resolve. Pack in place for the next pass.
+            if (limited) {
+                uint count;
+                snapshot.InterlockedAdd(GLOSS_STATS+28,1,count);
+            }
             float3 base = light * preExposure;
             float3 cap = max(color.rgb,0) * 0.8;
             if (reflected) {
                 // Reflections have only one control color. Reuse the low
                 // half words for the material flags and expected RR distance.
                 float3 control = color.rgb + min(base + a.rgb * localSun,cap);
-                uint3 comparison = (f32tof16(min(control,65000)) << 16) | uint3(MIRROR_ROW,terms.xy);
+                // Sky misses must keep the original (possibly absent) guide.
+                uint expected = (terms.x&32u) ? f32tof16(dist) : terms.y;
+                uint3 comparison = (f32tof16(min(control,65000)) << 16) | uint3(MIRROR_ROW,terms.x,expected);
                 snapshot.Store3(row+4,comparison);
                 return;
             }

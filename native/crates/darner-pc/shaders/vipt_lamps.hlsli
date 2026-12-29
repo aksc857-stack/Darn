@@ -109,16 +109,52 @@ LocalLight directLamp(float3 p, SurfaceHit h, bool later, bool replay) {
 #endif
     uint address = useCell ? cellAddress(uint3(clamp(location,0,7))) : 0;
     uint word = 0, bits = 0;
+#ifdef WEIGHTED_LAMPS
+    uint grid=0, drawsInCell=0;
+    float blend=0;
+    if (useCell && (flags&16)) {
+        uint table=orderOK.Load(48);
+        if (table) {
+            uint at=table+GRID_BYTES*((address-CELLS)/32);
+            uint4 g=snapshot.Load4(at);
+            if (g.x>0 && g.x<=8 && g.x<g.y && g.y<=header.x && all(g.zw==uint2(tick,highTick))) {
+                grid=at+16;
+                drawsInCell=g.x;
+                float3 border=0.5-abs(frac(world)-0.5);
+                blend=smoothstep(0,0.05,min(border.x,min(border.y,border.z)));
+#ifdef PROOF_TRACE
+                if (!replay) {
+                    uint counter;
+                    snapshot.InterlockedAdd(GRID_STATS+(blend==1 ? 16 : 20),1,counter);
+                    snapshot.InterlockedAdd(GRID_STATS+24,blend==1 ? g.x : g.y,counter);
+                    snapshot.InterlockedAdd(GRID_STATS+28,g.y,counter);
+                }
+#endif
+            }
+        }
+    }
+#endif
 #ifdef PROOF_TRACE
     uint tested = 0, missing = 0;
 #endif
-    [loop] for (uint i = 0; i < header.x; ++i) {
+    [loop] for (uint cursor = 0; cursor < header.x; ++cursor) {
+        uint i=cursor;
+        float compensation=1;
 #ifdef PROOF_TRACE
         // Check the conservative bound against *every* light in proof mode.
         bool listed = true;
         [branch] if (useCell) listed = (snapshot.Load(address+4*(i>>5)) & (1u<<(i&31))) != 0;
         tested += uint(listed);
 #else
+#ifdef WEIGHTED_LAMPS
+        [branch] if (blend==1) {
+            if (cursor>=drawsInCell) break;
+            uint2 choice=snapshot.Load2(grid+8*cursor);
+            i=choice.x;
+            compensation=asfloat(choice.y);
+            if (i>=header.x) break;
+        } else
+#endif
         [branch] if (useCell) {
             [loop] while (!bits && word < 8) {
                 bits = snapshot.Load(address+4*word);
@@ -145,7 +181,25 @@ LocalLight directLamp(float3 p, SurfaceHit h, bool later, bool replay) {
         if (!listed) continue;
 #endif
 #endif
+#ifdef WEIGHTED_LAMPS
+        // At a face the two neighbouring estimators converge to the
+        // full sum. Proof still visits every range to check the masks.
+#ifdef PROOF_TRACE
+        if (blend>0) {
+#else
+        if (blend>0 && blend<1) {
+#endif
+            float chosen=0;
+            [loop] for(uint j=0;j<drawsInCell;++j) {
+                uint2 item=snapshot.Load2(grid+j*8);
+                if (item.x==i) chosen=asfloat(item.y);
+            }
+            compensation=lerp(1,chosen,blend);
+        }
+#endif
+        if (!(compensation>0 && compensation<=8.001)) continue;
         float4 rgb = asfloat(snapshot.Load4(at+16));
+        rgb.rgb *= compensation;
         uint4 params = snapshot.Load4(at+32);
         float3 l = v * rsqrt(d2);
         float cosine = dot(h.geometric,l);
@@ -164,7 +218,11 @@ LocalLight directLamp(float3 p, SurfaceHit h, bool later, bool replay) {
             rgb.rgb *= projectedBeam(params.z,shape.xyz,v,d2);
         }
 #endif
-        float score = dot(rgb.rgb*h.reflectance,float3(.2126,.7152,.0722))*gain;
+        float3 response=responseAt(h,l);
+        float score = dot(rgb.rgb*response,float3(.2126,.7152,.0722))*gain;
+#ifdef WEIGHTED_LAMPS
+        if (weighted && h.finish) rgb.rgb *= response;
+#endif
         if (!(score > 0 && isfinite(score))) continue;
         Candidate q = {l, rgb.rgb, sqrt(d2), score, gain, params.z | (type<<8)};
 #ifdef WEIGHTED_LAMPS
@@ -207,12 +265,14 @@ LocalLight directLamp(float3 p, SurfaceHit h, bool later, bool replay) {
     [branch] if (weighted) {
         float3 origin = p + h.geometric*0.012;
         uint blocked = 0;
-        float3 first = visibleDraw(origin,h.reflectance,best,best.score,blocked);
-        float3 a = visibleDraw(origin,h.reflectance,even.lamp,even.sum,blocked);
-        float3 b = visibleDraw(origin,h.reflectance,odd.lamp,odd.sum,blocked);
+        float3 rho=h.finish ? 1 : h.reflectance;
+        float3 first = visibleDraw(origin,rho,best,best.score,blocked);
+        float3 a = visibleDraw(origin,rho,even.lamp,even.sum,blocked);
+        float3 b = visibleDraw(origin,rho,odd.lamp,odd.sum,blocked);
         float3 extra = a+b;
         result.value = viptSkyFinite(first+extra) ? first+extra : first;
 #ifdef PROOF_TRACE
+        if (h.finish && any(result.value>0)) snapshot.InterlockedAdd(FINISH_STATS+20,1,ignored);
         result.dominant = first;
         result.signature = uint4(lightStamp(best,world*CELL_SIZE), lightStamp(even.lamp,world*CELL_SIZE),
             lightStamp(odd.lamp,world*CELL_SIZE), uint(any(first>0)) | (uint(any(a>0))<<1) | (uint(any(b>0))<<2));

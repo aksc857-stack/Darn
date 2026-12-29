@@ -5,10 +5,17 @@ struct SurfaceHit {
     uint sceneIndex, instance, instanceId, geometry, primitive, contribution, record;
     float3 geometric, reflectance;
     uint tag;
+#ifdef WEIGHTED_LAMPS
+    float3 f0, toward;
+    float rough;
+    bool finish;
+#endif
 #ifdef PROOF_TRACE
     uint texel;
 #endif
 };
+
+#include "vipt_finish.hlsli"
 
 typedef RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> NearQuery;
 
@@ -22,14 +29,17 @@ bool resolvedAlbedo(float3 p, float3 a, float3 u, float3 v, float3 n, out float3
     if (!(z > 0.1)) return false;
     float2 ndc = float2(dot(p,right)*scaleX,dot(p,up)*scaleY)/z - jitter;
     float2 uv = ndc * float2(0.5,-0.5) + 0.5;
-    if (!all(uv > 0) || !all(uv < 1)) return false;
-    uint2 at = uint2(uv * size);
+    // A neighbouring edge texel is eligible only on this same triangle,
+    // with an even tighter distance check than a normal raster match.
+    bool outside = !all(uv > 0) || !all(uv < 1);
+    if (outside && (!(flags&8) || any(abs(ndc)>1+2.0/size))) return false;
+    uint2 at = uint2(clamp(uv*size,0,float2(size)-1));
     if (any(at >= size)) return false;
     float3 face = normal[at].xyz;
     if (!opaque(at,face) || !(dot(face,n) > 0.9)) return false;
     float3 samplePoint = viewRay(at) * linearDepth(at);
     float3 diff = samplePoint - a;
-    if (!(abs(dot(diff,n)) < 0.02 && distance(samplePoint,p) < 0.25)) return false;
+    if (!(abs(dot(diff,n)) < 0.02 && distance(samplePoint,p) < (outside ? 0.08 : 0.25))) return false;
     float area = dot(cross(u,v),n);
     float2 bc = float2(dot(cross(diff,v),n),dot(cross(u,diff),n)) / area;
     if (!all(bc >= 0) || !(bc.x + bc.y <= 1)) return false;
@@ -51,14 +61,18 @@ SurfaceHit readSurface(inout NearQuery q, bool second, float3 origin, float3 dir
     if (h.record >= records) return h;
     uint id;
     bool resolved = false;
+    bool useFinish = false;
+#ifdef WEIGHTED_LAMPS
+    useFinish = (flags&8) && (mode>>5)==5;
+#endif
     if (mode & 2u) {
         uint4 row = snapshot.Load4(MATERIAL_IDS + h.record*16);
         id = row.x & 1023;
         bool baseReady = row.x == (0x60000000u | id) && reflectionBase(id);
         resolved = (mode >> 5) && (baseReady || row.x == (0x40000000u | id)) && maskedLayer(id);
-        if (mirror && resolved) {
-            // Never project an off-screen endpoint back onto the picture.
-            if (!baseReady) return h;
+        if (useFinish && row.x==(0x10000000u|id) && paintedPart(id)) resolved=true;
+        if (mirror && resolved && !baseReady && !useFinish) return h;
+        if (mirror && resolved && baseReady) {
             h.reflectance = asfloat(row.yzw);
             if (!all(isfinite(h.reflectance)) || any(h.reflectance < 0) ||
                 any(h.reflectance > 1) || !any(h.reflectance > 0)) return h;
@@ -107,10 +121,33 @@ SurfaceHit readSurface(inout NearQuery q, bool second, float3 origin, float3 dir
     // Reject a moved/reused geometry even if the numeric indices still fit.
     if (!(len>1e-12 && isfinite(len) && distance(p,origin+direction*h.distance)<0.02)) return h;
     h.geometric = (dot(n,direction) > 0 ? -n : n) / len;
-    if (resolved) {
+    if (resolved || (useFinish && h.tag)) {
         uint texel;
+        float3 rho;
         if (resolvedAlbedo(p,mul(world,float4(a,1)),mul((float3x3)world,b-a),
-            mul((float3x3)world,c-a),h.geometric,h.reflectance,texel)) {
+            mul((float3x3)world,c-a),h.geometric,rho,texel)) {
+#ifdef WEIGHTED_LAMPS
+            if (useFinish) {
+                uint2 raster=uint2(texel&65535,texel>>16);
+                float3 encoded=headOn[raster].rgb;
+                float rough=normal[raster].w;
+                if (!all(isfinite(encoded)) || !all(encoded>=0) || any(encoded>1) ||
+                    !(rough>=0 && rough<=1)) return h;
+                h.finish=true;
+                h.f0=decodeF0(encoded);
+                h.rough=rough;
+                h.toward=-direction;
+#ifdef PROOF_TRACE
+                uint ignored;
+                snapshot.InterlockedAdd(FINISH_STATS,1,ignored);
+                if (any(h.f0>=0.5)) snapshot.InterlockedAdd(FINISH_STATS+4,1,ignored);
+                if (paintedPart(id)) snapshot.InterlockedAdd(FINISH_STATS+8,1,ignored);
+                if (maskedLayer(id)) snapshot.InterlockedAdd(FINISH_STATS+12,1,ignored);
+                snapshot.InterlockedAdd(FINISH_STATS+(rough<0.4 ? 24 : 28),1,ignored);
+#endif
+            }
+#endif
+            h.reflectance=rho;
             material = id;
             h.tag = 0x40000000u | id;
 #ifdef PROOF_TRACE
@@ -197,7 +234,7 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
         direct = !occluded(p + 0.012 * hit.geometric, l);
     }
     float3 reflectance = hit.reflectance;
-    float3 outgoing = direct ? reflectance * energy * (cosine / 3.14159265) : 0;
+    float3 outgoing = direct ? responseAt(hit,l) * energy * (cosine / 3.14159265) : 0;
     // Bit 0 controls, bit 1 opaque, bits 2..4 extra hits, bits 5..7 GI stage.
     uint steps = (mode & 2u) ? ((mode >> 2) & 7u) : 0;
     // Only the first off-screen hit or its continuation can use a
@@ -272,7 +309,7 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
             }
         }
         bool beam = any(lamp.value>lamp.withoutBeam);
-        if (stage == 5 && steps > 1 && normal[pixel].w >= 0.4 &&
+        if (stage == 5 && steps > 1 && normal[pixel].w >= ((flags&4) ? 0.58 : 0.4) &&
             (beam || (any(lamp.dominant>0) && any(lamp.value>lamp.dominant)))) {
             snapshot.InterlockedAdd(COMPARE,1,previous);
             if (previous < MAX_COMPARE) {

@@ -20,6 +20,8 @@ const LIGHT_MASK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_LIGHT_M
 const LIGHT_COPY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_LIGHT_COPY.dxil"));
 const WEIGHTED_COPY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_WEIGHTED_COPY.dxil"));
 const PROFILES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_PROFILES.dxil"));
+const GRID: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_GRID.dxil"));
+const GRID_BYTES: u64 = 512 * 80;
 const PROFILE_BYTES: u64 = 248 * (48 + 16 * 16 * 8);
 const CELL_BYTES: u64 = 512 * 32;
 const LAMP_BYTES: u64 = 64 + 248 * (64 + 192);
@@ -88,6 +90,35 @@ fn continuations(opaque: bool, value: Option<&str>) -> usize {
     }
 }
 
+// Composable experiments, only on top of profiles. Unknown names
+// disable the entire request instead of turning on a partial variant.
+fn parts(value: &str) -> Option<u32> {
+    let mut keys = value.split('+');
+    if keys.next() != Some("profiles") {
+        return None;
+    }
+    let mut flags = 0;
+    for key in keys {
+        let bit = match key {
+            "gloss" => 4,
+            "finish" => 8,
+            "grid" => 16,
+            "filter" => 32,
+            _ => return None,
+        };
+        if flags & bit != 0 {
+            return None;
+        }
+        flags |= bit;
+    }
+    Some(flags)
+}
+
+pub(super) fn refinements() -> u32 {
+    static FLAGS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FLAGS.get_or_init(|| std::env::var("DARNER_VIPT_GI").ok().and_then(|s| parts(&s)).unwrap_or(0))
+}
+
 fn gi_mode(steps: usize, value: Option<&str>) -> u32 {
     match (steps, value) {
         (1.., Some("materials")) => 1,
@@ -98,7 +129,7 @@ fn gi_mode(steps: usize, value: Option<&str>) -> u32 {
         (1.., Some("indirect")) => 6,
         (1.., Some("reflections")) => 7,
         (1.., Some("weighted")) => 8,
-        (1.., Some("profiles")) => 9,
+        (1.., Some(s)) if parts(s).is_some() => 9,
         _ => 0,
     }
 }
@@ -181,6 +212,7 @@ struct Profiles {
 
 struct Slot {
     profiles: Option<Profiles>,
+    grid: Option<(Kernel, u32)>,
     lamps: Option<[Kernel; 2]>,
     sky: Option<Kernel>,
     colors: Mutex<Option<Colors>>,
@@ -268,7 +300,18 @@ impl Slot {
             0
         };
         let tail = if probe == 0 { 0 } else { world::BYTES as u64 };
-        let data = rays::own_buffer(device, bytes + tail)?;
+        let grid = if gi == 9 && lamps.is_some() && refinements() & 16 != 0 {
+            match Kernel::new(device, GRID) {
+                Ok(k) => Some((k, (bytes + tail) as u32)),
+                Err(why) => {
+                    tracing::warn!("VIPT grid unavailable, using full traversal: {why}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let data = rays::own_buffer(device, bytes + tail + if grid.is_some() { GRID_BYTES } else { 0 })?;
         let measurement = if let Some(witness) = witness {
             Some(Measurement {
                 witness,
@@ -299,6 +342,7 @@ impl Slot {
         .map_err(err("secondary gate"))?;
         Ok(Self {
             profiles,
+            grid,
             colors: Mutex::default(),
             data,
             measurement,
@@ -318,7 +362,7 @@ impl Slot {
     fn set_eye(&self, eye: [f32; 3]) -> bool {
         let mut mapped = std::ptr::null_mut();
         // SAFETY: this slot is claimed once. Only the consumer reads the
-        // upload buffer, and it has not yet been submitted. Bytes 32..48
+        // upload buffer, and it has not yet been submitted. Bytes 32..52
         // are disjoint from the submit-time gate and fit its 256 bytes.
         unsafe {
             if self.gate.Map(0, Some(&D3D12_RANGE::default()), Some(&mut mapped)).is_err() {
@@ -327,8 +371,8 @@ impl Slot {
             mapped.cast::<u8>().add(32).cast::<[f32; 3]>().write(eye);
             let probe = self.measurement.as_ref().map_or(0, |m| m.probe);
             mapped.cast::<u8>().add(44).cast::<u32>().write(probe);
-            self.gate
-                .Unmap(0, Some(&D3D12_RANGE { Begin: 32, End: 48 }));
+            mapped.cast::<u8>().add(48).cast::<u32>().write(self.grid.as_ref().map_or(0, |g| g.1));
+            self.gate.Unmap(0, Some(&D3D12_RANGE { Begin: 32, End: 52 }));
         }
         true
     }
@@ -636,6 +680,12 @@ impl Hold {
                     "VIPT world frame={} samples/reused/within_10pct/stored={totals:?} reset/empty/collision/surface/plane/visibility/lamp/spatial/hits/within_10pct={stats:?}",
                     self.frame
                 );
+            }
+            if refinements() != 0 {
+                let counters = |segment: usize| &paths[segment * SEGMENT_WORDS + 40..segment * SEGMENT_WORDS + 48];
+                tracing::info!("VIPT grid frame={} built/compressed/sources/kept/interior/edge/visited/represented={:?}", self.frame, counters(4));
+                tracing::info!("VIPT finish frame={} samples/metal/vehicle/masked/sun/lamp/gloss/rough={:?}", self.frame, counters(5));
+                tracing::info!("VIPT gloss frame={} hidden/extended/sky/distance_errors/hidden_gain/extended_gain/sky_gain/limited={:?}", self.frame, counters(6));
             }
             if self.slot.profiles.is_some() {
                 let capture = SEGMENT_WORDS + 40;
@@ -1092,6 +1142,9 @@ impl State {
         let opaque = std::env::var_os("DARNER_VIPT_OPAQUE").as_deref() == Some(std::ffi::OsStr::new("1"));
         let steps = continuations(opaque, std::env::var("DARNER_VIPT_BOUNCES").ok().as_deref());
         let gi = gi_mode(steps, std::env::var("DARNER_VIPT_GI").ok().as_deref());
+        if gi == 9 {
+            tracing::info!("VIPT profiles gloss/finish/grid/filter flags={}", refinements());
+        }
         let witness = std::env::var_os("DARNER_VIPT_WITNESS")
             .filter(|p| !p.is_empty())
             .map(|file| {
@@ -1366,7 +1419,8 @@ impl Recorder {
                     | (u32::from(state.gi != 0) << 6)
                     | (u32::from(slot.sky.is_some()) << 7)
                     | (u32::from(slot.lamps.is_some()) << 8)
-                    | (u32::from(state.reflections()) << 9);
+                    | (u32::from(state.reflections()) << 9)
+                    | (u32::from(state.gi == 9 && refinements() & 8 != 0) << 10);
                 slot.kernels[0].set(list, &slot, [records, mode, frame as u32, (frame >> 32) as u32]);
                 list.SetComputeRootShaderResourceView(2, from);
                 let lanes = if state.opaque { records } else { records.div_ceil(4) };
@@ -1540,6 +1594,11 @@ impl Recorder {
                     list.SetComputeRootShaderResourceView(4, time);
                     list.SetComputeRootConstantBufferView(5, camera);
                     list.Dispatch(4, 1, 1);
+                    if let Some((grid, address)) = &p.slot.grid {
+                        self.mark(0x5649_5054_0000_0007, || "VIPT grid".into());
+                        grid.set(list, &p.slot, [*address, frame as u32, (frame >> 32) as u32, u32::from(p.slot.measurement.is_some())]);
+                        list.Dispatch(8, 1, 1);
+                    }
                 }
                 // Optional, on the very same list. Never invalidate the
                 // sun when the cube or either raw view is unavailable.
@@ -1588,6 +1647,12 @@ mod tests {
         assert_eq!(gi_mode(steps, Some("profiles")), 9);
         assert_eq!(gi_mode(0, Some("profiles")), 0);
         assert_eq!(trace_stage(9), trace_stage(7));
+        assert_eq!(parts("profiles"), Some(0));
+        assert_eq!(parts("profiles+filter"), Some(32));
+        assert_eq!(parts("profiles+gloss+finish+grid+filter"), Some(60));
+        for mode in ["profiles+", "profiles+grid+grid", "profiles+bogus", "weighted+grid"] {
+            assert_eq!(gi_mode(7, Some(mode)), 0);
+        }
     }
 
     #[test]
@@ -1778,6 +1843,74 @@ mod tests {
         });
         let result = gpu.read_buffer(&slot.data, MEASURED as u64, 8);
         assert_eq!(result, [16u8, 147, 0, 0, 0, 0, 0, 16]);
+        assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
+    fn preselected_lights_cover_all_candidates_and_expire_on_rebuild() {
+        use crate::render::testgpu::Gpu;
+        let Some(gpu) = Gpu::get() else { return };
+        let slot = State { opaque: true, gi: 8, ..State::default() }.acquire(&gpu.device).unwrap();
+        let generate = Kernel::new(&gpu.device, GRID).unwrap();
+        // Reuse the unused material range for the output of this isolated
+        // grid dispatch. Twelve lights reach each cell, four are retained
+        // exactly. One emitter in each residual pair is behind a blocker.
+        let base = MEASURED as u64;
+        let lamps = COMPARE_START - LAMP_BYTES - CELL_BYTES;
+        let mut words = vec![0u32; (LAMP_BYTES + CELL_BYTES) as usize / 4];
+        words[8..12].copy_from_slice(&[12, 7, 42, 3]);
+        for i in 0..12 {
+            let at = 16 + 16 * i;
+            let power = (i + 1) as f32 * 128.;
+            words[at + 4..at + 8].copy_from_slice(&[power, power, power, 1.].map(f32::to_bits));
+            words[at + 10] = i as u32;
+        }
+        let run = |words: &[u32], tick| {
+            gpu.write_buffer(&slot.data, lamps, &words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+            gpu.run(|list| {
+                generate.set(list, &slot, [base as u32, tick, 3, 0]);
+                // SAFETY: exactly 512 independent cell records.
+                unsafe { list.Dispatch(8, 1, 1) };
+                rays::barrier(list);
+            });
+            gpu.read_buffer(&slot.data, base, GRID_BYTES)
+        };
+        let mut seen = [0; 12];
+        let mut total = 0.;
+        let mut blocked = 0.;
+        for n in 0..8 {
+            words[12] = (n as f32 * 64.).to_bits();
+            for cell in words[LAMP_BYTES as usize / 4..].chunks_exact_mut(8) {
+                cell[0] = 4095;
+            }
+            let bytes = run(&words, 42);
+            for row in bytes.chunks_exact(80) {
+                let read = |j: usize| u32::from_le_bytes(row[4*j..4*j+4].try_into().unwrap());
+                assert_eq!([read(0),read(1),read(2),read(3)], [8,12,42,3]);
+                let mut selected = 0;
+                for j in 0..8 {
+                    let i = read(4+2*j) as usize;
+                    let inverse = f32::from_bits(read(5+2*j));
+                    assert!(i<12 && (1.0..=8.0).contains(&inverse));
+                    assert_eq!(selected & (1<<i), 0);
+                    selected |= 1<<i;
+                    seen[i]+=1;
+                    let weighted = (i+1) as f32 * inverse;
+                    total+=weighted;
+                    if i>=4 { blocked+=weighted; }
+                }
+            }
+        }
+        let expected = 78.;
+        let lit = 68.;
+        eprintln!("VIPT grid 4096 cells {seen:?}, estimated {} vs {expected}, blocked {} vs {lit}", total/4096., blocked/4096.);
+        assert!(seen.iter().all(|n| *n>0) && seen[8..]==[4096;4]);
+        assert!((total / 4096. - expected).abs() < 1.);
+        assert!((blocked / 4096. - lit).abs() < 1.5);
+        // Same UAV, mismatching frame; then a valid but empty new mask.
+        assert!(run(&words,43).chunks_exact(80).all(|c| c[..16]==[0;16]));
+        words[LAMP_BYTES as usize / 4..].fill(0);
+        assert!(run(&words,42).chunks_exact(80).all(|c| c[..16]==[0;16]));
         assert!(gpu.complaints().is_empty());
     }
 

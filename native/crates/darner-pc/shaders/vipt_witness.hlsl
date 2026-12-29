@@ -32,6 +32,8 @@ void compareDepths(uint index) {
     if ((mirror && f32tof16(resultDistance[pixel]) != (data.w & 65535)) ||
         !all(isfinite(one)) || !all(isfinite(two)) || !all(isfinite(actual)) ||
         any(a > b + 2) || any(b > c + 2)) {
+        if (mirror && f32tof16(resultDistance[pixel]) != (data.w & 65535))
+            snapshot.InterlockedAdd(GLOSS_STATS+12,1,unused);
         if (weighted) snapshot.InterlockedAdd(where+12,1,unused);
         snapshot.InterlockedAdd(COMPARE+24,1,unused);
         return;
@@ -44,6 +46,8 @@ void compareDepths(uint index) {
         if (mirror) {
             [unroll] for (uint i=0; i<3; ++i)
                 if (data.z & (1u<<i)) snapshot.InterlockedAdd(MIRROR_STATS + 4*(12+i),1,unused);
+            [unroll] for (uint j=0; j<3; ++j)
+                if (data.z & (8u<<j)) snapshot.InterlockedAdd(GLOSS_STATS + 4*(4+j),1,unused);
         }
         const float3 weights = float3(0.2126,0.7152,0.0722);
         float relative = dot(actual-two,weights) / max(0.001,dot(two,weights));
