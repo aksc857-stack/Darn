@@ -351,40 +351,41 @@ void RayGen_DarnerV2()
     }
 
     const uint startLi = splitDeltaGlass ? 1u : 0u;
-    const uint endLi   = splitDeltaGlass ? 2u : 0u;
+    const uint endLi   = splitDeltaGlass ? 2u : (splitClearcoat ? 1u : 0u);
     g_DarnerV1BentConeDiffVis = 1.0f;
-    if (splitClearcoat)
+    float4 splitBaseL = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    [loop]
+    for (uint li = startLi; li <= endLi; ++li)
     {
-        float2 tMinMax1 = FirstHitFromVBuffer(path, 0u, workingContext);
-        path.packedCounters = (path.packedCounters & 0x00FFFFFFu) | (1u << 24u);
-        while (path.isActive())
-            nextHit(path, tMinMax1, workingContext);
-        float4 coatL = path.GetL();
-
-        PathState path2 = PathTracer::EmptyPathInitialize(pixelPos, g_Const.ptConsts.camera.PixelConeSpreadAngle);
-        PathTracer::SetupPathPrimaryRay(path2, camRay);
-        float2 tMinMax2 = FirstHitFromVBuffer(path2, 0u, workingContext);
-        path2.packedCounters = (path2.packedCounters & 0x00FFFFFFu) | (2u << 24u);
-        while (path2.isActive())
-            nextHit(path2, tMinMax2, workingContext);
-        path.SetL(coatL + path2.GetL());
-        PathTracer::CommitPixel(path, workingContext);
-    }
-    else
-    {
-        [loop]
-        for (uint li = startLi; li <= endLi; ++li)
+        if (li > startLi)
         {
-            if (li > startLi)
+            path = PathTracer::EmptyPathInitialize(pixelPos, g_Const.ptConsts.camera.PixelConeSpreadAngle);
+            PathTracer::SetupPathPrimaryRay(path, camRay);
+        }
+        const uint layerIdx = splitClearcoat ? 0u : li;
+        float2 tMinMax = FirstHitFromVBuffer(path, layerIdx, workingContext);
+        if (splitClearcoat)
+        {
+            // Run Base (2u) first and Coat (1u) second so `path` retains Coat's denoiser metadata at CommitPixel.
+            const uint branchTag = (li == 0u) ? 2u : 1u;
+            path.packedCounters = (path.packedCounters & 0x00FFFFFFu) | (branchTag << 24u);
+        }
+        while (path.isActive())
+        {
+            nextHit(path, tMinMax, workingContext);
+        }
+        if (splitClearcoat)
+        {
+            if (li == 0u)
+                splitBaseL = path.GetL();
+            else
             {
-                path = PathTracer::EmptyPathInitialize(pixelPos, g_Const.ptConsts.camera.PixelConeSpreadAngle);
-                PathTracer::SetupPathPrimaryRay(path, camRay);
+                path.SetL(splitBaseL + path.GetL());
+                PathTracer::CommitPixel(path, workingContext);
             }
-            float2 tMinMax = FirstHitFromVBuffer(path, li, workingContext);
-            while (path.isActive())
-            {
-                nextHit(path, tMinMax, workingContext);
-            }
+        }
+        else
+        {
             PathTracer::CommitPixel(path, workingContext);
         }
     }

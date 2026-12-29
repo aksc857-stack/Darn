@@ -2173,13 +2173,14 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
                 if (g_DarnerPathInMloRoom
                     && !RagePortalExitsExterior(curRay.Origin, curRay.Direction, lastPortalT))
                     return false;
-                // BUG-52: Outdoors (`!g_DarnerPathInMloRoom`), trace `FarSceneBVH` `0x20` far trees
-                // from `4.0 m` (restoring mid/far tree crown self-shadowing!), while keeping `0xDA`
-                // coarse SLOD building walls at `100/120 m` so sunlit interiors never self-occlude!
-                if (!g_DarnerPathInMloRoom
+                // BUG-52: Outdoors (`!g_DarnerPathInMloRoom`), trace alpha-tested `FarSceneBVH` `0x20`
+                // far trees from `4.0 m` on primary Direct Sun (`pathVertexIndex == 1 && !isSkyNee`),
+                // while using fast hardware `FORCE_OPAQUE` `0xFAu` on secondary bounces & Sky NEE!
+                bool isPrimaryDirectSun = (pathVertexIndex == 1 && !isSkyNee);
+                if (!g_DarnerPathInMloRoom && isPrimaryDirectSun
                     && RageFarTlasOccludesFarTrees(curRay.Origin, curRay.Direction, 4.0f, 10000.0f))
                     return false;
-                if (RageFarTlasOccludesRay(curRay.Origin, curRay.Direction, isSkyNee ? 100.0f : 120.0f, 10000.0f, 0xDAu))
+                if (RageFarTlasOccludesRay(curRay.Origin, curRay.Direction, isSkyNee ? 100.0f : 120.0f, 10000.0f, isPrimaryDirectSun ? 0xDAu : 0xFAu))
                     return false;
             }
             if (!unshadowedArchOnly && pathVertexIndex == 1 && !isSkyNee && !isHairReceiver && !isFoliageReceiver && !isSkinReceiver

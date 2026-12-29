@@ -379,25 +379,25 @@ impl Preset {
             Self::Full => PresetConfig {
                 preset: Self::Full,
                 sub_sampling: SubSamplingMode::Off,
-                nee_candidate_samples: 5,
+                nee_candidate_samples: 4,
                 nee_full_samples: 1,
-                bounce_count: 5,
-                diffuse_bounce_count: 3,
+                bounce_count: 4,
+                diffuse_bounce_count: 2,
                 tex_lod_bias: 0.0,
                 env_diffuse_mip_level: 0.0,
                 active_denoising_layers: 3,
                 allow_psr: true,
-                omm_force_2state: false,
-                sharc_downscale: 6,
-                sharc_terminate_threshold: 5.0,
+                omm_force_2state: true,
+                sharc_downscale: 7,
+                sharc_terminate_threshold: 2.5,
             },
             // True Quarter (0.25 spp) NEE-AT preset (matches upstream `SampleUI.cpp:54` UltraPerf
-            // ray budget with 2-state OMM and lighter 1/64 SHaRC training; keeps 3 denoising layers
+            // ray budget with 2-state OMM and lighter 1/100 SHaRC training; keeps 3 denoising layers
             // and PSR enabled so glass reflections stay intact).
             Self::UltraPerformance => PresetConfig {
                 preset: Self::UltraPerformance,
                 sub_sampling: SubSamplingMode::Quarter,
-                nee_candidate_samples: 3,
+                nee_candidate_samples: 2,
                 nee_full_samples: 1,
                 bounce_count: 2,
                 diffuse_bounce_count: 1,
@@ -406,8 +406,8 @@ impl Preset {
                 active_denoising_layers: 3,
                 allow_psr: true,
                 omm_force_2state: true,
-                sharc_downscale: 8,
-                sharc_terminate_threshold: 2.5,
+                sharc_downscale: 10,
+                sharc_terminate_threshold: 2.0,
             },
             // Official `s_performancePresets[1]` ("Performance") in `SampleUI.cpp:61` (Half 0.50 spp).
             Self::Performance => PresetConfig {
@@ -421,9 +421,9 @@ impl Preset {
                 env_diffuse_mip_level: 2.0,
                 active_denoising_layers: 3,
                 allow_psr: true,
-                omm_force_2state: false,
+                omm_force_2state: true,
                 sharc_downscale: 8,
-                sharc_terminate_threshold: 3.0,
+                sharc_terminate_threshold: 2.5,
             },
             // Balanced NEE-AT preset (3/4 sub-sampling, strictly between Performance and Full).
             Self::Balanced => PresetConfig {
@@ -437,9 +437,9 @@ impl Preset {
                 env_diffuse_mip_level: 2.0,
                 active_denoising_layers: 3,
                 allow_psr: true,
-                omm_force_2state: false,
-                sharc_downscale: 7,
-                sharc_terminate_threshold: 3.5,
+                omm_force_2state: true,
+                sharc_downscale: 8,
+                sharc_terminate_threshold: 2.5,
             },
             // Official `s_performancePresets[3]` ("Quality") in `SampleUI.cpp:71`.
             Self::Quality => PresetConfig {
@@ -1462,7 +1462,7 @@ mod tests {
         let bal = Preset::Balanced.config();
         assert_eq!(bal.sub_sampling, SubSamplingMode::ThreeQuarters);
         assert_eq!((bal.nee_candidate_samples, bal.nee_full_samples, bal.bounce_count), (4, 1, 3));
-        assert!(bal.allow_psr && !bal.omm_force_2state);
+        assert!(bal.allow_psr && bal.omm_force_2state);
 
         let full = Preset::Full.config();
         assert!(up.bounce_count <= perf.bounce_count && perf.bounce_count <= bal.bounce_count && bal.bounce_count <= full.bounce_count);

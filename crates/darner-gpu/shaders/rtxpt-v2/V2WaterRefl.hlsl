@@ -882,12 +882,9 @@ inline void TraceWaterRadianceSample(
                 uint sbRoute = RageRouteIndex(sbContrib, sbGeom);
                 float sbMip = clamp(log2(max(sbFullDist * 0.25f, 1.0f)), 1.0f, 6.0f);
                 RageDecodedMaterial sbMat;
-                bool sbSampled = false;
-                uint sbRej = 0u;
-                RageDecodeSecondarySurface(
+                RageDecodeFastDiffuseSurface(
                     sbInst, sbGeom, sbPrim, sbBary, sbObjToW, sbRayDir,
-                    sbHasV, sbt0, sbt1, sbt2, sbFaceN, sbRoute, sbMip, false,
-                    sbMat, sbSampled, sbRej);
+                    sbFaceN, sbRoute, sbMip, false, 0u, sbMat);
 
                 seabedLit = sbMat.emissive;
                 if (Bridge::HasEnvMap())
@@ -999,12 +996,9 @@ inline void TraceWaterRadianceSample(
             bool wIsImpostor = (t_RageRouting.Load(wRouteIdx * 116u + 4u) & 0x110u) != 0u;
             float wMip = clamp(log2(max((tOcean + wHitT) * 0.12f, 1.0f)), 0.5f, 5.5f);
             RageDecodedMaterial wMat;
-            bool wSampled = false;
-            uint wReject = 0u;
-            RageDecodeSecondarySurface(
+            RageDecodeFastDiffuseSurface(
                 wInstIdx, wGeomIdx, wPrimIdx, wBary, wObjToW, oReflDir,
-                wHasVerts, wt0, wt1, wt2, wFaceN, wRouteIdx, wMip, true,
-                wMat, wSampled, wReject, wIsBackFace, rq.CommittedInstanceID());
+                wFaceN, wRouteIdx, wMip, wIsBackFace, rq.CommittedInstanceID(), wMat);
 
             float3 wLit = wMat.emissive;
             if (Bridge::HasEnvMap())
@@ -1519,12 +1513,9 @@ inline void TraceWaterRadianceSample(
                     b2FaceN = -b2FaceN;
                 uint b2Route = RageRouteIndex(b2Contrib, b2Geom);
                 RageDecodedMaterial b2Mat;
-                bool b2Tex = false;
-                uint b2Rej = 0u;
-                RageDecodeSecondarySurface(
+                RageDecodeFastDiffuseSurface(
                     b2Inst, b2Geom, b2Prim, b2Bary, b2O2W, giDir,
-                    b2HasV, b2W0, b2W1, b2W2, b2FaceN, b2Route, 3.0f, false,
-                    b2Mat, b2Tex, b2Rej, !rq.CommittedTriangleFrontFace(), rq.CommittedInstanceID());
+                    b2FaceN, b2Route, 3.0f, !rq.CommittedTriangleFrontFace(), rq.CommittedInstanceID(), b2Mat);
                 bool gotB2Sharc = false;
                 if (!isRefMode && hasSharcActive)
                 {
@@ -3165,9 +3156,10 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThre
         }
         isCurvedLens = (glassCurv > 0.015f);
 
-        // BUG-29 + BUG-45: Use 4 stratified R2 samples on rough/indoor glass and 2 spp on curved car
-        // lenses (taillights/headlights) so tiny lens reflections converge smoothly with zero boiling!
-        uint spp = isRefMode ? 16u : ((glassRough > 0.06f || glassInMlo) ? 4u : (isCurvedLens ? 2u : 1u));
+        // Use 2 stratified R2 samples on rough glass / curved car lenses (taillights/headlights) and
+        // 1 spp on smooth mirror-flat glass panes (relying on temporal EMA + 3x3 firefly filter instead
+        // of tracing 4 identical mirror rays per pixel indoors!).
+        uint spp = isRefMode ? 16u : ((glassRough > 0.08f || isCurvedLens) ? 2u : 1u);
         uint frameIdx = g_Const.ptConsts.frameIndex;
         float baseU1 = frac(WaterHash01(px, 97532u) + float(frameIdx & 31u) * 0.754877666f);
         float baseU2 = frac(WaterHash01(px, 97533u) + float(frameIdx & 31u) * 0.569840291f);

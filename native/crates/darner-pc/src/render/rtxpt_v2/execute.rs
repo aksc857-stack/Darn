@@ -3867,10 +3867,9 @@ fn run_frame_inner(
             camera_position_prev: sharc_cam_prev,
             entries_num: SHARC_CAPACITY as i32,
             downscale_factor: sharc_downscale as i32,
-            // BUG-13: Tighter SHaRC spatial resolution (`96.0` vs `64.0`) & higher terminate threshold
-            // (`5.0` on Full) prevent sunlit roof-top & curb voxels from leaking across 15 cm porch
-            // overhangs onto downward-facing soffits (`PorchSoffit`) and under-chair contact creases!
-            scene_scale: 96.0,
+            // Balanced SHaRC spatial resolution (`64.0`, 1.8x finer than `pass74`'s `35.0` to keep
+            // 15 cm porch overhangs sealed while delivering high Bounce-2 voxel cache hit rates).
+            scene_scale: 64.0,
             min_roughness_override: 0.4,
             terminate_threshold: preset_cfg.sharc_terminate_threshold,
             accumulation_frame_num: if sharc_reanchor {
@@ -3937,14 +3936,14 @@ fn run_frame_inner(
     };
     let cb_gpu = engine.persistent.write_sample_cb(ring, &cb);
     let mut sharc_cb = cb;
-    // Train SHaRC with full upstream 8/4 bounces on Full/Balanced (6/3 on UltraPerf/Perf) so
-    // Bounce-1 voxels indoors accumulate warm multi-bounce floor/hallway GI cleanly.
+    // Train SHaRC with 5/3 bounces on Full/Balanced (4/2 on UltraPerf/Perf) so Bounce-1/2
+    // voxels accumulate warm multi-bounce GI cleanly without burning 2.3 ms on deep diffuse tails.
     let is_light_sharc = matches!(
         preset_cfg.preset,
         super::Preset::UltraPerformance | super::Preset::Performance
     );
-    sharc_cb.pt_consts.bounce_count = if is_light_sharc { 6 } else { 8 };
-    sharc_cb.pt_consts.diffuse_bounce_count = if is_light_sharc { 3 } else { 4 };
+    sharc_cb.pt_consts.bounce_count = if is_light_sharc { 4 } else { 5 };
+    sharc_cb.pt_consts.diffuse_bounce_count = if is_light_sharc { 2 } else { 3 };
     sharc_cb.pt_consts.nee_candidate_samples = if is_light_sharc { 3 } else { 4 };
     sharc_cb.pt_consts.nee_full_samples = 1;
     sharc_cb.pt_consts.tex_lod_bias = 1.0;

@@ -1678,10 +1678,11 @@ extern "system" fn bvh_scene_apply_detour(quality: u32) {
             cfg.add(0x3C).cast::<f32>().write(int_cull.min(0.15));
         }
     }
-    // BUG-28: Match retail Tier-4 static prop LOD distances (`2.5x` * `[4,8,12,16]` = `[10,20,30,40]`)
-    // and raise `high_lod_cap` (`128 -> 256`) so foreground slatted wooden chairs & deck props stay LOD0!
+    // Match balanced HD static prop LOD distances (`1.8x` * `[4,8,12,16]` = `[7.2,14.4,21.6,28.8]`)
+    // and `high_lod_cap = 128` so foreground slatted chairs & deck props stay LOD0 without
+    // inflating distant city BLAS triangle counts.
     if let Some(lod_scale) = parse_bvh_f32_env("DARNER_BVH_LOD_SCALE", 0.25, 8.0)
-        .or_else(|| unified.then_some(2.5))
+        .or_else(|| unified.then_some(1.8))
     {
         // SAFETY: offsets +0x90, +0xB0, +0xC0 hold three 4-float LOD distance tables.
         for base_off in [0x90usize, 0xB0, 0xC0] {
@@ -1693,7 +1694,7 @@ extern "system" fn bvh_scene_apply_detour(quality: u32) {
         }
     }
     if let Some(cap) = parse_bvh_u32_env("DARNER_BVH_HIGH_LOD_CAP", 1, 4096)
-        .or_else(|| unified.then_some(256))
+        .or_else(|| unified.then_some(128))
     {
         // SAFETY: offsets +0x70 and +0x80 hold the per-scene high-LOD entity caps (Stock Tier 2 is only 8).
         unsafe {
@@ -1702,17 +1703,17 @@ extern "system" fn bvh_scene_apply_detour(quality: u32) {
         }
     }
     if let Some(range_m) = parse_bvh_f32_env("DARNER_BVH_RANGE_M", 64.0, 1024.0)
-        .or_else(|| unified.then_some(220.0))
+        .or_else(|| unified.then_some(180.0))
     {
-        // SAFETY: offset +0x74 holds the primary BVH range in metres.
+        // SAFETY: offset +0x74 holds the primary BVH range in metres (`FarSceneBVH` covers 100..10000 m).
         unsafe { cfg.add(0x74).cast::<f32>().write(range_m) };
     }
     // BUG-23: Enable retail Tier-4 native GPU wind-animated foliage RT BLASes (`cfg+0x44=1`,
-    // `cfg+0x48=24m`, `ALLOW_UPDATE` + `g_dynSkinQueue`, `InstanceMask=0x60`) at the 24 m sweet spot
-    // so near trees/bushes sway live with wind while preserving Hardware OMM on 24–220 m trees!
+    // `cfg+0x48=8m`, `ALLOW_UPDATE` + `g_dynSkinQueue`, `InstanceMask=0x60`) at 8 m outdoors
+    // so near foreground trees/bushes sway live with wind while keeping Hardware OMM on 8-180 m trees!
     if let Some(wind_m) = parse_bvh_f32_env("DARNER_BVH_WIND_FOLIAGE_M", 0.0, 256.0)
         .or_else(|| parse_bvh_f32_env("DARNER_BVH_DYN_BLAS_M", 0.0, 512.0))
-        .or_else(|| unified.then_some(24.0))
+        .or_else(|| unified.then_some(8.0))
     {
         BVH_WIND_FOLIAGE_M_BITS.store(wind_m.to_bits(), Ordering::Release);
         // SAFETY: Retail Tier 4 PC-Max (`0x145C137B0` / `0x143269CD0`): `+0x44` enables wind-animated
@@ -1722,14 +1723,16 @@ extern "system" fn bvh_scene_apply_detour(quality: u32) {
             cfg.add(0x48).cast::<f32>().write(wind_m);
         }
     }
+    // `CGrassBatch` (`eEntityType 13`) triggers per-frame dynamic BLAS updates costing +9..+19 ms
+    // across all modes while retail BentCones (`20b29129`) already provides +0.06 luma lawn parity;
+    // keep default `0.0` (override via `DARNER_BVH_GRASS_M` for opt-in grass-clump BVH).
     if let Some(grass_m) = parse_bvh_f32_env("DARNER_BVH_GRASS_M", 0.0, 128.0)
         .or_else(|| parse_bvh_f32_env("DARNER_BVH_DETAIL_M", 0.0, 256.0))
-        .or_else(|| unified.then_some(24.0))
+        .or_else(|| unified.then_some(0.0))
     {
         BVH_GRASS_M_BITS.store(grass_m.to_bits(), Ordering::Release);
         // SAFETY: Retail Tier 4 PC-Max (`0x140A1EDD1` `scanDesc+0x790` & `0x143268480` `rt_grass_batch_collect`):
-        // `+0x54` sets the native `CGrassBatch` (`eEntityType 13`) BVH radius in metres (default 18m with 0 deg
-        // angular cull puts 100% of foreground/near grass clumps into `SceneBVH` without overflowing 8192 TLAS cap).
+        // `+0x54` sets the native `CGrassBatch` BVH radius in metres (`0.0` disables dynamic grass BLASes).
         unsafe { cfg.add(0x54).cast::<f32>().write(grass_m) };
     }
     if let Some(grass_deg) = parse_bvh_f32_env("DARNER_BVH_GRASS_CULL_DEG", 0.0, 5.0)
@@ -1741,11 +1744,11 @@ extern "system" fn bvh_scene_apply_detour(quality: u32) {
     }
     if let Some(cloth_m) = parse_bvh_f32_env("DARNER_BVH_CLOTH_M", 0.0, 256.0)
         .or_else(|| parse_bvh_f32_env("DARNER_BVH_NEAR_M", 0.0, 256.0))
-        .or_else(|| unified.then_some(64.0))
+        .or_else(|| unified.then_some(24.0))
     {
         BVH_CLOTH_M_BITS.store(cloth_m.to_bits(), Ordering::Release);
         // SAFETY: Retail Tier 4 PC-Max (`0x143268D30` / `0x1432694E0`): `+0x58` enables dynamic cloth /
-        // flags / Verlet soft-body BLASes (`InstanceMask=0x04`) and `+0x5C` sets radius (Tier 4 = 64m).
+        // flags / Verlet soft-body BLASes (`InstanceMask=0x04`) and `+0x5C` sets radius.
         unsafe {
             cfg.add(0x58).write(u8::from(cloth_m > 0.0));
             cfg.add(0x5C).cast::<f32>().write(cloth_m);
@@ -1753,14 +1756,13 @@ extern "system" fn bvh_scene_apply_detour(quality: u32) {
     }
     if unified {
         // Gate 2 (`0x140A1EEBC..0x140A1F07E` + `0x14326208E..0x143265C85` exact disassembly):
-        // Relax outdoor angular half-angle cull across CObject/CDummyObject (`0.25 deg`) and
-        // CBuilding/MLO/CEntityBatch/Slot-9 (`0.55 deg`), keeping `tlas_instances` safely under
-        // 8192 outdoors while `bvh_scene_collect_detour` writes `0.0 deg` indoors to BOTH update
-        // (`scene + cfg_off`) AND render (`scene + 0x2B0`) configs! Auto-reverts on Stock!
-        let out_batch_deg = parse_bvh_f32_env("DARNER_BVH_OUTDOOR_BATCH_DEG", 0.0, 5.0).unwrap_or(0.95);
-        let out_prop_deg = parse_bvh_f32_env("DARNER_BVH_OUTDOOR_PROP_DEG", 0.0, 5.0).unwrap_or(0.85);
-        let out_obj_deg = parse_bvh_f32_env("DARNER_BVH_OUTDOOR_OBJECT_DEG", 0.0, 5.0).unwrap_or(0.35);
-        let out_dummy_deg = parse_bvh_f32_env("DARNER_BVH_OUTDOOR_DUMMY_DEG", 0.0, 5.0).unwrap_or(0.35);
+        // Tighter outdoor angular half-angle cull than Stock (`1.50 deg`) across CObject/CDummyObject
+        // (`0.75 deg`) and CBuilding/MLO/CEntityBatch (`1.35 deg`), while keeping `tlas_instances`
+        // lean (~6k-9k vs 18k-21k) and avoiding unnecessary BLAS updates. Auto-reverts on Stock!
+        let out_batch_deg = parse_bvh_f32_env("DARNER_BVH_OUTDOOR_BATCH_DEG", 0.0, 5.0).unwrap_or(1.35);
+        let out_prop_deg = parse_bvh_f32_env("DARNER_BVH_OUTDOOR_PROP_DEG", 0.0, 5.0).unwrap_or(1.35);
+        let out_obj_deg = parse_bvh_f32_env("DARNER_BVH_OUTDOOR_OBJECT_DEG", 0.0, 5.0).unwrap_or(0.75);
+        let out_dummy_deg = parse_bvh_f32_env("DARNER_BVH_OUTDOOR_DUMMY_DEG", 0.0, 5.0).unwrap_or(0.75);
         BVH_OUTDOOR_BATCH_DEG_BITS.store(out_batch_deg.to_bits(), Ordering::Release);
         BVH_OUTDOOR_PROP_DEG_BITS.store(out_prop_deg.to_bits(), Ordering::Release);
         BVH_OUTDOOR_OBJECT_DEG_BITS.store(out_obj_deg.to_bits(), Ordering::Release);
@@ -1932,10 +1934,16 @@ extern "system" fn bvh_scene_add_entity_detour(
             &forced_lod0 as *const u16
         }
         1 => {
-            // BUG-47: Promote vehicles to HD LOD0 even when `lod_mask_ptr.is_null()` so distant/reflected
-            // parked cars in motel windows get crisp LOD0 geometry & intact window frames!
-            BVH_LOD0_VEHICLE.fetch_add(1, Ordering::Relaxed);
-            &forced_lod0 as *const u16
+            // Only promote nearby LOD0/LOD1 vehicles (matching `bvh_vehicle_collect_detour`'s `lod == 1`
+            // filter) instead of forcing distant 100-180 m traffic cars to 80K-tri dynamic LOD0 BLASes!
+            // SAFETY: checked `!lod_mask_ptr.is_null()` before dereferencing the live caller LOD mask.
+            let is_nearby = !lod_mask_ptr.is_null() && (unsafe { *lod_mask_ptr } & 0x001F) <= 2;
+            if is_nearby {
+                BVH_LOD0_VEHICLE.fetch_add(1, Ordering::Relaxed);
+                &forced_lod0 as *const u16
+            } else {
+                lod_mask_ptr
+            }
         }
         _ => lod_mask_ptr,
     };
@@ -1992,10 +2000,11 @@ extern "system" fn bvh_scene_collect_detour(scene: *mut u8) {
                 // BUG-46: Prefer GTA VI's exact `CPortalTracker` room state (`0x140497024`), falling back
                 // to timecycle flag, so open-window MLO rooms keep small props & outdoor overhangs stay outdoor!
                 let in_interior = cam_in_mlo_room().unwrap_or(tc_in_interior);
-                // Bypass `5m x 5m` grid eviction within 20 m indoors (covers every MLO room + adjacent
-                // rooms without pulling 220 m of outdoor city `CEntityBatch`es!) and 15 m outdoors.
+                // Bypass `5m x 5m` grid eviction within 8 m indoors (covers the active MLO room +
+                // tabletop/bathroom props without pulling 20 m of outdoor city batches through walls!)
+                // and 6 m outdoors (foreground clutter & chairs).
                 BVH_GRID_BYPASS_DIST_SQ_BITS.store(
-                    if in_interior { (20.0f32 * 20.0f32).to_bits() } else { (15.0f32 * 15.0f32).to_bits() },
+                    if in_interior { (8.0f32 * 8.0f32).to_bits() } else { (6.0f32 * 6.0f32).to_bits() },
                     Ordering::Relaxed,
                 );
                 // SAFETY: `scene` is the live main `SceneBVH`; offsets verified in `0x32621AE`/`0x32620D0`/`0x3263D98`.
@@ -2005,39 +2014,58 @@ extern "system" fn bvh_scene_collect_detour(scene: *mut u8) {
                     let dyn_cull_bits = BVH_DYN_CULL_DEG_BITS.load(Ordering::Relaxed);
                     let int_cull_bits = BVH_INTERIOR_CULL_DEG_BITS.load(Ordering::Relaxed);
                     // Gate 1 + Gate 2 (`0x144DB8024` / `0x140A1EEBC` / `0x14326208E` exact disassembly):
-                    // `GetRtMainSceneConfig(scene)` returns `scene + cfg_off` (`+0x140`) on the Update
-                    // thread (`SetupScanDesc` -> `fwScanNodes`) and `scene + 0x2B0` on the Render thread
-                    // (`rt_scene_collect`). Mirror angular-cull slots to BOTH structs every frame!
-                    // CRITICAL (`ch1-sarc0010` 8192/8192 overflow fix): Inside rooms with windows overlooking
-                    // the city (`ch1-sarc0010`), setting outdoor `CEntityBatch` (`+0x28`), `HILOD_BUILDING`
-                    // (`+0x24`), and distant `CBuilding` (`+0x14`) to `0.0f` dumped 3,027 outdoor batches
-                    // into `SceneBVH`, overflowing `entity_cap = 8192` (`tlas_instances = 32,316`, tanking
-                    // FPS to 14.6 and evicting MLO walls!). Keep `0.0f` indoors STRICTLY on small-prop &
-                    // MLO slots (`+0x08` CObject, `+0x0C` CDummyObject, `+0x1C` MLO, `+0x3C` interior slot 15),
-                    // while keeping tight bounded floors on `+0x14` (`0.35°`), `+0x28` (`0.35°`), and
-                    // `+0x00/+0x20/+0x24/+0x30` (`0.65°`) so `entity_count` stays ~2.5k–4.0k (< 8192)!
+                    // Mirror angular-cull slots to BOTH Update (`scene + cfg_off`) and Render (`scene + 0x2B0`).
+                    // Indoors, `0.25 deg` retains every >= 1.3 cm room prop at 3 m (mugs, bottles, remotes)
+                    // while culling 100+ m outdoor city micro-clutter instead of pulling `0.0 deg` junk
+                    // from 180 m away! Gate outdoor-only grass/wind/cloth BLAS updates to `0.0` indoors
+                    // (outdoor trees still remain in `SceneBVH` as static Hardware-OMM 3D meshes!).
                     let out_batch_bits = BVH_OUTDOOR_BATCH_DEG_BITS.load(Ordering::Relaxed);
                     let out_prop_bits = BVH_OUTDOOR_PROP_DEG_BITS.load(Ordering::Relaxed);
                     let out_obj_bits = BVH_OUTDOOR_OBJECT_DEG_BITS.load(Ordering::Relaxed);
                     let out_dummy_bits = BVH_OUTDOOR_DUMMY_DEG_BITS.load(Ordering::Relaxed);
-                    let out_batch_v = if out_batch_bits != u32::MAX { f32::from_bits(out_batch_bits) } else { 0.85 };
-                    let out_prop_v = if out_prop_bits != u32::MAX { f32::from_bits(out_prop_bits) } else { 0.80 };
-                    let out_obj_v = if out_obj_bits != u32::MAX { f32::from_bits(out_obj_bits) } else { 0.35 };
-                    let out_dummy_v = if out_dummy_bits != u32::MAX { f32::from_bits(out_dummy_bits) } else { 0.35 };
+                    let out_batch_v = if out_batch_bits != u32::MAX { f32::from_bits(out_batch_bits) } else { 1.35 };
+                    let out_prop_v = if out_prop_bits != u32::MAX { f32::from_bits(out_prop_bits) } else { 1.35 };
+                    let out_obj_v = if out_obj_bits != u32::MAX { f32::from_bits(out_obj_bits) } else { 0.75 };
+                    let out_dummy_v = if out_dummy_bits != u32::MAX { f32::from_bits(out_dummy_bits) } else { 0.75 };
                     let int_slot15_v = if in_interior {
-                        0.0f32
+                        0.20f32
                     } else if int_cull_bits != u32::MAX {
                         f32::from_bits(int_cull_bits).min(0.15)
                     } else {
                         0.15f32
                     };
                     let v_other = out_prop_v;
-                    let v_obj = if in_interior { 0.0f32 } else { out_obj_v };
-                    let v_dummy = if in_interior { 0.0f32 } else { out_dummy_v };
+                    let v_obj = if in_interior { 0.25f32 } else { out_obj_v };
+                    let v_dummy = if in_interior { 0.25f32 } else { out_dummy_v };
                     let v_bldg = out_prop_v;
-                    let v_mlo = if in_interior { 0.0f32 } else { out_prop_v };
+                    let v_mlo = if in_interior { 0.25f32 } else { out_prop_v };
                     let v_batch = out_batch_v;
                     let v_hilod = out_prop_v;
+                    let grass_deg_bits = BVH_GRASS_CULL_DEG_BITS.load(Ordering::Relaxed);
+                    let grass_m_bits = BVH_GRASS_M_BITS.load(Ordering::Relaxed);
+                    let wind_m_bits = BVH_WIND_FOLIAGE_M_BITS.load(Ordering::Relaxed);
+                    let cloth_m_bits = BVH_CLOTH_M_BITS.load(Ordering::Relaxed);
+                    let eff_grass_m = if in_interior {
+                        0.0f32
+                    } else if grass_m_bits != u32::MAX {
+                        f32::from_bits(grass_m_bits)
+                    } else {
+                        -1.0f32
+                    };
+                    let eff_wind_m = if in_interior {
+                        0.0f32
+                    } else if wind_m_bits != u32::MAX {
+                        f32::from_bits(wind_m_bits)
+                    } else {
+                        -1.0f32
+                    };
+                    let eff_cloth_m = if in_interior {
+                        0.0f32
+                    } else if cloth_m_bits != u32::MAX {
+                        f32::from_bits(cloth_m_bits)
+                    } else {
+                        -1.0f32
+                    };
                     for base in [cfg_off, 0x2B0usize] {
                         scene.add(base + 0x00).cast::<f32>().write(v_other);
                         scene.add(base + 0x08).cast::<f32>().write(v_obj);
@@ -2049,28 +2077,22 @@ extern "system" fn bvh_scene_collect_detour(scene: *mut u8) {
                         scene.add(base + 0x28).cast::<f32>().write(v_batch);
                         scene.add(base + 0x30).cast::<f32>().write(v_hilod);
                         scene.add(base + 0x3C).cast::<f32>().write(int_slot15_v);
+                        if grass_deg_bits != u32::MAX {
+                            scene.add(base + 0x2C).cast::<f32>().write(f32::from_bits(grass_deg_bits));
+                        }
+                        if eff_grass_m >= 0.0 {
+                            scene.add(base + 0x54).cast::<f32>().write(eff_grass_m);
+                        }
+                        if eff_wind_m >= 0.0 {
+                            scene.add(base + 0x44).write(u8::from(eff_wind_m > 0.0));
+                            scene.add(base + 0x48).cast::<f32>().write(eff_wind_m);
+                        }
+                        if eff_cloth_m >= 0.0 {
+                            scene.add(base + 0x58).write(u8::from(eff_cloth_m > 0.0));
+                            scene.add(base + 0x5C).cast::<f32>().write(eff_cloth_m);
+                        }
                     }
                     let _ = dyn_cull_bits;
-                    let grass_deg_bits = BVH_GRASS_CULL_DEG_BITS.load(Ordering::Relaxed);
-                    if grass_deg_bits != u32::MAX {
-                        scene.add(0x2DC).cast::<f32>().write(f32::from_bits(grass_deg_bits));
-                    }
-                    let grass_m_bits = BVH_GRASS_M_BITS.load(Ordering::Relaxed);
-                    if grass_m_bits != u32::MAX {
-                        scene.add(0x304).cast::<f32>().write(f32::from_bits(grass_m_bits));
-                    }
-                    let wind_m_bits = BVH_WIND_FOLIAGE_M_BITS.load(Ordering::Relaxed);
-                    if wind_m_bits != u32::MAX {
-                        let wind_m = f32::from_bits(wind_m_bits);
-                        scene.add(0x2F4).write(u8::from(wind_m > 0.0));
-                        scene.add(0x2F8).cast::<f32>().write(wind_m);
-                    }
-                    let cloth_m_bits = BVH_CLOTH_M_BITS.load(Ordering::Relaxed);
-                    if cloth_m_bits != u32::MAX {
-                        let cloth_m = f32::from_bits(cloth_m_bits);
-                        scene.add(0x308).write(u8::from(cloth_m > 0.0));
-                        scene.add(0x30C).cast::<f32>().write(cloth_m);
-                    }
                     let grid_bits = BVH_GRID_CELL_M_BITS.load(Ordering::Relaxed);
                     if grid_bits != u32::MAX {
                         scene.add(0x2FC).cast::<f32>().write(f32::from_bits(grid_bits));
@@ -2092,6 +2114,8 @@ extern "system" fn bvh_scene_collect_detour(scene: *mut u8) {
                     if n == 1 || n == 120 {
                         tracing::info!(
                             collect_n = n,
+                            in_interior,
+                            tc_in_interior,
                             entity_count = count,
                             entity_cap = cap,
                             promoted_ped = BVH_LOD0_PED.load(Ordering::Relaxed),
@@ -2215,12 +2239,15 @@ fn bvh_quality(base: usize, hooks: &darner_game::hooks::Hooks) {
             // `SceneBVH` (killing 22x cyan floor leaks & 45x unshadowed exterior porch sun) and auto-reverts
             // to 100% vanilla Stock on mode switch!
             (base + 0x050ED210, &[0x0F, 0x84, 0x0E, 0x01, 0x00, 0x00], &[0x90, 0x90, 0x90, 0x90, 0x90, 0x90]),
-            // Retail `CRenderPhaseRaytracing::GetEntityVisibilityMask` (`0x1406CE00C`: `lea eax, [rcx+rax*2+0x57EC]`):
-            // Bit 11 (`0x0800` = `CGrassBatch`, `m_visEntityType == 11`) was hardcoded to 0 even on Tier 4!
-            // Flipping `0x57EC -> 0x5FEC` (`+0x006CE010: 0x57 -> 0x5F`) enables native `CGrassBatch` scanning
-            // into `0x143268480` (`rt_grass_batch_collect`) while auto-reverting cleanly to `0x57` on Stock!
-            (base + 0x006C_E010, &[0x57], &[0x5F]),
         ];
+        // Only unmask `CGrassBatch` (`0x006CE010: 0x57 -> 0x5F`) when explicitly opted in via `DARNER_BVH_GRASS_M > 0`,
+        // avoiding unnecessary CPU `fwScanNodes` grass-batch scanning and +9..+19 ms dynamic grass BLAS updates!
+        if parse_bvh_f32_env("DARNER_BVH_GRASS_M", 0.0, 128.0)
+            .or_else(|| parse_bvh_f32_env("DARNER_BVH_DETAIL_M", 0.0, 256.0))
+            .unwrap_or(0.0) > 0.0
+        {
+            patches.push((base + 0x006C_E010, &[0x57], &[0x5F]));
+        }
         BVH_INTERIOR_CULL_FLAG_ADDR.store(base + 0x08527E00, Ordering::Release);
         CAM_INTERIOR_PROXY_ADDR.store(base + 0x09F148D8, Ordering::Release);
         CAM_ROOM_IDX_ADDR.store(base + 0x09E5813C, Ordering::Release);

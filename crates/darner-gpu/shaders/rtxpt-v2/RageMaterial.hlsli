@@ -2434,4 +2434,118 @@ inline void RageDecodeSecondarySurface(
     }
 }
 
+// Lightweight diffuse + impostor + live-emissive surface decoder for 2nd-bounce water/glass/seabed
+// hits in `V2WaterRefl.hlsl`, avoiding 3x redundant inlining of full `RageDecodeSecondarySurface`.
+inline void RageDecodeFastDiffuseSurface(
+    uint instanceIndex,
+    uint geometryIndex,
+    uint triangleIndex,
+    float2 bary,
+    float3x4 objToWorld,
+    float3 rayDir,
+    float3 faceN,
+    uint routeIdx,
+    float mipLevel,
+    bool isBackFace,
+    uint instanceID,
+    out RageDecodedMaterial mat)
+{
+    const uint routeBase = routeIdx * 116u;
+    const uint heapLim = RageViewHeapLimit();
+    mat.matId = 0u;
+    mat.matFlags = 0u;
+    mat.diffuse = float3(0.14f, 0.14f, 0.13f);
+    mat.specularF0 = float3(0.04f, 0.04f, 0.04f);
+    mat.roughness = 0.60f;
+    mat.metallic = 0.0f;
+    mat.normalW = faceN;
+    mat.translucency = 0.0f;
+    mat.transmissionColor = mat.diffuse;
+    mat.emissive = float3(0.0f, 0.0f, 0.0f);
+    mat.darnerAux = 1.0f;
+
+    uint routeFlags = t_RageRouting.Load(routeBase + 4u);
+    uint diffSlot = t_RageRouting.Load(routeBase + 52u) & 0x07FFFFFFu;
+    if ((routeFlags & 0x130u) != 0u)
+    {
+        float3 treeAlb, treeNormalW;
+        bool hasTreeN = false;
+        float treeRough, treeTrans, treeAo;
+        if (RageSampleTreeImpostorSurface(
+            instanceIndex, geometryIndex, triangleIndex, bary, objToWorld, rayDir, isBackFace,
+            routeBase, min(mipLevel, 3.0f), false,
+            treeAlb, treeNormalW, hasTreeN, treeRough, treeTrans, treeAo))
+        {
+            mat.diffuse = treeAlb * lerp(0.35f, 1.0f, saturate(treeAo));
+            mat.roughness = treeRough;
+            mat.translucency = treeTrans;
+            mat.darnerAux = treeAo;
+            if (hasTreeN)
+                mat.normalW = treeNormalW;
+            return;
+        }
+    }
+
+    float2 uv = float2(0.0f, 0.0f), uv0 = float2(0.0f, 0.0f), uv1 = float2(0.0f, 0.0f), uv2 = float2(0.0f, 0.0f);
+    bool hasUv = false;
+    if (heapLim > 1024u && diffSlot >= 16u && diffSlot < heapLim)
+    {
+        uint vbSlot, vbShift, v0, v1, v2;
+        if (RageDecodeTriIndices(routeBase, triangleIndex, vbSlot, vbShift, v0, v1, v2))
+            hasUv = RageComputeUVTri(routeBase, vbSlot, vbShift, v0, v1, v2, bary, uv, uv0, uv1, uv2);
+    }
+    if (hasUv)
+    {
+        Texture2D<float4> diffTex = ResourceDescriptorHeap[NonUniformResourceIndex(diffSlot)];
+        float3 tc = diffTex.SampleLevel(s_MaterialSampler, uv, mipLevel).rgb;
+        if (all(isfinite(tc)) && !(tc.b > 0.80f && abs(tc.r - 0.5f) < 0.16f && abs(tc.g - 0.5f) < 0.16f))
+            mat.diffuse = saturate(tc);
+    }
+
+    // Live per-entity emissives (`t_EntityEmissive` `t54`) for lit signs/neon in 2nd-bounce GI/water.
+    RageMaterialSidecar sidecar;
+    if (hasUv && diffSlot < heapLim && RageLookupMaterialSidecar(routeIdx, diffSlot, sidecar)
+        && ((sidecar.shaderTypeFlags >> 16u) & 3u) == 0u
+        && sidecar.emissiveSrv >= 16u && sidecar.emissiveSrv < heapLim)
+    {
+        uint emWord = g_MiniConst.params.w & 0xFFFFu;
+        uint emStride = emWord & 0x3FFFu;
+        uint emShift = ((emWord >> 14u) & 3u) * 4u;
+        if (emStride >= 24u)
+        {
+            uint attrBytes = 0u, entTintBytes = 0u, emBytes = 0u;
+            t_RageAttributes.GetDimensions(attrBytes);
+            t_EntityTintTable.GetDimensions(entTintBytes);
+            t_EntityEmissive.GetDimensions(emBytes);
+            uint attrBase = ((instanceID >> 10u) & 0x1FFFu) * 68u;
+            if (attrBase + 24u <= attrBytes)
+            {
+                uint entOff = t_RageAttributes.Load(attrBase + 20u) * 48u;
+                if (entOff + 20u <= entTintBytes)
+                {
+                    uint emSlot = t_EntityTintTable.Load(entOff + 16u) >> 16u;
+                    uint emOff = emShift + emSlot * emStride;
+                    if (emSlot > 0u && emOff + 24u <= emBytes)
+                    {
+                        float instMult = asfloat(t_EntityEmissive.Load(emOff + 0u));
+                        if (isfinite(instMult) && instMult > 1e-3f && instMult < 1e5f)
+                        {
+                            uint cWord = t_EntityEmissive.Load(emOff + 4u);
+                            float3 emTintSi = float3(
+                                (float)(cWord & 255u),
+                                (float)((cWord >> 8u) & 255u),
+                                (float)((cWord >> 16u) & 255u)) * (instMult * (1.0f / 255.0f));
+                            float emPreExp = max(g_Const.envMapSceneParams.ColorMultiplier.x * 0.125f, 1e-4f);
+                            Texture2D<float4> emTex = ResourceDescriptorHeap[NonUniformResourceIndex(sidecar.emissiveSrv)];
+                            float3 emS = emTex.SampleLevel(s_MaterialSampler, uv, mipLevel).rgb;
+                            if (all(isfinite(emS)) && any(emS > 1e-4f))
+                                mat.emissive = min(max(emS, 0.0f.xxx) * emTintSi * emPreExp, 65000.0f.xxx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #endif // __RAGE_MATERIAL_V2_HLSLI__
