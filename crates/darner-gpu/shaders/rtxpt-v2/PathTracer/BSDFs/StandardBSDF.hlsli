@@ -100,6 +100,51 @@ inline float RageGlintInvNormalCdf(float u)
     return s * sqrt(max(0.0f, sqrt(max(0.0f, t * t - 6.80272108f * ln1)) - t)) * 1.41421356f;
 }
 
+inline float RageEvalDeliotHeitzGlintCell(
+    int2 cell,
+    float2 off,
+    float wk,
+    float Nk,
+    uint k,
+    float2 slope,
+    float invSlopeStep,
+    float pSingle,
+    float log1mP)
+{
+    if (wk <= 1e-4f || Nk <= 1e-4f)
+        return 0.0f;
+    float2 sc = slope * invSlopeStep + off;
+    int2 s0 = (int2)floor(sc);
+    float2 f = frac(sc);
+    float P_hit = saturate(1.0f - exp(Nk * log1mP));
+    float ramp = saturate(10.0f * (1.0f - P_hit)) * 0.1f * saturate(10.0f * P_hit);
+    float mu = max(Nk - 1.0f, 0.0f) * pSingle;
+    float sd = sqrt(max(mu * (1.0f - pSingle), 0.0f));
+    float cellVal = 0.0f;
+    uint seedBase = RageGlintHash24((uint)cell.x, (uint)cell.y, 0x13579Bu + k);
+    [loop]
+    for (int dy = 0; dy <= 1; ++dy)
+    {
+        float wy = (dy == 0) ? (1.0f - f.y) : f.y;
+        [loop]
+        for (int dx = 0; dx <= 1; ++dx)
+        {
+            float wx = (dx == 0) ? (1.0f - f.x) : f.x;
+            uint hc = RageGlintHash24((uint)(s0.x + dx), (uint)(s0.y + dy), seedBase);
+            float uHit = (float)hc * (1.0f / 16777216.0f);
+            if (uHit < P_hit)
+            {
+                uint h2 = RageGlintHash24(hc, (uint)(s0.x + dx + 17), (uint)(s0.y + dy + 31));
+                float uCnt = (float)h2 * (1.0f / 16777216.0f);
+                float cnt = clamp(floor(mu + (2.0f * uCnt - 1.0f) * sd + 0.5f), 0.0f, Nk) + 1.0f;
+                float edgeAtten = (P_hit > 0.99f) ? 1.0f : saturate((P_hit - uHit) / max(ramp, 1e-4f));
+                cellVal += (wx * wy) * cnt * edgeAtten;
+            }
+        }
+    }
+    return (wk / max(Nk, 1e-4f)) * cellVal;
+}
+
 // Exact 1:1 Deliot & Heitz (2019) metallic flake glint NDF ratio `D_final / max(D_ggx, 1e-6)`
 // (`b2b24814c181f319:003b70..0045bc`), evaluated strictly on Vertex-1 Direct Sun & Local Light NEE.
 inline float RageEvalDeliotHeitzGlintRatio(float3 wi, float3 wo, float baseAlpha)
@@ -122,50 +167,12 @@ inline float RageEvalDeliotHeitzGlintRatio(float3 wi, float3 wo, float baseAlpha
     float pSingle = clamp(D_ggx * (flakeA * flakeA) * 4.0f / max(g_DarnerGlintInvPiScale, 0.05f), 0.0f, 0.9995f);
     float log1mP = log(max(1.0f - pSingle, 1e-5f));
 
-    int2 cells[3] = { g_DarnerGlintCell0, g_DarnerGlintCell1, g_DarnerGlintCell2 };
-    float2 offs[3] = { g_DarnerGlintOff0, g_DarnerGlintOff1, g_DarnerGlintOff2 };
-    float weights[3] = { g_DarnerGlintW.x, g_DarnerGlintW.y, g_DarnerGlintW.z };
-    float counts[3] = { g_DarnerGlintN.x, g_DarnerGlintN.y, g_DarnerGlintN.z };
+    // Unrolled 3-cell evaluation avoids local `[3]` stack arrays (zero DXIL `alloca`s).
+    float glintSum =
+        RageEvalDeliotHeitzGlintCell(g_DarnerGlintCell0, g_DarnerGlintOff0, g_DarnerGlintW.x, g_DarnerGlintN.x, 0u, slope, invSlopeStep, pSingle, log1mP) +
+        RageEvalDeliotHeitzGlintCell(g_DarnerGlintCell1, g_DarnerGlintOff1, g_DarnerGlintW.y, g_DarnerGlintN.y, 1u, slope, invSlopeStep, pSingle, log1mP) +
+        RageEvalDeliotHeitzGlintCell(g_DarnerGlintCell2, g_DarnerGlintOff2, g_DarnerGlintW.z, g_DarnerGlintN.z, 2u, slope, invSlopeStep, pSingle, log1mP);
 
-    float glintSum = 0.0f;
-    [loop]
-    for (uint k = 0u; k < 3u; ++k)
-    {
-        float wk = weights[k];
-        float Nk = counts[k];
-        if (wk <= 1e-4f || Nk <= 1e-4f)
-            continue;
-        float2 sc = slope * invSlopeStep + offs[k];
-        int2 s0 = (int2)floor(sc);
-        float2 f = frac(sc);
-        float P_hit = saturate(1.0f - exp(Nk * log1mP));
-        float ramp = saturate(10.0f * (1.0f - P_hit)) * 0.1f * saturate(10.0f * P_hit);
-        float mu = max(Nk - 1.0f, 0.0f) * pSingle;
-        float sd = sqrt(max(mu * (1.0f - pSingle), 0.0f));
-        float cellVal = 0.0f;
-        uint seedBase = RageGlintHash24((uint)cells[k].x, (uint)cells[k].y, 0x13579Bu + k);
-        [loop]
-        for (int dy = 0; dy <= 1; ++dy)
-        {
-            float wy = (dy == 0) ? (1.0f - f.y) : f.y;
-            [loop]
-            for (int dx = 0; dx <= 1; ++dx)
-            {
-                float wx = (dx == 0) ? (1.0f - f.x) : f.x;
-                uint hc = RageGlintHash24((uint)(s0.x + dx), (uint)(s0.y + dy), seedBase);
-                float uHit = (float)hc * (1.0f / 16777216.0f);
-                if (uHit < P_hit)
-                {
-                    uint h2 = RageGlintHash24(hc, (uint)(s0.x + dx + 17), (uint)(s0.y + dy + 31));
-                    float uCnt = (float)h2 * (1.0f / 16777216.0f);
-                    float cnt = clamp(floor(mu + (2.0f * uCnt - 1.0f) * sd + 0.5f), 0.0f, Nk) + 1.0f;
-                    float edgeAtten = (P_hit > 0.99f) ? 1.0f : saturate((P_hit - uHit) / max(ramp, 1e-4f));
-                    cellVal += (wx * wy) * cnt * edgeAtten;
-                }
-            }
-        }
-        glintSum += (wk / max(Nk, 1e-4f)) * cellVal;
-    }
     float D_glint = (4.0f * g_DarnerGlintInvPiScale * g_DarnerGlintAnisoAlpha) * glintSum / max(flakeA * flakeA * 4.0f, 1e-5f);
     float D_final = lerp(D_glint, D_ggx, g_DarnerGlintDistFade);
     return clamp(D_final / max(D_ggx, 1e-5f), 0.0f, 18.0f);
@@ -1006,7 +1013,7 @@ struct DarnerFalcorBSDF
         return evalHairIndirect(wi, wo);
     }
 
-    float3 evalBaseSpec(const float3 wi, const float3 wo)
+    float3 evalBaseSpec(const float3 wi, const float3 wo, const float glintRatio = 1.0f)
     {
         if (base.pSpecularReflection <= 0.0f)
             return float3(0.0f, 0.0f, 0.0f);
@@ -1022,20 +1029,12 @@ struct DarnerFalcorBSDF
         {
             spec = (1.0f - base.specTrans) * base.specularReflection.eval(wi, wo);
         }
-#if !RTXPT_SHARC_TRAIN && !defined(DARNER_RTXDI_PASS) && !defined(NON_PATH_TRACING_PASS)
-        if (g_DarnerNeeIsDirectLight && g_DarnerGlintActive)
-            spec *= RageEvalDeliotHeitzGlintRatio(wi, wo, base.specularReflection.alpha);
-#endif
-        return spec;
+        return spec * glintRatio;
     }
 
-    float4 evalBase(const float3 wi, const float3 wo)
+    float4 evalBase(const float3 wi, const float3 wo, const float glintRatio = 1.0f)
     {
-#if !RTXPT_SHARC_TRAIN && !defined(DARNER_RTXDI_PASS) && !defined(NON_PATH_TRACING_PASS)
-        bool useCustomSpec = (abs(anisoEff) > 0.01f) || (g_DarnerNeeIsDirectLight && g_DarnerGlintActive);
-#else
-        bool useCustomSpec = (abs(anisoEff) > 0.01f);
-#endif
+        bool useCustomSpec = (abs(anisoEff) > 0.01f) || (glintRatio != 1.0f);
         [branch] if (!useCustomSpec)
             return base.eval(wi, wo);
         if (wi.z <= kMinCosTheta || wo.z <= kMinCosTheta)
@@ -1043,7 +1042,7 @@ struct DarnerFalcorBSDF
         float3 diff = (base.pDiffuseReflection > 0.0f)
             ? ((1.0f - base.specTrans) * (1.0f - base.diffTrans) * base.diffuseReflection.eval(wi, wo))
             : float3(0.0f, 0.0f, 0.0f);
-        float3 spec = evalBaseSpec(wi, wo);
+        float3 spec = evalBaseSpec(wi, wo, glintRatio);
         return float4(diff + spec, Average(spec));
     }
 
@@ -1197,6 +1196,14 @@ struct DarnerFalcorBSDF
             }
             return base.eval(wi, wo);
         }
+        // Single shared Deliot-Heitz metallic flake glint ratio (`b2b24814`) evaluated ONCE per
+        // `eval()` call instead of inlining 5x across `CLEARCOAT`/`WETCOAT`/`SHEEN`/`STANDARD`.
+        float glintRatio = 1.0f;
+#if !RTXPT_SHARC_TRAIN && !defined(DARNER_RTXDI_PASS) && !defined(NON_PATH_TRACING_PASS)
+        [branch]
+        if (g_DarnerNeeIsDirectLight && g_DarnerGlintActive && base.pSpecularReflection > 0.0f)
+            glintRatio = RageEvalDeliotHeitzGlintRatio(wi, wo, base.specularReflection.alpha);
+#endif
         if (DarnerIsCoatClass(darnerClass) && pCoatSpec > 0.0f)
         {
             // Exact `05a8a301`/`ebc77e1c` dual-normal water-film (`N_wet` for coat & Fresnel,
@@ -1241,7 +1248,7 @@ struct DarnerFalcorBSDF
                     diffuse += (1.0f - base.specTrans) * (1.0f - base.diffTrans) * base.diffuseReflection.eval(wi, wo) * (tCoatDiff * iridScaleD);
                 if (base.pSpecularReflection > 0.0f)
                 {
-                    float3 baseSpec = evalBaseSpec(wi, wo);
+                    float3 baseSpec = evalBaseSpec(wi, wo, glintRatio);
                     if (darnerClass == DARNER_BSDF_CLASS_CLEARCOAT && abs(anisoEff) <= 0.01f)
                         baseSpec *= DarnerTurquinMsComp(base.specularReflection.albedo, base.specularReflection.alpha, wo.z);
                     specular += baseSpec * (tCoatSpec * iridScaleS);
@@ -1260,9 +1267,8 @@ struct DarnerFalcorBSDF
                 return float4(0.0f, 0.0f, 0.0f, 0.0f);
             if (wo.z > kMinCosTheta)
             {
-                float4 baseVal = evalBase(wi, wo);
                 if (darnerClass == DARNER_BSDF_CLASS_BLURTRANS)
-                    return baseVal;
+                    return evalBase(wi, wo, glintRatio);
 
                 bool isSheenIrid = (darnerParam6Raw == 63u);
                 float3 effSheenCol = isSheenIrid
@@ -1270,15 +1276,16 @@ struct DarnerFalcorBSDF
                     : sheenColor;
                 float sRough = isSheenIrid ? 0.45f : clamp(darnerParam6, 0.045f, 1.0f);
 
+                float3 diffVal = (base.pDiffuseReflection > 0.0f)
+                    ? ((1.0f - base.specTrans) * (1.0f - base.diffTrans) * base.diffuseReflection.eval(wi, wo))
+                    : float3(0.0f, 0.0f, 0.0f);
+                float3 specVal = evalBaseSpec(wi, wo, glintRatio);
                 if (hasIrid)
                 {
                     // Exact `95088e9d` (`matId 20` `SHEEN_IRIDESCENCE`): apply Airy thin-film Fresnel to
                     // under-sheen base GGX + `(1-F)` diffuse!
-                    float3 specVal = evalBaseSpec(wi, wo);
-                    float3 diffVal = max(baseVal.rgb - specVal, 0.0f.xxx);
-                    float3 specI = specVal * iridScaleS;
-                    float3 diffI = diffVal * iridScaleD;
-                    baseVal = float4(diffI + specI, Average(specI));
+                    specVal *= iridScaleS;
+                    diffVal *= iridScaleD;
                 }
                 else if (darnerAux > 0.004f && base.pDiffuseReflection > 0.0f)
                 {
@@ -1299,10 +1306,9 @@ struct DarnerFalcorBSDF
                         float bTI = 0.25f * uI * (uI * uI + 3.0f);
                         frontDiffScale = 1.0f - min(bTI * 0.55f, 0.42f);
                     }
-                    float3 specVal = evalBaseSpec(wi, wo);
-                    float3 diffVal = max(baseVal.rgb - specVal, 0.0f.xxx);
-                    baseVal = float4(diffVal * frontDiffScale + specVal, baseVal.a);
+                    diffVal *= frontDiffScale;
                 }
+                float4 baseVal = float4(diffVal + specVal, Average(specVal));
 
                 float alphaSheen = max(0.001f, sRough * sRough);
                 float maxSheen = max(effSheenCol.r, max(effSheenCol.g, effSheenCol.b));
@@ -1370,7 +1376,6 @@ struct DarnerFalcorBSDF
             }
             return float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
-        float4 v = evalBase(wi, wo);
         if (abs(anisoEff) <= 0.01f && g_DarnerNeeIsDirectLight && g_DarnerNeeTrueRadius > g_DarnerNeeProxyRadius + 0.02f && base.pSpecularReflection > 0.0f && wo.z > kMinCosTheta)
         {
             // BUG-30: Energy-conserving Karis area-light specular (`d45b2b89:@003578..@0035d4`):
@@ -1383,12 +1388,13 @@ struct DarnerFalcorBSDF
             float aWide = saturate(a + (g_DarnerNeeTrueRadius - g_DarnerNeeProxyRadius) * inv2Dist);
             SpecularReflectionMicrofacet wideSpec = base.specularReflection;
             wideSpec.alpha = aWide;
-            float3 specNarrow = (1.0f - base.specTrans) * base.specularReflection.eval(wi, wo);
-            float3 diffVal = v.rgb - specNarrow;
-            float3 specWide = (1.0f - base.specTrans) * wideSpec.eval(wi, wo);
+            float3 diffVal = (base.pDiffuseReflection > 0.0f)
+                ? ((1.0f - base.specTrans) * (1.0f - base.diffTrans) * base.diffuseReflection.eval(wi, wo))
+                : float3(0.0f, 0.0f, 0.0f);
+            float3 specWide = (1.0f - base.specTrans) * wideSpec.eval(wi, wo) * glintRatio;
             return float4(diffVal + specWide, Average(specWide));
         }
-        return v;
+        return evalBase(wi, wo, glintRatio);
     }
 
     float2 darnerSheenLobeProbs()

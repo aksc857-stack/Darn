@@ -384,30 +384,49 @@ inline bool RagePointInSealedMloCanopy(float3 posW, out bool outHitCeil)
     uint ceilSteps = isLightPreset ? 4u : 6u;
     uint floorSteps = isLightPreset ? 2u : 3u;
 #endif
+    bool hitX = false;
     [loop]
-    for (uint di = 0u; di < 5u; ++di)
+    for (uint di = 0u; di < 10u; ++di)
     {
         float3 d;
-        bool allowPortal;
+        float tMax = 32.0f;
+        bool allowPortal = true;
+        uint steps = ceilSteps;
         if (di == 0u)
         {
             d = float3(0.0f, 0.0f, 1.0f);
             allowPortal = false;
         }
-        else
+        else if (di <= 4u)
         {
             float ang = float(di - 1u) * 1.57079633f + 0.78539816f;
             d = float3(0.45f * cos(ang), 0.45f * sin(ang), 0.89302855f);
-            allowPortal = true;
         }
-        bool hit = RageRayHitsMloShellEx(posW, d, 32.0f, allowPortal, ceilSteps);
+        else if (di == 5u)
+        {
+            d = float3(0.0f, 0.0f, -1.0f);
+            tMax = 8.0f;
+            allowPortal = false;
+            steps = floorSteps;
+        }
+        else
+        {
+            tMax = 8.0f;
+            steps = 2u;
+            if (di == 6u)      d = float3(1.0f, 0.0f, 0.0f);
+            else if (di == 7u) d = float3(-1.0f, 0.0f, 0.0f);
+            else if (di == 8u) d = float3(0.0f, 1.0f, 0.0f);
+            else               d = float3(0.0f, -1.0f, 0.0f);
+        }
+
+        bool hit = RageRayHitsMloShellEx(posW, d, tMax, allowPortal, steps);
         if (di == 0u)
         {
             if (!hit)
                 return false;
             outHitCeil = true;
         }
-        else
+        else if (di <= 4u)
         {
             if (hit)
             {
@@ -415,25 +434,42 @@ inline bool RagePointInSealedMloCanopy(float3 posW, out bool outHitCeil)
                 if (hits >= 3u)
                     return true;
             }
-            if (hits + (4u - di) < 3u)
-                break;
+            if (di == 4u || (hits + (4u - di) < 3u))
+            {
+                // BUG-43: Adjacent indoor rooms (`ch1-sarc0001` kitchen) can have 2-3 off-screen walls
+                // frustum-culled while BOTH the MLO ceiling (`+Z`) AND either the MLO floor (`-Z`) OR
+                // >= 2 horizontal cardinal walls/portals within 8 m remain resident.
+                if (!outHitCeil || hits < 1u)
+                    return false;
+                di = 4u;
+            }
+        }
+        else if (di == 5u)
+        {
+            if (hit)
+                return true;
+        }
+        else if (di == 6u)
+        {
+            if (hit)
+            {
+                hitX = true;
+                di = 7u;
+            }
+        }
+        else if (di == 7u)
+        {
+            if (!hit)
+                return false;
+            hitX = true;
+        }
+        else
+        {
+            if (hit)
+                return true;
         }
     }
-    if (hits >= 3u)
-        return true;
-    // BUG-43: Adjacent indoor rooms (`ch1-sarc0001` kitchen) can have 2-3 off-screen walls frustum-culled
-    // while BOTH the MLO ceiling (`+Z`, `outHitCeil == true`) AND either the MLO floor (`-Z`) OR
-    // >= 2 horizontal cardinal walls/portals within 8 m remain resident (handling `roomId == 0` floors!).
-    if (!outHitCeil || hits < 1u)
-        return false;
-    if (RageRayHitsMloShell(posW, float3(0.0f, 0.0f, -1.0f), 8.0f, floorSteps))
-        return true;
-    // Lightweight short-circuiting +/-X and +/-Y wall/portal fallback (`2` steps max) so rooms stay
-    // sealed regardless of which rear wall is frustum-culled (zero Reference TDR / PSO bloat!).
-    bool hitX = RageRayHitsMloShellEx(posW, float3(1.0f, 0.0f, 0.0f), 8.0f, true, 2u)
-             || RageRayHitsMloShellEx(posW, float3(-1.0f, 0.0f, 0.0f), 8.0f, true, 2u);
-    return hitX && (RageRayHitsMloShellEx(posW, float3(0.0f, 1.0f, 0.0f), 8.0f, true, 2u)
-                 || RageRayHitsMloShellEx(posW, float3(0.0f, -1.0f, 0.0f), 8.0f, true, 2u));
+    return false;
 }
 
 inline bool RagePointInSealedMloCanopy(float3 posW)
@@ -2163,31 +2199,7 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
             }
         }
         if (rq.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
-        {
-            // Exact retail `f22a76fc` + `b48d48f8`: a sealed MLO room distant ray (`isSun`: BOTH
-            // Direct Sun AND Sky NEE!) that escapes `SceneBVH` WITHOUT exiting outdoors through a
-            // real exterior `0x1000` portal is occluded; rays that exit outdoors still test
-            // `FarSceneBVH` (`t56`, `TMin >= 100 m`) so distant hills/buildings/islands block horizon sky!
-            if (isSun)
-            {
-                if (g_DarnerPathInMloRoom
-                    && !RagePortalExitsExterior(curRay.Origin, curRay.Direction, lastPortalT))
-                    return false;
-                // BUG-52: Outdoors (`!g_DarnerPathInMloRoom`), trace alpha-tested `FarSceneBVH` `0x20`
-                // far trees from `4.0 m` on primary Direct Sun (`pathVertexIndex == 1 && !isSkyNee`),
-                // while using fast hardware `FORCE_OPAQUE` `0xFAu` on secondary bounces & Sky NEE!
-                bool isPrimaryDirectSun = (pathVertexIndex == 1 && !isSkyNee);
-                if (!g_DarnerPathInMloRoom && isPrimaryDirectSun
-                    && RageFarTlasOccludesFarTrees(curRay.Origin, curRay.Direction, 4.0f, 10000.0f))
-                    return false;
-                if (RageFarTlasOccludesRay(curRay.Origin, curRay.Direction, isSkyNee ? 100.0f : 120.0f, 10000.0f, isPrimaryDirectSun ? 0xDAu : 0xFAu))
-                    return false;
-            }
-            if (!unshadowedArchOnly && pathVertexIndex == 1 && !isSkyNee && !isHairReceiver && !isFoliageReceiver && !isSkinReceiver
-                && !RageTraceScreenSpaceContact(curRay.Origin, curRay.Direction, curRay.TMax, isSun, pixelPos))
-                return false;
-            return true;
-        }
+            break;
         if (maxAttempts <= 1u)
             return false;
 
@@ -2358,15 +2370,27 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
         }
         return false;
     }
+    // Single unified miss tail (reached both on BVH miss `break` and after `maxAttempts` skipped hits):
+    // Exact retail `f22a76fc` + `b48d48f8`: a sealed MLO room distant ray (`isSun`: BOTH Direct Sun
+    // AND Sky NEE!) that escapes `SceneBVH` WITHOUT exiting outdoors through a real exterior `0x1000`
+    // portal is occluded; rays that exit outdoors still test `FarSceneBVH` (`t56`, `TMin >= 100 m`)
+    // so distant hills/buildings/islands block horizon sky!
     if (isSun)
     {
         if (g_DarnerPathInMloRoom
             && !RagePortalExitsExterior(curRay.Origin, curRay.Direction, lastPortalT))
             return false;
-        if (RageFarTlasOccludesRay(curRay.Origin, curRay.Direction, isSkyNee ? 100.0f : 120.0f, 10000.0f))
+        // BUG-52: Outdoors (`!g_DarnerPathInMloRoom`), trace alpha-tested `FarSceneBVH` `0x20`
+        // far trees from `4.0 m` on primary Direct Sun (`pathVertexIndex == 1 && !isSkyNee`),
+        // while using fast hardware `FORCE_OPAQUE` `0xFAu` on secondary bounces & Sky NEE!
+        bool isPrimaryDirectSun = (pathVertexIndex == 1 && !isSkyNee);
+        if (!g_DarnerPathInMloRoom && isPrimaryDirectSun
+            && RageFarTlasOccludesFarTrees(curRay.Origin, curRay.Direction, 4.0f, 10000.0f))
+            return false;
+        if (RageFarTlasOccludesRay(curRay.Origin, curRay.Direction, isSkyNee ? 100.0f : 120.0f, 10000.0f, isPrimaryDirectSun ? 0xDAu : 0xFAu))
             return false;
     }
-    if (pathVertexIndex == 1 && !isSkyNee && !isHairReceiver && !isFoliageReceiver && !isSkinReceiver
+    if (!unshadowedArchOnly && pathVertexIndex == 1 && !isSkyNee && !isHairReceiver && !isFoliageReceiver && !isSkinReceiver
         && !RageTraceScreenSpaceContact(curRay.Origin, curRay.Direction, curRay.TMax, isSun, pixelPos))
         return false;
     return true;
