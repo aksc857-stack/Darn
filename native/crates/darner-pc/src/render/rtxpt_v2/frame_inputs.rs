@@ -300,6 +300,10 @@ pub struct FrameSnapshot {
     pub retro_normal_tilt: f32,
     pub has_prism_diff_2c0: bool,
     pub has_prism_diff_300: bool,
+    /// BUG-62: Live `*scene + 0x15C0` (entry 174: `+0x1C/+0x20/+0x34`) & `*scene + 0x2C0[+0x1FA]`
+    /// skin wetness tuning (`2c062bc42807dc97` `TL_PS_PBR_MATERIAL_SKIN_WETNESS`).
+    pub skin_wet_params: [f32; 4], // [minWetRough, wetRoughScale, wetIntensity, wetThreshOff]
+    pub has_skin_wet_15c0: bool,
 }
 
 static SNAPSHOT: OnceLock<Mutex<Arc<FrameSnapshot>>> = OnceLock::new();
@@ -1391,6 +1395,47 @@ pub(crate) fn note_glint_and_prism_2c0(
             ];
             s.has_prism_diff_2c0 = true;
         }
+    });
+}
+
+/// BUG-62: Captures live `*scene + 0x2C0[+0x1FA]` half-float skin wetness threshold offset (`2c062bc4`).
+pub(crate) fn note_skin_wet_thresh_2c0(wet_thresh_off: f32) {
+    if super::freeze::is_frozen() || !wet_thresh_off.is_finite() || !(-0.45..=0.45).contains(&wet_thresh_off) {
+        return;
+    }
+    with_state_mut(|s| {
+        s.skin_wet_params[3] = wet_thresh_off;
+    });
+}
+
+/// BUG-62: Captures live `*scene + 0x15C0` (entry 174: `+0x1C` minWetRough, `+0x20` wetRoughScale, `+0x34` wetIntensity).
+pub(crate) fn note_skin_wet_15c0(min_wet_rough: f32, wet_rough_scale: f32, wet_intensity: f32) {
+    if super::freeze::is_frozen() {
+        return;
+    }
+    if !min_wet_rough.is_finite()
+        || !wet_rough_scale.is_finite()
+        || !wet_intensity.is_finite()
+        || !(0.0..=1.0).contains(&min_wet_rough)
+        || !(0.0..=16.0).contains(&wet_rough_scale)
+        || !(0.0..=16.0).contains(&wet_intensity)
+    {
+        return;
+    }
+    static ONCE_SW15C0: std::sync::Once = std::sync::Once::new();
+    ONCE_SW15C0.call_once(|| {
+        tracing::info!(
+            min_wet_rough,
+            wet_rough_scale,
+            wet_intensity,
+            "RTXPT v2 captured live *scene+0x15C0 skin wetness CBV (entry 174)"
+        );
+    });
+    with_state_mut(|s| {
+        s.skin_wet_params[0] = min_wet_rough;
+        s.skin_wet_params[1] = wet_rough_scale;
+        s.skin_wet_params[2] = wet_intensity;
+        s.has_skin_wet_15c0 = true;
     });
 }
 

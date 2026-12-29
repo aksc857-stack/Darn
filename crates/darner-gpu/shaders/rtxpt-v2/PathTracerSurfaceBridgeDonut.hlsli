@@ -67,8 +67,11 @@ PathTracer::Surface Bridge::loadSurface(
     const bool enableMatAudit = (flags & 32u) != 0u;
     const bool hasGlassLayer = (flags & 128u) != 0u;
     const bool hasGlassTrans = (flags & 256u) != 0u;
-    // Always reset Vertex-1 BentCones diffuse micro-visibility, Glints & Sun WRS cache on every hit.
+    // Always reset Vertex-1 BentCones diffuse micro-visibility, vertex index, hair indirect state, Glints & Sun WRS cache.
     g_DarnerV1BentConeDiffVis = 1.0f;
+    g_DarnerCurVertexIndex = (uint)pathVertexIndex;
+    g_DarnerCurHairSsVis = 1.0f;
+    g_DarnerCurHairWetCoat = 0.0f;
     g_DarnerCachedSunBlock = 0u;
 #if !RTXPT_SHARC_TRAIN && !defined(DARNER_RTXDI_PASS) && !defined(NON_PATH_TRACING_PASS)
     g_DarnerGlintActive = false;
@@ -400,10 +403,13 @@ PathTracer::Surface Bridge::loadSurface(
                 t_RageWetness[pixelPos]);
             if (mat.darnerMatClass == DARNER_BSDF_CLASS_HAIR)
             {
-                // Exact retail `a944b2f7:@000CB0..@000FD0`: combine `hairAO` with 16-tap screen-space
-                // depth groove visibility (`ssHairVis`) so `sqrt(darnerAux) == sqrt(hairAO * ssHairVis)`
-                // carves GTA VI's 5.67x vertical strand ridge-vs-groove contrast into `evalHairIndirect`!
-                mat.darnerAux = saturate(mat.darnerAux * RageEvalSsHairVis(pixelPos));
+                // BUG-68 + BUG-62 (exact retail `a944b2f7:@000CB0..@000FD0` & `8be3f98f`):
+                // Keep RAW `hairAO` in `mat.darnerAux` for `evalHairDirect4Lut` (`scatterDensity`),
+                // while passing 16-tap `ssHairVis` & `GBuffer5` `wetCoat` into `evalHairIndirect`!
+                g_DarnerCurHairSsVis = RageEvalSsHairVis(pixelPos);
+                float4 hw5 = t_RageWetness[pixelPos];
+                bool hasHw = any(hw5.rgb > 1e-4f) || (hw5.a > 1e-4f && hw5.a < 0.998f);
+                g_DarnerCurHairWetCoat = hasHw ? saturate((1.0f - saturate(hw5.a)) * (255.0f / 128.5f)) : 0.0f;
             }
             usedGBuffer = true;
             // Snap handling between LOD0 raster G-buffer (`gbufDist`) and `SceneBVH` (`hitT`):

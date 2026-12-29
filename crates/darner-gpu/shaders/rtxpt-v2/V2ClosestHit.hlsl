@@ -39,6 +39,13 @@ struct DarnerPolymorphicLight
     static PolymorphicLightSample CalcSample(const PolymorphicLightInfoFull info, const float2 uv, const float3 surfacePos)
     {
         PolymorphicLightSample pls = PolymorphicLight::CalcSample(info, uv, surfacePos);
+        // BUG-70a: Branch 2 of the primary-vertex clearcoat split skips Vertex-1 NEE (already evaluated
+        // in Branch 1) so total direct lighting stays 100% unbiased with zero double-counting!
+        if (g_DarnerV1CoatSplitMode == 2u && g_DarnerCurVertexIndex == 1u)
+        {
+            pls.Radiance = float3(0.0f, 0.0f, 0.0f);
+            return pls;
+        }
         PolymorphicLightType lt = PolymorphicLight::DecodeType(info);
         // Analytic GTA VI `kind == 3` Rect lights (`kTriangle` with `IesProfileIndex != 0`) are NOT
         // emissive meshes in `SceneBVH`: disable BSDF-vs-NEE MIS so close-range/glossy rect lights
@@ -53,12 +60,16 @@ struct DarnerPolymorphicLight
         {
             g_DarnerVisLightClipIdx = 0u;
             RageSetHairNeeParams(true, 1.0f, 0u, 600.0f);
-            // BUG-13: Retail GTA VI (`75aa1158:0034cc..003bc4` / `a6478bc7:00473c..004c38`) scales
-            // secondary-bounce (`pathVertexIndex >= 2`) Direct Sun by `s48[+0x710] * (s61[+0xB4]/s61[+0x54]) * 0.81`
-            // while keeping primary Direct Sun (`V2RayGen`) at 1.00x!
-            float rtSunScale = g_Const.ptConsts.camera._padding1;
-            if (!(rtSunScale > 0.01f && rtSunScale <= 4.0f))
-                rtSunScale = 1.0f;
+            // BUG-13 + BUG-67b: Retail GTA VI (`75aa1158:0034cc..003bc4` / `a6478bc7:00473c..004c38`) scales
+            // ONLY secondary-bounce (`g_DarnerCurVertexIndex >= 2`) Direct Sun by `0.81x` while keeping
+            // primary Vertex-1 Direct Sun (`g_DarnerCurVertexIndex == 1`) at exact retail `1.00x`!
+            float rtSunScale = 1.0f;
+            if (g_DarnerCurVertexIndex >= 2u)
+            {
+                float s = g_Const.ptConsts.camera._padding1;
+                if (s > 0.01f && s <= 4.0f)
+                    rtSunScale = s;
+            }
             pls.Radiance *= RageEvalCloudShadowCached(surfacePos) * rtSunScale;
             if (g_DarnerPathInMloRoom && any(pls.Radiance > 0.0f) && dist2 > 1e-6f
                 && RageIsInteriorSunBlockedCached(surfacePos, toLight * rsqrt(dist2)))
@@ -145,4 +156,34 @@ struct DarnerPolymorphicLight
 #define PolymorphicLight DarnerPolymorphicLight
 #include "V2SharcWorldAnchor.hlsli"
 
+#if PATH_TRACER_MODE==PT_DENOISING_LAYERS_FILL && !RTXPT_SHARC_TRAIN
+#if PT_USE_RESTIR_GI
+#include "Bindings/ReSTIRBindings.hlsli"
+#endif
+#include "PathTracer/PathTracer.hlsli"
+#include "PathTracer/PathTracerHandleHit.hlsli"
+
+[shader("closesthit")]
+void CLOSESTHIT_ENTRY(inout PathPayload payload : SV_RayPayload, in BuiltInTriangleIntersectionAttributes attrib)
+{
+    PathState path = PathPayload::unpack(payload);
+    // BUG-70a: Read the 2-bit clearcoat split mode from unused byte 3 (`bits 24..31`) of
+    // `path.packedCounters` STRICTLY at Vertex 1 (`getVertexIndex() == 0` before `UpdatePathTravelled`),
+    // then clear it so all Bounce 2+ rays run standard path tracing normally!
+    uint coatSplit = (path.packedCounters >> 24u) & 3u;
+    g_DarnerV1CoatSplitMode = (path.getVertexIndex() == 0u) ? coatSplit : 0u;
+    path.packedCounters &= 0x00FFFFFFu;
+    PathTracer::HandleHit(path, WorldRayOrigin(), WorldRayDirection(), RayTCurrent(), attrib.barycentrics, Bridge::GetWorkingContext());
+    g_DarnerV1CoatSplitMode = 0u;
+    payload = PathPayload::pack(path);
+}
+
+[shader("anyhit")]
+void ANYHIT_ENTRY(inout PathPayload payload : SV_RayPayload, in BuiltInTriangleIntersectionAttributes attrib)
+{
+    if (!Bridge::AlphaTest(InstanceID(), InstanceIndex(), GeometryIndex(), PrimitiveIndex(), attrib.barycentrics))
+        IgnoreHit();
+}
+#else
 #include "PathTracerMaterialSpecializations.hlsl"
+#endif

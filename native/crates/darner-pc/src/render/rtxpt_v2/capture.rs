@@ -938,11 +938,22 @@ unsafe fn handle_stage3_opaque(rec: &mut Recorder) -> InterceptAction {
             let ir = f32::from_le_bytes(bc_buf[0x144..0x148].try_into().unwrap());
             let diff_cone = f32::from_le_bytes(bc_buf[0x150..0x154].try_into().unwrap());
             let diff_fres = f32::from_le_bytes(bc_buf[0x154..0x158].try_into().unwrap());
+            let wet_off_f16 = u16::from_le_bytes(bc_buf[0x1FA..0x1FC].try_into().unwrap());
             let bc_str = f32::from_le_bytes(bc_buf[0x228..0x22C].try_into().unwrap());
             frame_inputs::note_mat_tuning_cbv(rr, ri, ir);
             frame_inputs::note_cloth_tuning_cbv(cloth_rough, cloth_desat);
             frame_inputs::note_glint_and_prism_2c0(glint_scale, prism_r, prism_i, diff_cone, diff_fres);
+            frame_inputs::note_skin_wet_thresh_2c0(super::rage_decode::f16_to_f32(wet_off_f16));
             frame_inputs::note_bent_cone_spec_strength(bc_str);
+        }
+        // BUG-62 (exact retail `2c062bc4` `TL_PS_PBR_MATERIAL_SKIN_WETNESS`):
+        // Capture live `*scene + 0x15C0` (entry 174): `+0x1C` minWetRough, `+0x20` wetRoughScale, `+0x34` wetIntensity.
+        let mut sw_buf = [0u8; 0x38];
+        if read_cbv_bytes(rec, Pipe::Graphics, 0, 174, &mut sw_buf) {
+            let min_wet_rough = f32::from_le_bytes(sw_buf[0x1C..0x20].try_into().unwrap());
+            let wet_rough_scale = f32::from_le_bytes(sw_buf[0x20..0x24].try_into().unwrap());
+            let wet_intensity = f32::from_le_bytes(sw_buf[0x34..0x38].try_into().unwrap());
+            frame_inputs::note_skin_wet_15c0(min_wet_rough, wet_rough_scale, wet_intensity);
         }
         let mut cb300_buf = [0u8; 0x694];
         if read_cbv_bytes(rec, Pipe::Graphics, 0, 24, &mut cb300_buf) {
@@ -1341,8 +1352,10 @@ pub(crate) unsafe fn on_dispatch(rec: &mut Recorder, list: &ID3D12GraphicsComman
     ) {
         // SAFETY: caller's contract.
         unsafe {
-            let et = read_buf_slice(rec, pipe, 0, 36).filter(|b| b.size >= 48);
-            let tr = read_buf_slice(rec, pipe, 0, 29).filter(|b| b.size >= 8);
+            let et = read_buf_slice(rec, pipe, 0, 36)
+                .filter(|b| b.size >= 48 && b.size.is_multiple_of(48));
+            let tr = read_buf_slice(rec, pipe, 0, 29)
+                .filter(|b| b.size >= 8 && b.size.is_multiple_of(8));
             let mut snapped = false;
             if let Some(ref e) = et {
                 snapped |= frame_inputs::snapshot_entity_tint(&v2list, e);
@@ -1368,11 +1381,16 @@ pub(crate) unsafe fn on_dispatch(rec: &mut Recorder, list: &ID3D12GraphicsComman
     }
 
     // 3c. Stage-2 unified GPU material tables (`*scene +0x0A20/+0x0560/+0x0A00/+0x0900/+0x05A0/+0x0580/+0x04C0`)
+    // BUG-65/66/39 (retail `230256e20bfd61ab` & `58a085bb`): On Stage-2 resolve shaders, `*scene`
+    // entry 36 (`+0x0480`) is 116B `t_RageRouting` (`1,900,544` B), NOT `t_EntityTintTable`!
+    // Real 48B `t_EntityTintTable` is entry 83 (`+0x0A60`) and 8B `t_TintRowTable` is entry 68 (`+0x0880`)!
     if (super::decomm_bits_for(hash) & super::DECOMM_COMPUTE_STAGE2_MAT) != 0 {
         // SAFETY: caller's contract.
         unsafe {
-            let et = read_buf_slice(rec, pipe, 0, 36).filter(|b| b.size >= 48);
-            let tr = read_buf_slice(rec, pipe, 0, 29).filter(|b| b.size >= 8);
+            let et = read_buf_slice(rec, pipe, 0, 83)
+                .filter(|b| b.size >= 48 && b.size.is_multiple_of(48));
+            let tr = read_buf_slice(rec, pipe, 0, 68)
+                .filter(|b| b.size >= 8 && b.size.is_multiple_of(8));
             let mut worked = false;
             if let Some(ref e) = et {
                 worked |= frame_inputs::snapshot_entity_tint(&v2list, e);

@@ -114,7 +114,7 @@ inline void DarnerSharcUpdateMiss(
         path.hasFlag(PathFlags::denoisingLayerOnBranch) \
         || (((path.flagsAndVertexIndex & kVertexIndexBitMask) == 2u) \
             && !path.hasFlag(PathFlags::denoisingLayerBaseScatterDiff) \
-            && (g_Const.ptConsts.sharc.TerminateThreshold > 3.0f)))
+            && (g_Const.ptConsts.sharc.TerminateThreshold >= 2.5f)))
 #define SharcUpdateHit          DarnerSharcUpdateHit
 #define SharcUpdateMiss         DarnerSharcUpdateMiss
 

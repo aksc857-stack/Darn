@@ -686,22 +686,27 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
 
         if (wetCoat > 0.004f)
         {
+            float4 swP = t_CloudShadowParams[503];
+            float skinWetDenom = max((128.5f / 255.0f) - swP.w, 0.05f);
+            float skinWetCoat = saturate(swP.z * rawWetVal / skinWetDenom);
             // BUG-62 (exact retail `TL_PS_PBR_MATERIAL_SKIN_WETNESS` `2c062bc42807dc97`):
             // Apply air->water IOR 1.33 substrate `F0` transform, blend `N_wet = normalize(lerp(n, nWet, rawWetVal))`
             // into `nHeadOut` (keeping `N_base` intact unless `Extra3.r` bit 6 is set!), and evaluate the
-            // dedicated glossy `F0 = 0.02`, `rWet = lerp(rawRough, 0.05, wetCoat^2)` water/oil/sweat coat lobe
-            // (`DARNER_BSDF_CLASS_WETCOAT`) with `(1 - F_coat * wetCoat)` attenuation while `V2SkinSss` still
+            // dedicated glossy `F0 = 0.02`, `rWet = lerp(rawRough, cb_15C0[+0x1C], saturate((cb_15C0[+0x20]*wetCoat)^2))`
+            // water/oil/sweat coat lobe (`DARNER_BSDF_CLASS_WETCOAT`) with `(1 - F_coat * wetCoat)` attenuation
+            // driven by live `*scene+0x15C0` (entry 174) & `*scene+0x2C0[+0x1FA]` while `V2SkinSss` still
             // runs full Christensen-Burley SSS on `matId == 29`!
             float3 sqF0 = sqrt(max(effF0, 0.0f.xxx));
             float3 rUnder = saturate((2.33f * sqF0 - 0.33f) / max(2.33f - 0.33f * sqF0, 1e-4f));
-            effF0 = lerp(effF0, rUnder * rUnder, wetCoat);
+            effF0 = lerp(effF0, rUnder * rUnder, skinWetCoat);
             float3 skinNWet = normalize(lerp(n, nWet, rawWetVal));
             if ((e3r & 64u) != 0u)
                 n = skinNWet;
             nHeadOut = skinNWet;
-            float rWetSkin = clamp(lerp(rawRough, 0.05f, saturate(wetCoat * wetCoat)), 0.032f, 1.0f);
+            float wetRoughT = saturate((swP.y * skinWetCoat) * (swP.y * skinWetCoat));
+            float rWetSkin = clamp(lerp(rawRough, swP.x, wetRoughT), 0.032f, 1.0f);
             m.darnerMatClass = DARNER_BSDF_CLASS_WETCOAT;
-            m.darnerAux = wetCoat;
+            m.darnerAux = skinWetCoat;
             m.darnerParam6 = rWetSkin;
         }
         else
@@ -1003,9 +1008,12 @@ inline float3 RageEvalStudioPedGrad3(uint off, float t, out float alphaOut)
 }
 
 // Exact GTA VI `PS_StudioPedTextured_Eight` (`1144bd85b1f78e34.pixel.asm`) 8-layer clothing/skin decoder.
+// `attr0.xy` (`uv0`): layer mask (`studioOff + 0`) & wear base mask (`studioOff + 8`).
+// `attr0.zw` (`uv1`): layer texture (`L + 1936`), `rowU/rowV` (`L + 528/656`), `dRowU/dRowV` (`L + 784/912`).
 inline bool RageEvaluateStudioPedMaterial(
     uint studioOff,
     float2 uv0,
+    float2 uv1,
     float mipLevel,
     uint heapLim,
     bool wantDetail,
@@ -1034,15 +1042,15 @@ inline bool RageEvaluateStudioPedMaterial(
     float3 rowU = asfloat(t_StudioPedMat.Load3(L + 528u));
     float3 rowV = asfloat(t_StudioPedMat.Load3(L + 656u));
     float2 uvLayer = (all(isfinite(rowU)) && all(isfinite(rowV)) && (dot(rowU.xy, rowU.xy) > 1e-6f || dot(rowV.xy, rowV.xy) > 1e-6f))
-        ? float2(dot(rowU.xy, uv0) + rowU.z, dot(rowV.xy, uv0) + rowV.z)
-        : uv0;
+        ? float2(dot(rowU.xy, uv1) + rowU.z, dot(rowV.xy, uv1) + rowV.z)
+        : uv1;
 
     uint layerTexSrv = t_StudioPedMat.Load(L + 1936u) & 0x07FFFFFFu;
     float4 layerTex = float4(0.65f, 0.5f, 1.0f, 1.0f);
     if (layerTexSrv >= 36u && layerTexSrv < heapLim)
     {
         Texture2D<float4> lTex = ResourceDescriptorHeap[NonUniformResourceIndex(layerTexSrv)];
-        float4 s = lTex.SampleLevel(s_MaterialSampler, uvLayer, mipLevel);
+        float4 s = lTex.SampleLevel(s_MaterialSampler, uv1, mipLevel);
         if (all(isfinite(s)))
             layerTex = s;
     }
@@ -1055,9 +1063,16 @@ inline bool RageEvaluateStudioPedMaterial(
         albedoScale = 1.0f;
     float3 albedo = albedoScale * lerp(t.xxx, gradRGB, gradA);
 
-    uint detailDisable = wantDetail ? (t_StudioPedMat.Load(studioOff + 0xE10u) & 1u) : 1u;
+    // BUG-69 (exact retail `1144bd85b1f78e34` `PS_StudioPedTextured_Eight` @ `0x1360..0x2bb4`):
+    // `t_StudioPedMat[studioOff + 0xE10] & 1` is NOT `detailDisable`!
+    //   - bit 0 == 0: 4-detail-mask mode (4 separate textures at `L + 2064 + k*4` with per-detail 2x3 affine UVs on `uv1`!)
+    //   - bit 0 == 1: Graphic Print / Overlay Pattern Mode (e.g. Lucia's yellow Hawaiian palm-leaf shirt!).
+    bool isPrintOverlay = (t_StudioPedMat.Load(studioOff + 0xE10u) & 1u) != 0u;
     float detailMasks[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    if (detailDisable == 0u)
+    float4 printTex = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float printMask = 0.0f;
+    bool printUseGrads = false;
+    if (wantDetail && !isPrintOverlay)
     {
         [unroll]
         for (uint k = 0u; k < 4u; ++k)
@@ -1066,8 +1081,14 @@ inline bool RageEvaluateStudioPedMaterial(
             float strength = asfloat(t_StudioPedMat.Load(L + 924u + k * 256u));
             if (dSrv >= 36u && dSrv < heapLim && isfinite(strength) && strength > 1e-4f)
             {
+                float3 dRowU = asfloat(t_StudioPedMat.Load3(L + 784u + k * 256u));
+                float3 dRowV = asfloat(t_StudioPedMat.Load3(L + 912u + k * 256u));
+                float2 uvDetK = (all(isfinite(dRowU)) && all(isfinite(dRowV))
+                    && (dot(dRowU.xy, dRowU.xy) > 1e-6f || dot(dRowV.xy, dRowV.xy) > 1e-6f))
+                    ? float2(dot(dRowU.xy, uv1) + dRowU.z, dot(dRowV.xy, uv1) + dRowV.z)
+                    : uv1;
                 Texture2D<float4> dTex = ResourceDescriptorHeap[NonUniformResourceIndex(dSrv)];
-                float m = saturate(dTex.SampleLevel(s_MaterialSampler, uv0, mipLevel).r);
+                float m = saturate(dTex.SampleLevel(s_MaterialSampler, uvDetK, mipLevel).r);
                 uint invBit = (t_StudioPedMat.Load(L + 796u + k * 256u) >> 2u) & 1u;
                 m = (invBit != 0u) ? (1.0f - m) : m;
                 float wm = saturate(m * strength);
@@ -1078,6 +1099,50 @@ inline bool RageEvaluateStudioPedMaterial(
                 if (!isfinite(multK) || multK <= 0.0f || multK > 8.0f)
                     multK = 1.0f;
                 albedo = lerp(albedo, multK * dGradRGB, wm * dGradA);
+            }
+        }
+    }
+    else if (wantDetail && isPrintOverlay)
+    {
+        uint pSrv = t_StudioPedMat.Load(L + 2064u) & 0x07FFFFFFu;
+        float strength0 = asfloat(t_StudioPedMat.Load(L + 924u));
+        if (pSrv >= 36u && pSrv < heapLim && isfinite(strength0) && strength0 > 1e-4f)
+        {
+            float3 dRowU = asfloat(t_StudioPedMat.Load3(L + 784u));
+            float3 dRowV = asfloat(t_StudioPedMat.Load3(L + 912u));
+            float2 uvDet0 = (all(isfinite(dRowU)) && all(isfinite(dRowV))
+                && (dot(dRowU.xy, dRowU.xy) > 1e-6f || dot(dRowV.xy, dRowV.xy) > 1e-6f))
+                ? float2(dot(dRowU.xy, uv1) + dRowU.z, dot(dRowV.xy, uv1) + dRowV.z)
+                : uv1;
+            Texture2D<float4> pTexObj = ResourceDescriptorHeap[NonUniformResourceIndex(pSrv)];
+            float4 ps = pTexObj.SampleLevel(s_MaterialSampler, uvDet0, mipLevel);
+            if (all(isfinite(ps)))
+            {
+                printTex = saturate(ps);
+                printMask = saturate(strength0 * printTex.a);
+                uint3 g0 = t_StudioPedMat.Load3(L + 2576u);
+                printUseGrads = ((g0.y >> 24u) != 0u);
+                float3 printCol;
+                if (printUseGrads)
+                {
+                    float ov = (t < 0.5f)
+                        ? (2.0f * t * printTex.g)
+                        : (1.0f - 2.0f * (1.0f - t) * (1.0f - printTex.g));
+                    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+                    float3 c0 = RageEvalStudioPedGrad3(L + 2576u, ov, a0);
+                    float3 c1 = RageEvalStudioPedGrad3(L + 2704u, ov, a1);
+                    float3 c2 = RageEvalStudioPedGrad3(L + 2832u, ov, a2);
+                    printCol = lerp(printTex.rgb, c0, a0);
+                    printCol = lerp(printCol, c1, saturate(a1 * printTex.r));
+                    printCol = lerp(printCol, c2, saturate(a2 * printTex.b));
+                }
+                else
+                {
+                    printCol = (t < 0.5f)
+                        ? (2.0f * t * printTex.rgb)
+                        : (1.0f - 2.0f * (1.0f - t) * (1.0f - printTex.rgb));
+                }
+                albedo = lerp(albedo, printCol, printMask);
             }
         }
     }
@@ -1096,7 +1161,7 @@ inline bool RageEvaluateStudioPedMaterial(
         float wGradA = 0.0f;
         float3 wGradRGB = RageEvalStudioPedGrad3(L + 2448u, t, wGradA);
         float3 wearAlb = albedoScale * lerp(t.xxx, wGradRGB, wGradA);
-        if (detailDisable == 0u)
+        if (wantDetail && !isPrintOverlay)
         {
             [unroll]
             for (uint k = 0u; k < 4u; ++k)
@@ -1111,6 +1176,30 @@ inline bool RageEvaluateStudioPedMaterial(
                     wearAlb = lerp(wearAlb, multK * wdRGB, detailMasks[k] * wdA);
                 }
             }
+        }
+        else if (wantDetail && isPrintOverlay && printMask > 1e-4f)
+        {
+            float3 wPrintCol;
+            if (printUseGrads)
+            {
+                float ov = (t < 0.5f)
+                    ? (2.0f * t * printTex.g)
+                    : (1.0f - 2.0f * (1.0f - t) * (1.0f - printTex.g));
+                float wa0 = 0.0f, wa1 = 0.0f, wa2 = 0.0f;
+                float3 wc0 = RageEvalStudioPedGrad3(L + 3088u, ov, wa0);
+                float3 wc1 = RageEvalStudioPedGrad3(L + 3216u, ov, wa1);
+                float3 wc2 = RageEvalStudioPedGrad3(L + 3344u, ov, wa2);
+                wPrintCol = lerp(printTex.rgb, wc0, wa0);
+                wPrintCol = lerp(wPrintCol, wc1, saturate(wa1 * printTex.r));
+                wPrintCol = lerp(wPrintCol, wc2, saturate(wa2 * printTex.b));
+            }
+            else
+            {
+                wPrintCol = (t < 0.5f)
+                    ? (2.0f * t * printTex.rgb)
+                    : (1.0f - 2.0f * (1.0f - t) * (1.0f - printTex.rgb));
+            }
+            wearAlb = lerp(wearAlb, wPrintCol, printMask);
         }
         albedo = lerp(albedo, wearAlb, saturate(wearStrength * wearMask));
     }
@@ -1436,11 +1525,14 @@ inline void RageDecodeSecondarySurface(
             }
             if (isVehShader)
                 hasVcol0 = RageLoadVtxColor0Word(vbSlot, vbShift, v0, vcol0Word);
-            if (schemaKind == 2u || (layeredKind >= 1u && layeredKind <= 6u))
+            if (schemaKind == 2u || (layeredKind >= 1u && layeredKind <= 6u) || hasStudioPed)
             {
                 hasUvLayer1 = RageComputeUV1(vbSlot, vbShift, v0, v1, v2, bary, uvLayer1);
-                RageLoadLayerBlendRGBA(vbSlot, vbShift, v0, v1, v2, bary, layerBlendRGBA);
-                layerBlendRG = layerBlendRGBA.rg;
+                if (!hasStudioPed)
+                {
+                    RageLoadLayerBlendRGBA(vbSlot, vbShift, v0, v1, v2, bary, layerBlendRGBA);
+                    layerBlendRG = layerBlendRGBA.rg;
+                }
             }
             if (wantTex && RageComputeUVTri(routeBase, vbSlot, vbShift, v0, v1, v2, bary, uv, uv0, uv1, uv2))
             {
@@ -1471,7 +1563,8 @@ inline void RageDecodeSecondarySurface(
     {
         float3 stAlb;
         float stR, stM;
-        if (RageEvaluateStudioPedMaterial(sidecar.tintSrv, uv, mipLevel, heapLim, wantDetail, stAlb, stR, stM))
+        float2 stUv1 = hasUvLayer1 ? uvLayer1 : uv;
+        if (RageEvaluateStudioPedMaterial(sidecar.tintSrv, uv, stUv1, mipLevel, heapLim, wantDetail, stAlb, stR, stM))
         {
             mat.diffuse = stAlb;
             mat.roughness = stR;
@@ -2113,12 +2206,11 @@ inline void RageDecodeSecondarySurface(
         }
         uint glassR40 = t_RageRouting.Load(routeBase + 64u);
         float glassInt = f16tof32(glassR40 & 0xFFFFu);
-        // BUG-61 + wave2-verify regression fix: `R[+0x40]` bit 16 (`0x10000`) is ALSO set on plain
-        // untextured colored glass props (e.g. purple kitchen cups / blender jars with `glassEmSrv == 0`).
-        // ONLY treat `0x4000` glass as self-emissive when it carries a real emissive texture SRV (`>= 16`)
-        // with non-zero texels; otherwise keep it smooth non-emissive dielectric glass!
+        // BUG-61 + BUG-65: `R[+0x6C]` (`routeBase + 108`) aliases `tintEntIdx` whenever `(word0 & 0x10000) != 0`!
+        // ONLY read `glassEmSrv` when `(word0 & 0x10000u) == 0u` AND it carries a real emissive SRV (`>= 16`)
+        // with non-zero texels; otherwise keep plain/tinted cups & jars as smooth non-emissive dielectric glass!
         bool emittedGlass = false;
-        if (((glassR40 & 0x10000u) != 0u) && isfinite(glassInt) && glassInt > 0.01f)
+        if (((word0 & 0x10000u) == 0u) && ((glassR40 & 0x10000u) != 0u) && isfinite(glassInt) && glassInt > 0.01f)
         {
             uint glassEmSrv = t_RageRouting.Load(routeBase + 108u) & 0x07FFFFFFu;
             if (hasUv && glassEmSrv >= 16u && glassEmSrv < heapLim)
@@ -2253,7 +2345,7 @@ inline void RageDecodeSecondarySurface(
             uint emWord = g_MiniConst.params.w & 0xFFFFu;
             uint emStride = emWord & 0x3FFFu;
             uint emShift = ((emWord >> 14u) & 3u) * 4u;
-            if (emStride >= 20u)
+            if (emStride >= 24u)
             {
                 uint attrBytes = 0u, entTintBytes = 0u, emBytes = 0u;
                 t_RageAttributes.GetDimensions(attrBytes);
@@ -2269,22 +2361,47 @@ inline void RageDecodeSecondarySurface(
                     {
                         uint emSlot = t_EntityTintTable.Load(entOff + 16u) >> 16u;
                         uint emOff = emShift + emSlot * emStride;
-                        if (emSlot > 0u && emOff + 20u <= emBytes)
+                        if (emSlot > 0u && emOff + 24u <= emBytes)
                         {
-                            float instMult = (float)t_EntityEmissive.Load(emOff + 0u) * (1.0f / 255.0f);
-                            if (instMult > 0.01f && instMult < 256.0f)
+                            // BUG-65/66 (exact retail `58a085bb:0025ac..0026dc` `standard_emissive_layer`):
+                            // +0 is IEEE-754 float32 multiplier, +4 is RGBA8 tint scaled by `1/255`,
+                            // and +16/+20 override textures are ONLY valid when `asint(+12) >= 0`!
+                            float instMult = asfloat(t_EntityEmissive.Load(emOff + 0u));
+                            if (isfinite(instMult) && instMult > 1e-3f && instMult < 1e5f)
                             {
-                                // Exact retail `standard_emissive_layer` (`58a085bb:0025ac..0025e8`):
-                                // raw ubyte0/1/2 (0..255, NO /255, NO sRGB->linear!) * instMult -> SI cd/m² -> * pre_exp!
                                 uint cWord = t_EntityEmissive.Load(emOff + 4u);
                                 float3 emTintSi = float3(
                                     (float)(cWord & 255u),
                                     (float)((cWord >> 8u) & 255u),
-                                    (float)((cWord >> 16u) & 255u)) * instMult;
+                                    (float)((cWord >> 16u) & 255u)) * (instMult * (1.0f / 255.0f));
+                                int ovFlag = asint(t_EntityEmissive.Load(emOff + 12u));
+                                if (ovFlag >= 0)
+                                {
+                                    float2 ovUv = float2(
+                                        asfloat(t_EntityEmissive.Load(emOff + 8u)),
+                                        asfloat(t_EntityEmissive.Load(emOff + 12u)));
+                                    if (all(isfinite(ovUv)))
+                                    {
+                                        uint ovSrv0 = t_EntityEmissive.Load(emOff + 16u) & 0x07FFFFFFu;
+                                        uint ovSrv1 = t_EntityEmissive.Load(emOff + 20u) & 0x07FFFFFFu;
+                                        if (ovSrv0 >= 16u && ovSrv0 < heapLim)
+                                        {
+                                            Texture2D<float4> ovT0 = ResourceDescriptorHeap[NonUniformResourceIndex(ovSrv0)];
+                                            float3 s0 = ovT0.SampleLevel(s_MaterialSampler, ovUv, 0.0f).rgb;
+                                            if (all(isfinite(s0)))
+                                                emTintSi *= max(s0, 0.0f.xxx);
+                                        }
+                                        if (ovSrv1 >= 16u && ovSrv1 < heapLim)
+                                        {
+                                            Texture2D<float4> ovT1 = ResourceDescriptorHeap[NonUniformResourceIndex(ovSrv1)];
+                                            float s1 = ovT1.SampleLevel(s_MaterialSampler, ovUv, 0.0f).r;
+                                            if (isfinite(s1))
+                                                emTintSi *= max(s1, 0.0f);
+                                        }
+                                    }
+                                }
                                 float emPreExp = max(g_Const.envMapSceneParams.ColorMultiplier.x * 0.125f, 1e-4f);
-                                uint ovSrv = t_EntityEmissive.Load(emOff + 16u) & 0x07FFFFFFu;
-                                uint useEmSrv = (ovSrv >= 16u && ovSrv < heapLim) ? ovSrv : sidecar.emissiveSrv;
-                                Texture2D<float4> emTex = ResourceDescriptorHeap[NonUniformResourceIndex(useEmSrv)];
+                                Texture2D<float4> emTex = ResourceDescriptorHeap[NonUniformResourceIndex(sidecar.emissiveSrv)];
                                 float3 emS = emTex.SampleLevel(s_MaterialSampler, uv, mipLevel).rgb;
                                 if (all(isfinite(emS)) && any(emS > 1e-4f))
                                 {

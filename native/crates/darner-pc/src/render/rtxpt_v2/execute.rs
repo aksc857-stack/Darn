@@ -478,7 +478,7 @@ fn pack_distant_opaque_cloud_params(
         }
         let range = ll.range.clamp(1.0, 500.0);
         let inv_rmax_sq = 1.0 / (range * range);
-        let col = ll.color_intensity.map(|v| (v * pre_exp).clamp(0.0, 50_000.0));
+        let col = ll.color_intensity.map(|v| (v * pre_exp).clamp(0.0, 1.0e9));
         let lum = col[0] * 0.2126 + col[1] * 0.7152 + col[2] * 0.0722;
         if lum <= 1e-4 {
             continue;
@@ -1418,7 +1418,7 @@ fn build_analytic_lights_into(
                 let hw = rect_hw;
                 let hh = rect_hh;
                 let scale = (w58 / std::f32::consts::PI) * pre_exposure;
-                let rad = pl.color_intensity.map(|v| (v * scale).clamp(0.0, 50_000.0));
+                let rad = pl.color_intensity.map(|v| (v * scale).clamp(0.0, 1.0e9));
                 for (sub, (mut l, mut lx)) in make_rect_as_triangles(pos_rel, pl.tangent_a, pl.dir, hw, hh, rad).into_iter().enumerate() {
                     attach_clip_index(&mut l, &mut lx, clip_idx_plus_one, pl.dir);
                     let a_idx = lights.len() as u32;
@@ -1440,7 +1440,7 @@ fn build_analytic_lights_into(
             }
             1 => {
                 let scale = ((w58 * r_raw * r_raw) / (std::f32::consts::PI * r_proxy * r_proxy)) * pre_exposure;
-                let rad = pl.color_intensity.map(|v| (v * scale).clamp(0.0, 50_000.0));
+                let rad = pl.color_intensity.map(|v| (v * scale).clamp(0.0, 1.0e9));
                 let spot = (pl.outer_cos.is_finite() && pl.outer_cos > -0.95 && pl.outer_cos < 0.995).then(|| {
                     let outer_c = pl.outer_cos.clamp(-0.99, 0.995);
                     let inner_c = if pl.inner_cos.is_finite() {
@@ -1479,7 +1479,7 @@ fn build_analytic_lights_into(
                 let r_seg = r_proxy.clamp(0.02, 0.35);
                 let segs = ((len / (2.0 * r_seg)).ceil() as usize).clamp(2, 4);
                 let scale = ((w58 * r_raw * r_raw) / (std::f32::consts::PI * r_seg * r_seg * segs as f32)) * pre_exposure;
-                let rad = pl.color_intensity.map(|v| (v * scale).clamp(0.0, 50_000.0));
+                let rad = pl.color_intensity.map(|v| (v * scale).clamp(0.0, 1.0e9));
                 for k in 0..segs {
                     let t = (((k as f32 + 0.5) / segs as f32) - 0.5) * len;
                     let c = [
@@ -1508,7 +1508,7 @@ fn build_analytic_lights_into(
             }
             0 | 2 | 3 => {
                 let scale = ((w58 * r_raw * r_raw) / (std::f32::consts::PI * r_proxy * r_proxy)) * pre_exposure;
-                let rad = pl.color_intensity.map(|v| (v * scale).clamp(0.0, 50_000.0));
+                let rad = pl.color_intensity.map(|v| (v * scale).clamp(0.0, 1.0e9));
                 let (mut l, mut lx) = make_sphere_light(pos_rel, r_proxy, rad, None);
                 attach_clip_index(&mut l, &mut lx, clip_idx_plus_one, pl.dir);
                 let a_idx = lights.len() as u32;
@@ -1837,7 +1837,7 @@ fn build_lights(
                 let hw = pl.hs_lo.clamp(0.01, 50.0);
                 let hh = pl.hs_hi.clamp(0.01, 50.0);
                 let scale = (w58 / std::f32::consts::PI) * pre_exposure;
-                let rad = pl.color_intensity.map(|v| (v * scale).clamp(0.0, 50_000.0));
+                let rad = pl.color_intensity.map(|v| (v * scale).clamp(0.0, 1.0e9));
                 let flux_w = (luma_i * w58 * (2.0 * hw * hh) * dist_atten).max(1e-4);
                 for (l, lx) in make_rect_as_triangles(pos_rel, pl.tangent_a, pl.dir, hw, hh, rad) {
                     lights.push(l);
@@ -1848,7 +1848,7 @@ fn build_lights(
             1 => {
                 // Spot -> shaped sphere emitter with exact GTA VI outer/inner cone angles.
                 let scale = ((w58 * r_raw * r_raw) / (std::f32::consts::PI * r_proxy * r_proxy)) * pre_exposure;
-                let rad = pl.color_intensity.map(|v| (v * scale).clamp(0.0, 50_000.0));
+                let rad = pl.color_intensity.map(|v| (v * scale).clamp(0.0, 1.0e9));
                 let spot = (pl.outer_cos.is_finite() && pl.outer_cos > -0.95 && pl.outer_cos < 0.995).then(|| {
                     let outer_c = pl.outer_cos.clamp(-0.99, 0.995);
                     let inner_c = if pl.inner_cos.is_finite() {
@@ -1866,7 +1866,7 @@ fn build_lights(
             0 | 2 | 3 => {
                 // Point / capsule / fallback small rect -> physical sphere emitter conserving flux.
                 let scale = ((w58 * r_raw * r_raw) / (std::f32::consts::PI * r_proxy * r_proxy)) * pre_exposure;
-                let rad = pl.color_intensity.map(|v| (v * scale).clamp(0.0, 50_000.0));
+                let rad = pl.color_intensity.map(|v| (v * scale).clamp(0.0, 1.0e9));
                 let (l, lx) = make_sphere_light(pos_rel, r_proxy, rad, None);
                 lights.push(l);
                 lights_ex.push(lx);
@@ -3674,6 +3674,11 @@ fn run_frame_inner(
     } else {
         [0.0, 0.0, 0.0, 0.0]
     };
+    let skin_wet_params = if snap.has_skin_wet_15c0 {
+        snap.skin_wet_params
+    } else {
+        [0.05, 1.0, 1.0, snap.skin_wet_params[3]]
+    };
     let (cloud_params_off, _cloud_params_count) = engine
         .persistent
         .write_cloud_params(
@@ -3685,6 +3690,7 @@ fn run_frame_inner(
             glint_meta,
             prism_diff_0,
             prism_diff_1,
+            skin_wet_params,
             cloth_tuning,
             bent_cone_diff_params,
             bent_cone_params,
@@ -6350,7 +6356,7 @@ pub(crate) fn record_water_reflections(
                 continue;
             }
             let inv_rmax_sq = 1.0 / (ll.range * ll.range).max(0.25);
-            let col = ll.color_intensity.map(|v| (v * pre_exp).clamp(0.0, 50_000.0));
+            let col = ll.color_intensity.map(|v| (v * pre_exp).clamp(0.0, 1.0e9));
             let lum = col[0] * 0.2126 + col[1] * 0.7152 + col[2] * 0.0722;
             if lum <= 1e-4 {
                 continue;

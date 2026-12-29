@@ -318,9 +318,8 @@ void V2ScanEmissiveGeomsCS(uint instIdx : SV_DispatchThreadID)
     // Pre-resolve Source A (`t_EntityEmissive`) once per instance.
     bool hasEntEm = false;
     float3 entEmTintPreExp = float3(0.0f, 0.0f, 0.0f);
-    uint entEmOvSrv = 0u;
     float preExp = max(asfloat(g_PreExpBits), 1e-5f);
-    if ((g_Flags & 2u) != 0u && g_EmStride >= 20u)
+    if ((g_Flags & 2u) != 0u && g_EmStride >= 24u)
     {
         uint attrBytes = 0u, entTintBytes = 0u, emBytes = 0u;
         t_RageAttributes.GetDimensions(attrBytes);
@@ -336,22 +335,46 @@ void V2ScanEmissiveGeomsCS(uint instIdx : SV_DispatchThreadID)
             {
                 uint emSlot = t_EntityTintTable.Load(entOff + 16u) >> 16u;
                 uint emOff = g_EmShiftBytes + emSlot * g_EmStride;
-                if (emSlot > 0u && emOff + 20u <= emBytes)
+                if (emSlot > 0u && emOff + 24u <= emBytes)
                 {
-                    // BUG-63: Keep full 32-bit `Load(emOff + 0u)` (do NOT mask `& 0xFFFFu`, which turned
-                    // high-bit sentinel/disabled entries into fake `instMult ~ 255` magenta floodlights on
-                    // `ch1-sarc0010`!), while allowing valid bright nightclub neon strips up to `256.0f`!
-                    float instMult = (float)t_EntityEmissive.Load(emOff + 0u) * (1.0f / 255.0f);
-                    if (instMult > 0.01f && instMult < 256.0f)
+                    // BUG-65/66 (exact retail `58a085bb:0025ac..0026dc` `standard_emissive_layer`):
+                    // +0 is IEEE-754 float32 multiplier (NOT uint32!), +4 is RGBA8 tint scaled by
+                    // `1/255`, and +16/+20 override textures are ONLY valid when `asint(+12) >= 0`!
+                    float instMult = asfloat(t_EntityEmissive.Load(emOff + 0u));
+                    if (isfinite(instMult) && instMult > 1e-3f && instMult < 1e5f)
                     {
                         uint cWord = t_EntityEmissive.Load(emOff + 4u);
                         float3 emTintSi = float3(
                             (float)(cWord & 255u),
                             (float)((cWord >> 8u) & 255u),
-                            (float)((cWord >> 16u) & 255u)) * instMult;
+                            (float)((cWord >> 16u) & 255u)) * (instMult * (1.0f / 255.0f));
+                        int ovFlag = asint(t_EntityEmissive.Load(emOff + 12u));
+                        if (ovFlag >= 0)
+                        {
+                            float2 ovUv = float2(
+                                asfloat(t_EntityEmissive.Load(emOff + 8u)),
+                                asfloat(t_EntityEmissive.Load(emOff + 12u)));
+                            if (all(isfinite(ovUv)))
+                            {
+                                uint ovSrv0 = t_EntityEmissive.Load(emOff + 16u) & 0x07FFFFFFu;
+                                uint ovSrv1 = t_EntityEmissive.Load(emOff + 20u) & 0x07FFFFFFu;
+                                if (ovSrv0 >= 16u && ovSrv0 < g_ViewHeapLimit)
+                                {
+                                    Texture2D<float4> ovT0 = ResourceDescriptorHeap[NonUniformResourceIndex(ovSrv0)];
+                                    float3 s0 = ovT0.SampleLevel(s_MaterialSampler, ovUv, 0.0f).rgb;
+                                    if (all(isfinite(s0)))
+                                        emTintSi *= max(s0, 0.0f.xxx);
+                                }
+                                if (ovSrv1 >= 16u && ovSrv1 < g_ViewHeapLimit)
+                                {
+                                    Texture2D<float4> ovT1 = ResourceDescriptorHeap[NonUniformResourceIndex(ovSrv1)];
+                                    float s1 = ovT1.SampleLevel(s_MaterialSampler, ovUv, 0.0f).r;
+                                    if (isfinite(s1))
+                                        emTintSi *= max(s1, 0.0f);
+                                }
+                            }
+                        }
                         entEmTintPreExp = emTintSi * preExp;
-                        uint ovSrv = t_EntityEmissive.Load(emOff + 16u) & 0x07FFFFFFu;
-                        entEmOvSrv = (ovSrv >= 16u && ovSrv < g_ViewHeapLimit) ? ovSrv : 0u;
                         hasEntEm = any(entEmTintPreExp > 1e-4f);
                     }
                 }
@@ -399,7 +422,7 @@ void V2ScanEmissiveGeomsCS(uint instIdx : SV_DispatchThreadID)
                 uint schemaKind = (sc.shaderTypeFlags >> 16u) & 3u;
                 if (schemaKind == 0u && sc.emissiveSrv >= 16u && sc.emissiveSrv < g_ViewHeapLimit)
                 {
-                    useEmSrv = (entEmOvSrv >= 16u) ? entEmOvSrv : sc.emissiveSrv;
+                    useEmSrv = sc.emissiveSrv;
                     baseRad = entEmTintPreExp;
                     foundEm = true;
                 }

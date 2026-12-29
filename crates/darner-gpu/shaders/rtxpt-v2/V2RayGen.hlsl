@@ -324,23 +324,69 @@ void RayGen_DarnerV2()
     // Single unified path-tracing loop (eliminates 3x code duplication & cuts Fill RGS DXIL by ~60%).
     // Note: `g_DarnerV1BentConeDiffVis` is computed inside `rtxpt_fill_chs` (`Bridge::loadSurface`)
     // because `FirstHitFromVBuffer` invokes ClosestHit for Vertex 1 (static globals don't cross SER).
+    // BUG-70a: On smooth colored primary clearcoat (`matId 1/13..17`, `coatW > 0.25`, `coatRough < 0.12`,
+    // `Luminance(g0.rgb) > 0.015`, `< 3%` of pixels on car scenes, `0%` indoors), split Vertex 1 into
+    // 2 deterministic unbiased branches (Coat + V1 NEE, then Base under-coat with V1 NEE skipped) so
+    // colored car doors get 100% spatial mirror-clearcoat pixel coverage for DLSS-RR (`E[B1+B2] == E[Ref]`)!
+    bool splitClearcoat = false;
+    if (!splitDeltaGlass && (g_MiniConst.params2.z & 1u) != 0u
+        && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
+    {
+        float4 ccG0 = t_RageAlbedo[pixelPos];
+        uint ccMat = (uint)round(saturate(ccG0.a) * 255.0f) & 31u;
+        if ((ccMat == 1u || (ccMat >= 13u && ccMat <= 17u))
+            && dot(ccG0.rgb, float3(0.2126f, 0.7152f, 0.0722f)) > 0.015f)
+        {
+            uint ccG2a = (uint)round(saturate(t_RageSpecular[pixelPos].a) * 255.0f);
+            bool cc44 = (ccMat == 15u || ccMat == 16u);
+            float ccW = saturate((cc44 ? ((float)(ccG2a & 0x0Fu) * (1.0f / 15.0f)) : ((float)(ccG2a & 0x7Fu) * (1.0f / 127.0f)))
+                * (1.0f - saturate(t_RageExtra3[pixelPos].y)));
+            float4 ccE4 = t_RageExtra4[pixelPos];
+            float ccR = cc44
+                ? ((float)((ccG2a >> 4u) & 0x0Fu) * (1.0f / 15.0f))
+                : ((ccMat == 1u) ? saturate(ccE4.r) : ((ccMat == 14u) ? saturate(ccE4.a) : saturate(ccE4.g)));
+            if (ccW > 0.25f && ccR < 0.12f)
+                splitClearcoat = true;
+        }
+    }
+
     const uint startLi = splitDeltaGlass ? 1u : 0u;
     const uint endLi   = splitDeltaGlass ? 2u : 0u;
     g_DarnerV1BentConeDiffVis = 1.0f;
-    [loop]
-    for (uint li = startLi; li <= endLi; ++li)
+    if (splitClearcoat)
     {
-        if (li > startLi)
-        {
-            path = PathTracer::EmptyPathInitialize(pixelPos, g_Const.ptConsts.camera.PixelConeSpreadAngle);
-            PathTracer::SetupPathPrimaryRay(path, camRay);
-        }
-        float2 tMinMax = FirstHitFromVBuffer(path, li, workingContext);
+        float2 tMinMax1 = FirstHitFromVBuffer(path, 0u, workingContext);
+        path.packedCounters = (path.packedCounters & 0x00FFFFFFu) | (1u << 24u);
         while (path.isActive())
-        {
-            nextHit(path, tMinMax, workingContext);
-        }
+            nextHit(path, tMinMax1, workingContext);
+        float4 coatL = path.GetL();
+
+        PathState path2 = PathTracer::EmptyPathInitialize(pixelPos, g_Const.ptConsts.camera.PixelConeSpreadAngle);
+        PathTracer::SetupPathPrimaryRay(path2, camRay);
+        float2 tMinMax2 = FirstHitFromVBuffer(path2, 0u, workingContext);
+        path2.packedCounters = (path2.packedCounters & 0x00FFFFFFu) | (2u << 24u);
+        while (path2.isActive())
+            nextHit(path2, tMinMax2, workingContext);
+        path.SetL(coatL + path2.GetL());
         PathTracer::CommitPixel(path, workingContext);
+    }
+    else
+    {
+        [loop]
+        for (uint li = startLi; li <= endLi; ++li)
+        {
+            if (li > startLi)
+            {
+                path = PathTracer::EmptyPathInitialize(pixelPos, g_Const.ptConsts.camera.PixelConeSpreadAngle);
+                PathTracer::SetupPathPrimaryRay(path, camRay);
+            }
+            float2 tMinMax = FirstHitFromVBuffer(path, li, workingContext);
+            while (path.isActive())
+            {
+                nextHit(path, tMinMax, workingContext);
+            }
+            PathTracer::CommitPixel(path, workingContext);
+        }
     }
 }
 #endif

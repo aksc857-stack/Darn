@@ -5,7 +5,8 @@
 # verifies DLSS-RR + ReBAR, generates automatic per-mode Flicker / ΔReference / ΔStock heatmaps,
 # writes summary.json, and refreshes the clean RTXPT v2 Web UI.
 param(
-    [Parameter(Mandatory=$true)][ValidateSet("car-palms", "water-deck", "bridge-water", "night-deck", "ch1-sarc0000", "ch1-sarc0001", "ch1-sarc0002", "ch1-sarc0003", "ch1-sarc0004", "ch1-sarc0005", "ch1-sarc0006", "ch1-sarc0007", "ch1-sarc0008", "ch1-sarc0009", "ch1-sarc0010", "ch1-sarc0011", "ch1-sarc0012", "ch1-sarc0013", "ch2-sarc0000", "ch2-sarc0001", "ch2-sarc0002", "ch2-sarc0003", "ch2-sarc0004", "ch2-sarc0005", "ch2-sarc0006", "ch2-sarc0015", "ch3-boobie")][string]$Scene,
+    [Parameter(Mandatory=$true)][string]$Scene,
+    [string]$SaveDir = "",
     [string]$Tag = "v2",
     [string]$Suite = "stock:90:5,ultra-performance:30:5,balanced:30:5,neeat:35:6,restir-both:35:6,restir-pt:35:6,reference:12:1",
     [int]$RefBurstSpp = 64,
@@ -51,7 +52,17 @@ $inputScript = Join-Path $outBase "auto-iis.txt"
 22s press A 200
 "@ | Set-Content -Path $inputScript -Encoding ASCII
 
-if ($Scene -in @("car-palms", "water-deck", "bridge-water")) {
+if (-not [string]::IsNullOrWhiteSpace($SaveDir)) {
+    if (-not (Test-Path $SaveDir)) { throw "SaveDir does not exist: $SaveDir" }
+    $dstSave = Join-Path $tmpData "7952987A\saves"
+    New-Item -ItemType Directory -Force -Path (Split-Path $dstSave) | Out-Null
+    Copy-Item -Recurse -Force $SaveDir $dstSave
+    $profDst = Join-Path $tmpData "7952987A\saves\0009000000000001\00000000-0000-0000-0000-00007952987a\SettingsProfileSettings~0b4e25fca06268d0"
+    if ((Test-Path $profSrc) -and -not (Test-Path $profDst)) {
+        Copy-Item -Recurse -Force $profSrc $profDst
+    }
+    if ($StartFrame -le 0) { $StartFrame = 420 }
+} elseif ($Scene -in @("car-palms", "water-deck", "bridge-water")) {
     Copy-Item -Recurse -Force (Join-Path $gameRoot ("rr-fixtures\" + $Scene)) $tmpData
     if ($StartFrame -le 0) { $StartFrame = if ($Scene -eq "car-palms") { 450 } elseif ($Scene -eq "bridge-water") { 400 } else { 250 } }
 } else {

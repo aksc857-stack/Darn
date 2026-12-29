@@ -492,7 +492,7 @@ inline void ShadeFarTlasHit(
             if (all(isfinite(gTint)) && isfinite(gInt) && gInt > 1e-4f)
             {
                 float3 emTex = albedo;
-                uint emSlot = t_RageRouting.Load(routeBase + 108u) & 0x07FFFFFFu;
+                uint emSlot = ((word0 & 0x10000u) == 0u) ? (t_RageRouting.Load(routeBase + 108u) & 0x07FFFFFFu) : 0u;
                 if (emSlot >= 16u && emSlot < heapLim && hasUv)
                 {
                     Texture2D<float4> eTex = ResourceDescriptorHeap[NonUniformResourceIndex(emSlot)];

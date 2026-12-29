@@ -1319,6 +1319,9 @@ inline float RageGlassShadowTransmittance(uint routeIdx, uint primitiveIndex, fl
                 return 0.0f;
             if (isLocalLight && !g_DarnerInsideSealedBox && gAlpha <= 0.45f && tintLum >= 0.25f)
                 return 1.0f;
+            // Exact retail `b48d48f8:006a78..0081c4`: architectural window glass attenuates direct
+            // sun/sky shadow transmittance by ~0.68-0.70x * tintScale (prevents sunlit bathroom/
+            // bedroom curtains & walls like `ch1-sarc0010` from blowing out 1.5x over Stock).
             float tintScale = (tintLum > 0.01f) ? clamp(tintLum, 0.35f, 1.0f) : 1.0f;
             return saturate((1.0f - saturate(gAlpha)) * 0.70f * tintScale);
         }
@@ -1848,13 +1851,19 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
                 }
                 else
                 {
-                    ray.TMin = max(ray.TMin, 0.001f);
+                    // BUG-68: On grazing/backlit side hair (`nsDotL <= 0`), lift along smooth macro
+                    // `N_head` (`Extra4.ba`, 6 mm) and use `TMin >= 0.018f` so overlapping 8 mm 2x2
+                    // dithered hair cards neither self-blackout side hair nor fire 1-px gap fireflies!
+                    float2 e4ba = t_RageExtra4[pixelPos].ba;
+                    float3 pNh = any(e4ba > 1e-4f) ? RageDecodeGbufOct16Local(e4ba) : pNs;
+                    ray.Origin += pNh * 0.006f;
+                    ray.TMin = max(ray.TMin, 0.018f);
                 }
             }
             else
             {
                 // Direct Sun Shadow (`1250dc06`/`e5a6ec76`): per-strand `N_strand` lift (`1..3 mm` + `4 mm` `TMin`
-                // on front-lit ridges; `0` lift + `1 mm` `TMin` on grooves for crisp in-hair shadows).
+                // on front-lit ridges; macro `N_head` 6 mm + 18 mm `TMin` on grazing/backlit side hair).
                 float3 pNs = RageDecodeGbufOct24Local(t_RageNormals[pixelPos].gba);
                 float nsDotL = dot(pNs, ray.Direction);
                 if (nsDotL > 0.0f)
@@ -1865,7 +1874,10 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
                 }
                 else
                 {
-                    ray.TMin = max(ray.TMin, 0.001f);
+                    float2 e4ba = t_RageExtra4[pixelPos].ba;
+                    float3 pNh = any(e4ba > 1e-4f) ? RageDecodeGbufOct16Local(e4ba) : pNs;
+                    ray.Origin += pNh * 0.006f;
+                    ray.TMin = max(ray.TMin, 0.018f);
                 }
             }
         }
@@ -2269,7 +2281,23 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
             // floor lamp shade in `ch1-sarc0001`) via world-space `< 0.24 m` prop check when screen-space
             // depth doesn't match the hidden rear side of the shade!
             bool skipLampshade = false;
-            if (!skipOwner && !skipBackSelf && !skipBackFixture && !skipGlass && (curRay.TMax - hitT) < 0.28f)
+            // BUG-67a: Inside MLO rooms, coarse `0x0Au`-only GI proxy shells (`0x08 | 0x02`) can clip
+            // recessed ceiling/vanity fixtures within `< 0.35 m` of the bulb (`ch1-07-cominghome` bathroom);
+            // skip `0x0Au`-only hits right around interior bulbs while keeping cross-room walls & exterior
+            // streetlights 100% blocked!
+            bool skipNearMloShell = false;
+            if (!skipOwner && !skipBackSelf && !skipBackFixture && !skipGlass && activeClipIdx != 0u
+                && (curRay.TMax - hitT) < 0.35f)
+            {
+                uint r18Hi = t_RageLightClips[activeClipIdx - 1u].meta.z >> 16u;
+                if ((r18Hi & 0x0010u) != 0u)
+                {
+                    uint shInstMask = (t_RageInstances.Load(rq.CommittedInstanceIndex() * 64u + 48u) >> 24u) & 0xFFu;
+                    if ((shInstMask & 0x0Au) != 0u && (shInstMask & 0xF4u) == 0u)
+                        skipNearMloShell = true;
+                }
+            }
+            if (!skipOwner && !skipBackSelf && !skipBackFixture && !skipGlass && !skipNearMloShell && (curRay.TMax - hitT) < 0.28f)
             {
                 bool matchedScreenShade = false;
                 float3 hPos = curRay.Origin + curRay.Direction * hitT;
@@ -2288,9 +2316,10 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
                             matchedScreenShade = true;
                             uint hMatId = (uint)round(saturate(t_RageAlbedo[hPx].a) * 255.0f) & 31u;
                             float hTrans = saturate(t_RageSpecular[hPx].a);
-                            // BUG-40: Retail depth-only local shadow cubemap (`bc76c37f`) excludes
-                            // translucent `matId 5` lampshades completely (relying on Cube Gobo).
-                            if (hMatId == 5u && hTrans > 0.05f)
+                            // BUG-40 + BUG-67a: Retail depth-only local shadow cubemap (`bc76c37f`) excludes
+                            // translucent `matId 5` lampshades, frosted `matId 28` (`BLURTRANS`) lamp globes,
+                            // and `matId 4` emissive bulb glass surrounding the bulb!
+                            if ((hMatId == 5u && hTrans > 0.05f) || hMatId == 28u || hMatId == 4u)
                                 skipLampshade = true;
                         }
                     }
@@ -2303,18 +2332,20 @@ bool Bridge::traceVisibilityRay(RayDesc ray, const RayCone rayCone, const int pa
                         uint hr = hitRoute & 0x3FFFu;
                         uint hDiff = t_RageRouting.Load(hr * 116u + 52u) & 0x07FFFFFFu;
                         RageMaterialSidecar hSc = t_RageMaterialSidecar[hr];
+                        bool hSidecarValid = ((hSc.pbrPacked0 & 1u) != 0u) && hSc.diffuseSrvCheck == hDiff;
                         bool hCutoutOrAlpha = ((t_RageRouting.Load(hr * 116u) & 0x100u) != 0u)
                             || (asfloat(t_RageRouting.Load(hr * 116u + 84u)) > 0.0f)
-                            || (((hSc.pbrPacked0 & 1u) != 0u) && hSc.diffuseSrvCheck == hDiff
-                                && ((hSc.shaderTypeFlags & ((1u << 18u) | (1u << 20u))) != 0u));
-                        // BUG-40: Widen `curRay.Direction.z < 0.25f` so wood-wall rays just above
-                        // the bamboo floor lamp shade pass the un-matched rear bamboo slats cleanly!
-                        if (hCutoutOrAlpha || isBack || curRay.Direction.z < 0.25f)
+                            || (hSidecarValid && ((hSc.shaderTypeFlags & ((1u << 18u) | (1u << 20u))) != 0u));
+                        bool hIsEmissiveFixture = hSidecarValid && (hSc.emissiveSrv >= 16u);
+                        // BUG-40 + BUG-67a: Also skip off-screen overhead light-fixture globes/bulbs
+                        // (`hIsEmissiveFixture`, regardless of upward `curRay.Direction.z`) within 28 cm!
+                        if (hCutoutOrAlpha || isBack || curRay.Direction.z < 0.25f
+                            || (hIsEmissiveFixture && (curRay.TMax - hitT) < 0.28f))
                             skipLampshade = true;
                     }
                 }
             }
-            skipHit = skipOwner || skipBackSelf || skipUncutLid || skipBackFixture || skipGlass || skipLampshade;
+            skipHit = skipOwner || skipBackSelf || skipUncutLid || skipBackFixture || skipGlass || skipNearMloShell || skipLampshade;
         }
 
         if (skipHit)
