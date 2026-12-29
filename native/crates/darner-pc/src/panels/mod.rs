@@ -213,13 +213,23 @@ pub(crate) fn let_f10(on: bool) {
     F10_OPENS.store(on, Relaxed);
 }
 
-/// The keys that open the menu now: those of `controls.ini`, and F10 while F1 to F4 are left to mods (one key must open it).
+/// The keys that open the menu now: those of `controls.ini`, F10 when no key at all is set (one must open it), and F10 while
+/// F1 to F4 are left to mods.
 fn menu_keys() -> Vec<u8> {
-    let mut keys = own_keys(OwnKey::Menu);
-    if !PANEL_KEYS.load(Relaxed) && !keys.contains(&0x79) {
+    menu_keys_for(own_keys(OwnKey::Menu), PANEL_KEYS.load(Relaxed))
+}
+
+/// [`menu_keys`] with the file's keys given: F10 is added when none is set, or while F1 to F4 are left to mods.
+fn menu_keys_for(mut keys: Vec<u8>, panel_keys: bool) -> Vec<u8> {
+    if (keys.is_empty() || !panel_keys) && !keys.contains(&0x79) {
         keys.push(0x79);
     }
     keys
+}
+
+/// Whether F10 opens the menu: the player's choice, or always when `show_menu` has no key at all.
+fn f10_opens(no_menu_key: bool, opens: bool) -> bool {
+    no_menu_key || opens
 }
 
 /// Which of Darner's own keys besides the menu `key` is, with the bindings the caller gives.
@@ -227,6 +237,22 @@ fn own_key(key: usize, keys: impl Fn(OwnKey) -> Vec<u8>) -> Option<OwnKey> {
     [OwnKey::Limits, OwnKey::Stats, OwnKey::Fps, OwnKey::Panels]
         .into_iter()
         .find(|&which| keys(which).iter().any(|&vk| usize::from(vk) == key))
+}
+
+/// Whether `key` is a character a text box takes: space, letters, digits, the number pad's and the punctuation keys.
+fn text_key(key: usize) -> bool {
+    u8::try_from(key).is_ok_and(f1::typing_key)
+}
+
+/// Which of Darner's own keys besides the menu `key` is, or none while a text box is typing and `key` is text.
+fn own_key_for(key: usize, keys: impl Fn(OwnKey) -> Vec<u8>, typing: bool) -> Option<OwnKey> {
+    if typing && text_key(key) { None } else { own_key(key, keys) }
+}
+
+/// The held keys as the menu's own actions see them: a text box's keys are the box's, not the menu's.
+fn keys_for_menu(keys: &[u8], typing: bool) -> Vec<u8> {
+    if !typing { return keys.to_vec(); }
+    keys.iter().copied().filter(|&vk| !f1::typing_key(vk)).collect()
 }
 
 /// Whether F10 does nothing now: F10 is not one of the menu's keys, or the player turned it off. It is swallowed either
@@ -259,14 +285,17 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     // (While the menu waits for a key, any may be it.)
     let ours = !mnk::capturing_rebind();
     let key_message = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP);
-    let menu = if key_message { menu_keys() } else { Vec::new() };
+    let typing = key_message && f1::takes_text();
+    let configured = if key_message { own_keys(OwnKey::Menu) } else { Vec::new() };
+    let no_menu_key = configured.is_empty();
+    let menu = if key_message { menu_keys_for(configured, PANEL_KEYS.load(Relaxed)) } else { Vec::new() };
     let is_menu = |key: usize| menu.iter().any(|&vk| usize::from(vk) == key);
-    let own = if key_message { own_key(wparam, own_keys) } else { None };
+    let own = if key_message { own_key_for(wparam, own_keys, typing) } else { None };
     if key_message && left_alone(wparam, open(), PANEL_KEYS.load(Relaxed)) {
         return false;
     }
     // (Windows is not to have it either: F10 opens a window's own menu there, and the game would stand still.)
-    if key_message && f10_rests(wparam, open(), PANEL_KEYS.load(Relaxed), F10_OPENS.load(Relaxed), is_menu(F10), own.is_some()) {
+    if key_message && f10_rests(wparam, open(), PANEL_KEYS.load(Relaxed), f10_opens(no_menu_key, F10_OPENS.load(Relaxed)), is_menu(F10), own.is_some()) {
         return true;
     }
     match message {
@@ -616,7 +645,7 @@ impl Panels {
     fn ask_menu(&mut self, by_pad: bool) {
         let pads = darner_input::pads_now();
         // (The combination of buttons for it never comes here: `darner_input` hears it, and keeps it from everyone else.)
-        let held = wanted(&self.keys) | wanted_of_pad(&pads) | if by_pad { f1::TOGGLE } else { 0 };
+        let held = wanted(&keys_for_menu(&self.keys, f1::takes_text())) | wanted_of_pad(&pads) | if by_pad { f1::TOGGLE } else { 0 };
         let new = pads.buttons & !self.pad;
         self.pad = pads.buttons;
         if !self.keys.is_empty() || new != 0 || by_pad {
@@ -728,8 +757,23 @@ mod tests {
         );
         assert_eq!(super::wanted_with(&[0x78], &[0x78]), f1::TOGGLE);
         assert_eq!(super::wanted_with(&[0x78], &[0x70]), 0, "F1 is no longer the menu");
-        assert_eq!(super::wanted_with(&[], &[0x79]), 0, "without keys the menu has none");
+        assert_eq!(super::menu_keys_for(vec![], true), vec![0x79], "no key at all: F10 stays the way in");
+        assert_eq!(super::menu_keys_for(vec![], false), vec![0x79]);
+        assert_eq!(super::menu_keys_for(vec![0x78], true), vec![0x78]);
+        assert_eq!(super::menu_keys_for(vec![0x78], false), vec![0x78, 0x79]);
+        assert!(super::f10_opens(true, false) && super::f10_opens(false, true) && !super::f10_opens(false, false));
         assert_eq!(super::wanted_with(&[0x78], &[0x26, 0x78]), f1::UP | f1::TOGGLE);
+    }
+
+    #[test]
+    fn typing_in_a_text_box_keeps_letters_and_numbers_for_the_box() {
+        let said = |which| if which == OwnKey::Fps { vec![b'P'] } else { Vec::new() };
+        assert_eq!(super::own_key(b'P' as usize, said), Some(OwnKey::Fps));
+        assert_eq!(super::own_key_for(b'P' as usize, said, true), None);
+        assert_eq!(super::own_key_for(0x71, |_| vec![0x71], true), Some(OwnKey::Limits), "function keys still act");
+        assert_eq!(super::wanted_with(&[b'P'], &super::keys_for_menu(&[b'P'], true)), 0);
+        assert_eq!(super::wanted_with(&[b'P'], &super::keys_for_menu(&[b'P'], false)), f1::TOGGLE);
+        assert_eq!(super::wanted_with(&[b'P'], &super::keys_for_menu(&[b'P', 0x26], true)), f1::UP, "arrows still move");
     }
 
     use super::*;

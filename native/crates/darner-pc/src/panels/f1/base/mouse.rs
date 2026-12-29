@@ -303,7 +303,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "show_menu",
         aliases: &[],
         label: "Darner menu",
-        about: "Opens and closes Darner's menu. F1 and F10 by default. F1 to F4 for Darner and F10 opens this menu still apply. Unbound: none.",
+        about: "Opens and closes Darner's menu. F1 and F10 by default. If no key is set at all, F10 still opens it so the menu cannot be lost; otherwise F1 to F4 for Darner and F10 opens this menu still apply. Unbound: none.",
         default_text: "F1, F10",
     },
     ControlMeta {
