@@ -219,19 +219,6 @@ fn plug_narrow_holes(start: usize, card: u64, own: u64, plugs: &mut Vec<OwnedRam
     }
 }
 
-/// Checks whether `[at - total, at)` is completely `MEM_FREE` (for top-down drivers).
-fn free_below(at: usize, total: u64) -> bool {
-    let Some(want_start) = at.checked_sub(total as usize) else { return false };
-    let mut m = MEMORY_BASIC_INFORMATION::default();
-    // SAFETY: plain `VirtualQuery` into our own stack-allocated struct.
-    if unsafe { VirtualQuery(Some(want_start as *const _), &mut m, size_of_val(&m)) } == 0 {
-        return false;
-    }
-    m.State == MEM_FREE
-        && (m.BaseAddress as usize) <= want_start
-        && (m.BaseAddress as usize).saturating_add(m.RegionSize) >= at
-}
-
 /// The block the engine writes its frames' data into, in one piece for the processor: the arena, and the frame heaps behind it.
 struct Arena {
     /// Where the processor sees it.
@@ -1642,36 +1629,48 @@ impl Space {
             let mut plugs = Vec::new();
             plug_narrow_holes(GRANULE as usize, card, own, &mut plugs);
             let mut others: Vec<Heap> = Vec::new();
-            let mut pre_topdown: Option<OwnedRam> = None;
             let max_tries = (TRIED / card).clamp(1, 24) as usize;
-            while others.len() < max_tries {
+            let mut attempts = 0usize;
+            while attempts < max_tries {
+                attempts += 1;
                 let a = self.heap(card)?;
-                if let Some(ref pre) = pre_topdown
-                    && a.cpu.checked_add(card as usize) == Some(pre.ptr as usize)
-                {
-                    let tries = others.len() + 1;
-                    let discarded = others.len() as u64 * card;
-                    drop(others);
-                    self.counts.heaps.fetch_sub(discarded, Relaxed);
-                    tracing::info!(tries, card_mib = card >> 20, own_mib = own >> 20, "space: frames' data placed on card (top-down)");
-                    return Ok((vec![a], pre_topdown.take(), card, 0));
-                }
-                pre_topdown = None;
                 if a.cpu.is_multiple_of(GRANULE as usize)
                     && let Some(target) = a.cpu.checked_add(card as usize)
-                    && let Some(ram) = OwnedRam::alloc(Some(target), own, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                    && let Some(target_end) = target.checked_add(own as usize)
                 {
-                    let tries = others.len() + 1;
-                    let discarded = others.len() as u64 * card;
-                    drop(others);
-                    self.counts.heaps.fetch_sub(discarded, Relaxed);
-                    tracing::info!(tries, card_mib = card >> 20, own_mib = own >> 20, "space: frames' data placed on card");
-                    return Ok((vec![a], Some(ram), card, 0));
-                }
-                if a.cpu.is_multiple_of(GRANULE as usize) && free_below(a.cpu, card + own) {
-                    pre_topdown = OwnedRam::alloc(Some(a.cpu - own as usize), own, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-                } else if let Some(after) = a.cpu.checked_add(card as usize) {
-                    plug_narrow_holes(after, card, own, &mut plugs);
+                    if let Some(ram) = OwnedRam::alloc(Some(target), own, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) {
+                        let discarded = others.len() as u64 * card;
+                        drop(others);
+                        self.counts.heaps.fetch_sub(discarded, Relaxed);
+                        tracing::info!(tries = attempts, card_mib = card >> 20, own_mib = own >> 20, "space: frames' data placed on card");
+                        return Ok((vec![a], Some(ram), card, 0));
+                    }
+                    // When WDDM `Map()` places heaps top-down (with zero or alignment/guard gap),
+                    // `a` lands directly below an earlier failed attempt `o` in `others`, so `o`
+                    // itself occupies `[target, target + own)`. Drop any overlapping `o` and retry
+                    // `VirtualAlloc(target, own)` immediately — deterministic success on try #2!
+                    let before = others.len();
+                    others.retain(|o| {
+                        let o_end = o.cpu.saturating_add(card as usize);
+                        o_end <= target || o.cpu >= target_end
+                    });
+                    let freed = (before - others.len()) as u64 * card;
+                    if freed > 0 {
+                        self.counts.heaps.fetch_sub(freed, Relaxed);
+                        if let Some(ram) = OwnedRam::alloc(Some(target), own, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) {
+                            let discarded = others.len() as u64 * card;
+                            drop(others);
+                            self.counts.heaps.fetch_sub(discarded, Relaxed);
+                            tracing::info!(
+                                tries = attempts,
+                                card_mib = card >> 20,
+                                own_mib = own >> 20,
+                                "space: frames' data placed on card (top-down vacated)"
+                            );
+                            return Ok((vec![a], Some(ram), card, 0));
+                        }
+                    }
+                    plug_narrow_holes(target, card, own, &mut plugs);
                 }
                 others.push(a);
             }
