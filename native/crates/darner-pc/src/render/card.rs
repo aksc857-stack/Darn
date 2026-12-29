@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{Interface, PCSTR};
 
-use super::{crash, crawl, cvv, driver_profile, renewed, sampler_places, streamline};
+use super::{crash, crawl, cvv, driver_profile, limit, renewed, sampler_places, streamline};
 use crate::d3d::err;
 
 /// What this renderer cannot do without, as far as a device says it can.
@@ -65,6 +65,17 @@ impl Radeon {
 }
 
 static RADEON: OnceLock<Option<Radeon>> = OnceLock::new();
+static RDNA4: OnceLock<bool> = OnceLock::new();
+
+/// Whether a card's maker and number are those of an RX 9000 card.
+fn rdna4(vendor: u32, device: u32) -> bool {
+    vendor == 0x1002 && (0x7550..=0x759f).contains(&device)
+}
+
+/// Whether the renderer's card is one of the RX 9000 series. (None is until there is one.)
+pub(super) fn is_rdna4() -> bool {
+    RDNA4.get().copied().unwrap_or(false)
+}
 
 #[cfg(test)]
 thread_local! {
@@ -149,16 +160,24 @@ pub(super) fn get() -> Option<&'static Card> {
 /// What this process has of the card's own memory, and how much it may have: what Windows gives it (beyond that, some of it is put
 /// away elsewhere), or less if the player says so ([`super::limit`]).
 pub(super) fn memory_used() -> Option<[u64; 2]> {
-    memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL).map(|[used, room]| [used, super::limit::of(room)])
+    memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL).map(|[used, room]| [used, limit::of(room)])
 }
 
-/// So much of what Windows gives us is left free, or the card's memory is short.
-const SHORT: u64 = 768 << 20;
+/// The same without the player's limit: what Windows alone says.
+pub(super) fn given() -> Option<[u64; 2]> {
+    memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)
+}
+
+/// The same for whoever keeps some of the card free: of what Windows gives, only what may be filled ([`limit::room`]).
+pub(super) fn memory_to_fill() -> Option<[u64; 2]> {
+    memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL).map(|[used, room]| [used, limit::room(room)])
+}
+
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
 
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
-    IS_SHORT.store(memory_used().is_some_and(|[used, room]| used + SHORT > room), Relaxed);
+    IS_SHORT.store(memory_to_fill().is_some_and(|[used, room]| used + limit::SHORT > room), Relaxed);
 }
 
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.
@@ -363,6 +382,10 @@ fn device_of(card: &IDXGIAdapter1) -> Result<ID3D12Device, String> {
     device.ok_or_else(|| "no Direct3D 12 device".into())
 }
 
+pub(super) fn version_of(driver: u64) -> String {
+    (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect::<Vec<_>>().join(".")
+}
+
 /// Makes the device of the first card that can do all it takes. An error says what each card lacks. Call once.
 pub(super) fn make() -> Result<(), String> {
     watched();
@@ -384,8 +407,8 @@ pub(super) fn make() -> Result<(), String> {
         };
         // SAFETY: a plain query.
         let driver = unsafe { card.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0) as u64;
-        let version = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect::<Vec<_>>().join(".");
-        crawl::before(&name, &version);
+        let version = version_of(driver);
+        crawl::before(&name, &version, said.VendorId == driver_profile::NVIDIA);
         let can = Can::of(&device, said.VendorId);
         crawl::chosen(can.in_place);
         let lacks = can.lacks();
@@ -424,7 +447,8 @@ pub(super) fn make() -> Result<(), String> {
             }
         };
         tracing::info!("PC renderer: the card: {name}, {} MiB, driver {version}; {can:x?}", said.DedicatedVideoMemory >> 20);
-        renewed::drawn_with(said.VendorId, crate::panels::on_wine());
+        renewed::drawn_with(said.VendorId, &name, driver, crate::panels::on_wine());
+        RDNA4.get_or_init(|| rdna4(said.VendorId, said.DeviceId));
         if let Some(kind) = *RADEON.get_or_init(|| Radeon::of(said.VendorId, said.DeviceId)) {
             tracing::info!("PC renderer: one of AMD's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);
         }
@@ -464,6 +488,8 @@ mod tests {
         assert_eq!([0x744c, 0x73f0].map(of), [Some(Radeon::Rdna3); 2]);
         assert_eq!([0x7550, 0x7590, 0x15bf].map(of), [Some(Radeon::Later); 3]);
         assert_eq!(Radeon::of(0x10de, 0x73df), None);
+        assert!([0x7550, 0x7551, 0x7590].iter().all(|d| rdna4(0x1002, *d)));
+        assert!(![0x73df, 0x744c, 0x15bf].iter().any(|d| rdna4(0x1002, *d)) && !rdna4(0x10de, 0x7550));
     }
 
     #[test]

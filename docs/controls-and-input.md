@@ -19,6 +19,7 @@ Started as Native (the default), the keyboard and mouse are played with **TrueKe
 - While captured, a sampled short button/trigger press remains available to the next current pad reading for up to 100 ms. This does not change key bindings, extend mouse movement or generate repeated presses.
 - **Capture and release:** Click inside the game window to capture. With Darner’s native mouse aim, returning focus can also restore capture. Press **F1** (or **F10**) or **Alt+Tab** to release; closing the menu captures again. **F6** toggles capture by hand in any layout, and so does **F9** in the Darner layout (with mouse and keyboard on, F9 then no longer cycles the performance panel). **[** and **]** adjust sensitivity while captured.
 - **F5** switches keyboard driving off and back on for the moment: at the wheel the keys act as on foot (for vehicle seats where the game expects on-foot controls).
+- **F12** takes a screenshot (or the key `controls.ini` names for it). **Ctrl+F12** writes a bug bundle for a picture defect: see [Troubleshooting](troubleshooting-and-crashes.md#a-picture-defect-the-bug-bundle).
 
 ### Darner layout
 
@@ -99,7 +100,9 @@ Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editab
 ### The menu of a car's trunk
 With TrueKeys, a plane or helicopter is flown with `W` / `S` for the engine, `A` / `D` for the rudder, and the number pad (Num Lock on): `Num8` lowers the nose, `Num5` pulls it up, `Num4` and `Num6` roll left and right. On the ground, `Num4` and `Num6` also steer a plane.
 
-With TrueKeys the trunk's menu is on `U`: a tap stores the long guns, holding it clears the trunk. `R` keeps its punches and kicks. To change the key, move `ID_2A7` to another one under `[native]` in `truekeys.ini`.
+With TrueKeys the trunk's menu is on `U`: a tap stores the long guns, holding it clears the trunk. A bag goes into a trunk that has something in it with `U` too. `R` keeps its punches and kicks. To change the key, move `ID_2A7` and `ID_2B7` to another one under `[native]` in `truekeys.ini`.
+
+Some lines of `truekeys.ini` press a key no keyboard has (`F13` to `F24`), and `[native]` says what the game does on it: `E` on foot presses `F21`, which picks a weapon up. Where your file has such a line but nothing for that key in `[native]`, Darner puts the usual line back at the start. A line you emptied (`F21 =`), took out with a `#` or replaced with a key of your own stays as you have it.
 
 ### Gradual gas on the keyboard (`F1 → Controls → Gradual gas on keyboard`)
 The gas key gives full gas at once by default. With this row the gas rises over the time you choose while the key is held, so a car pulls away with less wheelspin. It works at once and with both keyboard layouts, and is kept in `truekeys.ini` (`gas_rise_ms`) or `bindings.ini` (`GasRiseMs`), in thousandths of a second: `0` is off. Controllers are not changed.
@@ -136,6 +139,8 @@ Every row applies at once and is kept in `controls.ini`; the defaults (100%, all
   - **Landings**: a pulse on both triggers when the vehicle lands after a jump.
 
   In Native a passenger (in a taxi, say) feels only crashes and landings. A bicycle, a boat and an aircraft have no gear shifts there, and a speed that sways a little is no new shift.
+
+A controller lies still while the keyboard and mouse are in use, from a second after its own last press, and vibrates again at its next one.
 
 The game's own rumble cannot be split by situation: it reaches Darner only as motor levels, with nothing saying what caused them. `DARNER_IMPULSE_TRIGGERS=0` still turns the impulse triggers off entirely.
 
@@ -230,6 +235,7 @@ Notes:
 On its wireless dongle, read through `SDL3.dll`, with Steam closed. F1 > Controls > Controller, both at once and without an effect on any other pad:
 
 - **Steam Controller haptics** (`sc_haptics`, on): the grips play what a DualSense's actuators would, the two motors of ordinary rumble included, and the touchpads play the vibration of the adaptive triggers (their resistance is nothing a touchpad can do; **Adaptive triggers** off ends it as well). Off: SDL's ordinary rumble. **Vibration strength** and **Game rumble** count here too. (With **DualSense haptics** off at the start, `DARNER_DS_HAPTICS=0`, the engine's haptics are not taken for any pad.) While a DualSense beside it is the controller used last, the grips do not play the engine's haptics.
+- **Gyro aiming on a PlayStation pad** (`ds_gyro`, off): the same for a DualSense or DualShock 4 that Darner reads itself, by cable or Bluetooth (F1 > DualSense).
 - **Gyro aiming** (`sc_gyro`, 100 %): on foot or as a passenger, while the left trigger is held, the camera turns as far as the controller does, sideways and up and down. 25 to 300 %, or off, which also switches the controller's sensors off. The sticks and the mouse work beside it.
 
 By cable or over Bluetooth it is a pad like any other through SDL: neither has been tried there. The log names it (`grips: the Steam Controller's grips play the engine's haptics`, and once a minute how the stream went).
@@ -386,7 +392,11 @@ Darner reads controllers one of two ways, and `play.log` says which (`host pads:
 | **F6** | With mouse and keyboard: captures or releases the mouse. |
 | **F7** | First / third person (also Create + touchpad click). F1 > Controls > `F7 changes the view` Off leaves the key alone. Game build b99f876b only. |
 | **F8** | With mouse and keyboard: vehicle camera auto-center on or off. |
-| **F9** | Cycles the performance panel: small, medium, off. In the Darner layout with mouse and keyboard on, F9 captures or releases the mouse instead. |
+| **F9** | Cycles the performance panel: small, medium, large, off. In the Darner layout with mouse and keyboard on, F9 captures or releases the mouse instead. |
+
+**F1 > Controls > `F1 to F4 for Darner`** Off leaves F1, F2, F3 and F4 to mods. F10 still opens the menu, and everything those keys do can be switched in it.
+
+**F1 > Controls > `F10 opens this menu`** Off, F10 does nothing in Darner, for other programs that use it. F1 opens the menu then. While `F1 to F4 for Darner` is off, F10 opens it all the same. The screenshot key (F12) has a row of its own under Controls.
 
 Esc, F1, F3, F7, F10 and F11 are Darner's own: they cannot be given to a trainer option.
 

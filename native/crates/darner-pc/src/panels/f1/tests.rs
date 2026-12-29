@@ -38,6 +38,81 @@ fn png(path: &Path, output: [u32; 2], pane: &crate::panels::Pane) {
 }
 
 #[test]
+fn fast_simulation_respects_the_exact_startup_override() {
+    let i = extra::start("fast_sim").expect("Fast Simulation in F1");
+    let row = &extra::STARTS[i];
+    assert!(base::ready::start(row.key) && !extra::live_row(row.key));
+    assert_eq!(row.first, Some("DARNER_FAST_SIM"));
+    assert_eq!(row.values, &[("0", "menu.choice.off"), ("1", "menu.choice.on")]);
+    for kept in [0, 1] {
+        assert_eq!(extra::shown_of(row, None, kept), kept);
+        for value in ["1", "0", "true", " 1", "1 "] {
+            assert_eq!(extra::shown_of(row, Some(value), kept), usize::from(value == "1"));
+        }
+    }
+}
+
+#[test]
+fn fast_simulation_round_trip() {
+    const VAR: &str = "DARNER_FAST_SIM";
+    const CHILD: &str = "FAST_SIM_TEST_START";
+    let i = extra::start("fast_sim").expect("Fast Simulation in F1");
+    let state = |path| State { file: file::File::parse(""), path, opts: Vec::new(), menu: menu::Menu::default(), live: true };
+    // Run the real startup reader in a fresh process, away from other tests' environment.
+    if let Ok(expected) = std::env::var(CHILD) {
+        let outside = std::env::var_os(VAR).is_some();
+        base::begin::rows(Path::new("settings.ini"));
+        assert_eq!(std::env::var(VAR).ok().as_deref().unwrap_or("0"), expected);
+        assert_eq!(extra::fixed(i), outside);
+        assert_eq!(set_by_rows().contains(&VAR), !outside && expected == "1");
+        let mut s = state(PathBuf::from("settings.ini"));
+        let started = usize::from(expected == "1");
+        assert_eq!(extra::shown(&s, i), started);
+        assert!(!extra::fast_sim_pending(&s, i));
+        if !outside {
+            extra::pick(&mut s, i, 1 - started);
+            assert!(extra::fast_sim_pending(&s, i));
+            assert_eq!(std::env::var(VAR).ok().as_deref().unwrap_or("0"), expected);
+            extra::pick(&mut s, i, started);
+            assert!(!extra::fast_sim_pending(&s, i));
+        }
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("darner-fast-sim-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut s = state(dir.join("settings.ini"));
+    let launch = |outside: Option<&str>, expected: &str| {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.current_dir(&dir).args(["--exact", "panels::f1::tests::fast_simulation_round_trip"]);
+        cmd.env_remove(VAR).env(CHILD, expected);
+        if let Some(value) = outside {
+            cmd.env(VAR, value);
+        }
+        let output = cmd.output().unwrap();
+        let result = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && result.contains("1 passed"), "{result}");
+    };
+    // A file predating the option. Keep the controls choice local to the fixture.
+    std::fs::write(menu_path(&s.path), "controls = mnk\n").unwrap();
+    assert_eq!(extra::current(&s, i), 0);
+    launch(None, "0");
+    launch(Some("1"), "1");
+    for to in [1, 0, 1, 0] {
+        extra::pick(&mut s, i, to);
+        assert_eq!(extra::current(&s, i), to);
+        assert_eq!(menu_value(&s.path, "fast_sim").as_deref(), (to == 1).then_some("1"));
+        assert_eq!(menu_value(&s.path, "controls").as_deref(), Some("mnk"));
+        launch(None, if to == 1 { "1" } else { "0" });
+        if to == 1 {
+            launch(Some("0"), "0");
+        }
+    }
+    std::fs::remove_file(menu_path(&s.path)).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn the_pacing_row_shows_what_the_variable_makes_the_program_do() {
     let row = &extra::STARTS[extra::start("fg_backend").unwrap()];
     let shows = |variable, kept| row.values[extra::shown_of(row, variable, kept)].0;
@@ -51,7 +126,7 @@ fn the_pacing_row_shows_what_the_variable_makes_the_program_do() {
 #[test]
 fn who_generates_frames_is_in_the_simple_view() {
     use super::look::simple;
-    assert!(simple("frame_generator") && simple("frame_generation") && !simple("fsr4_int8"));
+    assert!(simple("frame_generator") && simple("frame_generation") && simple("frame_warp") && !simple("fsr4_int8"));
 }
 
 #[test]
@@ -117,6 +192,21 @@ fn words_of_an_input_method_reach_the_search(panels: &mut crate::panels::Panels)
     hears(Event::Key { vk: 0x1B, down: true });
     hears(Event::Key { vk: 0x1B, down: false });
     assert!(box_has().is_none() && !takes_text() && menu_open());
+    // Whoever finds the language by its name in his own keeps the row as he goes through the others, whatever else the word finds.
+    for (tag, word) in [("ru", "язык"), ("de", "sprache"), ("zh-CN", "语言"), ("en", "e"), ("de", "русский")] {
+        speak(tag);
+        hears(Event::Key { vk: 0xBF, down: true });
+        hears(Event::Key { vk: 0xBF, down: false });
+        hears(words(word));
+        look::pick_found(state().as_mut().unwrap(), "language");
+        for other in ["pt-BR", "it", "zh-TW", "en", "ru"] {
+            speak(other);
+            let now = look::picked_found(state().as_ref().unwrap());
+            assert_eq!(now.as_deref(), Some(menu::setting_label(&SETTINGS[language])), "{word} in {other}: {:?}", found());
+        }
+        hears(Event::Key { vk: 0x1B, down: true });
+        hears(Event::Key { vk: 0x1B, down: false });
+    }
     speak("en");
 }
 
@@ -363,14 +453,62 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     extra::set(state().as_mut().unwrap(), switch, 0);
     base::begin::rows(&file);
     assert!(crate::settings::f7_counts());
+    // F1 to F4 are left to mods if the player wants that, now and at the next start.
+    let switch = extra::start("mod_keys").unwrap();
+    let ours = || crate::panels::PANEL_KEYS.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(base::ready::not_ready(state().as_ref().unwrap(), look::Item::Start(switch)).is_none() && ours());
+    extra::set(state().as_mut().unwrap(), switch, 1);
+    assert!(!ours() && menus().contains("mod_keys = 0"), "{}", menus());
+    crate::panels::let_panel_keys(true);
+    base::begin::rows(&file);
+    assert!(!ours());
+    extra::set(state().as_mut().unwrap(), switch, 0);
+    base::begin::rows(&file);
+    assert!(ours());
+    // The sound of a game that is not in front.
+    let quiet = extra::start("quiet_behind").unwrap();
+    assert!(base::ready::not_ready(state().as_ref().unwrap(), look::Item::Start(quiet)).is_none());
+    extra::set(state().as_mut().unwrap(), quiet, 1);
+    assert!(menus().contains("quiet_behind = 1"), "{}", menus());
+    extra::set(state().as_mut().unwrap(), quiet, 0);
+    // And F10 alone.
+    let switch = extra::start("f10_key").unwrap();
+    let opens = || crate::panels::F10_OPENS.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(base::ready::not_ready(state().as_ref().unwrap(), look::Item::Start(switch)).is_none() && opens());
+    extra::set(state().as_mut().unwrap(), switch, 1);
+    assert!(!opens() && menus().contains("f10_key = 0"), "{}", menus());
+    crate::panels::let_f10(true);
+    base::begin::rows(&file);
+    assert!(!opens());
+    extra::set(state().as_mut().unwrap(), switch, 0);
+    base::begin::rows(&file);
+    assert!(opens());
+    // Fast Simulation: off, until the player wants it; what the engine's mends look at is there at the next start.
+    let switch = extra::start("fast_sim").unwrap();
+    assert!(base::ready::not_ready(state().as_ref().unwrap(), look::Item::Start(switch)).is_none());
+    let given = || std::env::var("DARNER_FAST_SIM").unwrap_or_default();
+    assert_ne!(given(), "1");
+    extra::set(state().as_mut().unwrap(), switch, 1);
+    assert!(menus().contains("fast_sim = 1"), "{}", menus());
+    base::begin::rows(&file);
+    assert_eq!(given(), "1");
+    // (A start from the menu begins without what the rows have set, and reads the file again.)
+    extra::set(state().as_mut().unwrap(), switch, 0);
+    assert!(!menus().contains("fast_sim = 1") && crate::panels::set_by_rows().contains(&"DARNER_FAST_SIM"), "{}", menus());
     // The language of its texts is chosen in it, and kept.
     let language = option("language");
     let german = SETTINGS[language].choices.iter().position(|c| c.text == "de");
     menu::change(state().as_mut().unwrap(), language, german);
     assert_eq!(i18n::language(), "de");
+    // (The pause menu's entries and what is said of achievements speak it too.)
+    let entry = crate::achievements::text("achievements.pause_quit_entry");
+    let label = crate::achievements::pause::quit_label();
+    assert_eq!((entry.as_str(), label.as_str()), ("Spiel beenden", "Spiel beenden"));
     assert!(std::fs::read_to_string(folder.join("menu_style.ini")).unwrap().contains("language = de"));
     let english = SETTINGS[language].choices.iter().position(|c| c.text == "en");
     menu::change(state().as_mut().unwrap(), language, english);
+    assert_ne!(crate::achievements::text("achievements.pause_quit_entry"), "Spiel beenden");
+    assert_ne!(crate::achievements::pause::quit_label(), "Spiel beenden");
     // The trainer's rows are the trainer's.
     let trainer = crate::trainer::action_index("invincible_vehicle").unwrap();
     assert!(base::ready::not_ready(state().as_ref().unwrap(), look::Item::Trainer(trainer)).is_none());
@@ -396,4 +534,40 @@ fn a_small_card_starts_as_the_smaller_console_unless_the_player_chose() {
     assert_eq!(of(None, 10240), None);
     assert_eq!(of(None, 0), None);
     assert_eq!(of(Some("series-s"), 24576).as_deref(), Some("series-s"));
+}
+
+#[test]
+fn the_memory_limit_has_a_step_just_below_every_card() {
+    let crate::rows::Does::Now(steps) = crate::rows::ROWS.iter().find(|r| r.key == "card_budget").unwrap().does else { panic!("no steps") };
+    let shown = extra::STARTS.iter().find(|s| s.key == "card_budget").unwrap();
+    assert_eq!(shown.values.iter().map(|v| v.0).collect::<Vec<_>>(), steps, "the menu shows others");
+    let steps: Vec<u32> = steps[1..].iter().map(|s| s.parse().unwrap()).collect();
+    assert!(steps.is_sorted());
+    for (card, below) in [(6, 1), (8, 1), (10, 1), (12, 1), (16, 2), (20, 2), (24, 2)] {
+        assert!(steps.contains(&((card - below) * 1024)), "{card} GB");
+    }
+}
+
+/// Nothing here reads `DARNER_CONTROLS`: a launcher from before that still sets it must not lock the rows.
+#[test]
+fn a_launcher_from_before_leaves_the_input_mode_to_the_menu() {
+    let i = extra::start("controls").unwrap();
+    assert_eq!(extra::STARTS[i].first, None);
+    assert!(!extra::fixed(i));
+}
+
+#[test]
+fn the_shader_heaps_row_goes_through_its_sizes() {
+    let through = |back: bool, from: Option<u32>| {
+        let mut at = vec![extra::next_heap(from, back)];
+        for _ in 0..4 {
+            at.push(extra::next_heap(at.last().copied(), back));
+        }
+        at
+    };
+    assert_eq!(through(false, None), [768, 1024, 2048, 2048, 2048]);
+    assert_eq!(through(true, Some(2048)), [1024, 768, 512, 512, 512]);
+    // (A size of the player's own, from another program.)
+    assert_eq!((extra::next_heap(Some(1536), false), extra::next_heap(Some(1536), true)), (2048, 1024));
+    assert_eq!((extra::next_heap(Some(4096), false), extra::next_heap(Some(4096), true)), (2048, 2048));
 }

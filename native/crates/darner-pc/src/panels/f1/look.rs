@@ -185,6 +185,8 @@ pub(super) enum Item {
     ImportSave,
     AutoDetect,
     ZipLogs,
+    BugBundle,
+    PhonePhotos,
     /// Opens the settings advisor (`super::studio`), where the benchmark is.
     Benchmark,
     /// Player profiles (`crate::panels::f1::base::profiles`): add one, and restart to choose who plays.
@@ -282,10 +284,12 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             "look.section.image",
             &[
                 "+light_estimate",
+                "+steady_light",
                 "+shadow_lift",
                 "exposure",
                 "color_temperature",
                 "gamma",
+                "+probe_light",
                 "+neutral_probe",
                 "+reflection_estimate",
                 "+fog_cap",
@@ -326,10 +330,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.language", &["language"]),
             ("look.section.output", &["+display_mode", "+monitor", "+hdr", "+hdr_paper_white", "+hdr_max_nits", "sync_interval", "+tearing", "+pace"]),
             ("look.section.start", &["+skip_intro", "+skip_start", "+dark_title"]),
-            ("look.section.power", &["+keep_awake", "+pause_idle", "+record_side", "+cores"]),
+            ("look.section.power", &["+keep_awake", "+pause_idle", "+record_side", "+cores", "+fast_sim"]),
             ("look.section.achievements", &["+achievements", "+pause_entries"]),
             ("look.section.screenshots", &["+screenshot_folder"]),
-            ("look.section.sound", &["+dsp_gain"]),
+            ("look.section.sound", &["+quiet_behind", "+dsp_gain"]),
         ],
     ),
     (
@@ -378,8 +382,11 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 "look.section.camera",
                 &[
                     "first_person",
+                    "first_person_prompt",
                     "+view_notice",
                     "+view_key",
+                    "+mod_keys",
+                    "+f10_key",
                     "first_person_fov",
                     "first_person_vehicle_fov",
                     "third_person_fov",
@@ -406,7 +413,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 "look.section.dualsense",
                 &[
                     "+ds_haptics", "+ds_haptics_boost", "+ds_triggers", "+ds_speed_limiter", "+ds_trigger_strength", "+ds_aim_trigger", "+ds_shoot_trigger",
-                    "+ds_brake_trigger", "+ds_gas_trigger", "+ds_stiffness", "+ds_speaker", "+ds_speaker_volume", "+ds_phone", "+ds_police_radio",
+                    "+ds_brake_trigger", "+ds_gas_trigger", "+ds_stiffness", "+ds_gyro", "+ds_speaker", "+ds_speaker_volume", "+ds_phone", "+ds_police_radio",
                     "+ds_mute_button", "+ds_lightbar", "+ds_lightbar_first", "+ds_lightbar_second", "+ds_police_lights", "+ds_wanted_stars",
                 ],
             ),
@@ -429,6 +436,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "+vibration_damage",
                     "+vibration_crashes",
                     "+vibration_landings",
+                    "+vibration_gunfire",
                 ],
             ),
             (PAD_BINDINGS, &[]),
@@ -442,7 +450,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         // every tab ([`entries`]), not here.
         &[
             ("look.section.menu", &["*benchmark", "*see", "*text", "+menu_layout", "+menu_graphs"]),
-            ("look.section.folders", &["*home_folder", "*cache_folder", "*zip_logs"]),
+            ("look.section.folders", &["*home_folder", "*cache_folder", "*zip_logs", "*bug_bundle", "*phone_photos"]),
             ("look.section.shaders", &["+preload_workers"]),
         ],
     ),
@@ -1001,12 +1009,9 @@ fn set_profile(s: &mut State, to: usize) {
     }
 }
 
-/// Whether MOUSE AND KEYBOARD is fixed by what goes first: `DARNER_CONTROLS`
-/// (pad or mnk) or `DARNER_MNK`.
+/// Whether MOUSE AND KEYBOARD is fixed by what goes first: `DARNER_MNK`.
 fn mnk_fixed() -> Option<&'static str> {
-    if mouse::controls_mode() != mouse::ControlsMode::Auto {
-        Some("DARNER_CONTROLS")
-    } else if std::env::var_os("DARNER_MNK").is_some_and(|v| !v.is_empty()) && !super::by_menu("DARNER_MNK") {
+    if std::env::var_os("DARNER_MNK").is_some_and(|v| !v.is_empty()) && !super::by_menu("DARNER_MNK") {
         Some("DARNER_MNK")
     } else {
         None
@@ -1134,7 +1139,7 @@ fn tabs(s: &State) -> Vec<Tab> {
     tabs.insert(after_picture, Tab {
         name: "DLSS 5",
         sections: vec![Section {
-            title: "Neural rendering",
+            title: "neural.section",
             items: neural::rows().map(Item::Neural).collect(),
         }],
     });
@@ -1154,7 +1159,7 @@ fn tabs(s: &State) -> Vec<Tab> {
     // sections, Keyboard and mouse the controller's; Auto leaves out the keyboard's while a
     // pad is in hand. Search finds them all (anth_iv, 12-17).
     if s.menu.look.search.is_none() {
-        let mode = menu::value(s, "controls").or_else(|| std::env::var("DARNER_CONTROLS").ok()).unwrap_or_default();
+        let mode = menu::value(s, "controls").unwrap_or_default();
         let (no_keys, no_pad) = match mode.trim() {
             "pad" | "dualsense" => (true, false),
             "mnk" => (false, true),
@@ -1229,7 +1234,9 @@ fn tabs(s: &State) -> Vec<Tab> {
             if !matches!(page.name,"look.tab.picture"|"look.tab.advanced"|"DLSS 5") {continue}
             for section in &mut page.sections {
                 section.items.retain(|i|match *i {
-                    Item::Opt(o)=>simple(s.opts[o].def.key)&&!unused(s,&s.opts[o]),
+                    Item::Opt(o)=>simple(s.opts[o].def.key)&&!unused(s,&s.opts[o])
+                        // (NVIDIA's file for it is the player's to fetch. Without it the row does nothing.)
+                        &&(s.opts[o].def.key!="frame_warp"||crate::render::warp::there()),
                     Item::Start(n)=>matches!(super::extra::STARTS[n].key,
                         "picture_preset"|"aspect_ratio"|"ultrawide"|"ultrawide_scale"|"ray_tracing"|"ray_reconstruction"|"sharpener"|"shadow_lift"
                         // The menu's own layout: never only in Expert, or a column with its
@@ -1268,7 +1275,7 @@ fn tabs(s: &State) -> Vec<Tab> {
         for t in tabs.iter().filter(|t| t.name != QUICK) {
             for section in &t.sections {
                 for &item in &section.items {
-                    if !found.contains(&item) && named(&words, || format!("{} {}", label_of(s, item), t_section(section.title))) {
+                    if !found.contains(&item) && (named(&words, || format!("{} {}", label_of(s, item), t_section(section.title))) || of_languages(s, item, &words)) {
                         found.push(item);
                     }
                 }
@@ -1295,6 +1302,33 @@ fn named(words: &[String], name: impl Fn() -> String) -> bool {
         words.iter().all(|w| name.contains(w.as_str()))
     };
     !words.is_empty() && (has(name()) || (i18n::language() != "en" && has(i18n::in_english(&name))))
+}
+
+/// Whether the row is the language's and the words are in its name in any language, or in the name of one. It counts at once: whoever found the row by
+/// a word of his own language and took one step would have lost it, in a menu he cannot read.
+fn of_languages(s: &State, item: Item, words: &[String]) -> bool {
+    use crate::panels::f1::base::core::i18n;
+    let is = matches!(item, Item::Opt(o) if s.opts[o].def.key == "language");
+    let has = |name: &str| {
+        let name = name.to_lowercase();
+        words.iter().all(|w| name.contains(w.as_str()))
+    };
+    is && !words.is_empty() && (i18n::in_every("setting.language.label").chain(i18n::in_every("look.section.language")).any(has) || i18n::languages().any(|(_, name)| has(name)))
+}
+
+/// The menu speaks another language now: the search finds other rows, and the one it was chosen in stays picked.
+pub(super) fn speaks_anew(s: &mut State) {
+    if s.menu.look.search.is_none() {
+        return;
+    }
+    let all = tabs(s);
+    let tab = s.menu.look.tab;
+    let list = all.get(tab).filter(|t| t.name == SEARCH).and_then(|t| t.sections.first());
+    if let Some(at) = list.and_then(|l| l.items.iter().position(|i| matches!(*i, Item::Opt(o) if s.opts[o].def.key == "language")))
+        && let Some(row) = s.menu.look.row.get_mut(tab)
+    {
+        *row = at;
+    }
 }
 
 /// The letter a key puts in the search box: the keyboard layout's own where it is a letter
@@ -1340,6 +1374,21 @@ pub(super) fn found(s: &State) -> Vec<String> {
     let all = tabs(s);
     let results = all.iter().find(|tab| tab.name == SEARCH);
     results.iter().flat_map(|tab| &tab.sections).flat_map(|section| &section.items).map(|&item| label_of(s, item)).collect()
+}
+
+/// The name of the row that is picked among them.
+#[cfg(test)]
+pub(super) fn picked_found(s: &State) -> Option<String> {
+    let row = *s.menu.look.row.get(s.menu.look.tab)?;
+    tabs(s).get(s.menu.look.tab).filter(|tab| tab.name == SEARCH)?.sections[0].items.get(row).map(|&item| label_of(s, item))
+}
+
+/// Picks the row of an option among them.
+#[cfg(test)]
+pub(super) fn pick_found(s: &mut State, key: &str) {
+    let all = tabs(s);
+    let tab = all.len() - 1;
+    s.menu.look.row[tab] = all[tab].sections[0].items.iter().position(|i| matches!(*i, Item::Opt(o) if s.opts[o].def.key == key)).expect("found");
 }
 
 /// Every row that does nothing here: its page, its name and why.
@@ -1518,6 +1567,13 @@ fn shape_note(chosen: Option<(u32, u32)>, small: bool, at: usize) -> Option<&'st
 }
 
 #[test]
+fn fast_simulation_is_next_to_the_cpu_options() {
+    let (_, sections) = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").unwrap();
+    let (_, keys) = sections.iter().find(|(section, _)| *section == "look.section.power").unwrap();
+    assert!(keys.contains(&"+fast_sim"));
+}
+
+#[test]
 fn another_shape_is_offered_where_the_start_makes_one() {
     assert_eq!(shape_note(Some((2560, 1440)), false, 0), None);
     assert!(shape_note(Some((3840, 1600)), false, 0).is_some());
@@ -1533,6 +1589,8 @@ fn tools_item(key: &str) -> Option<Item> {
         "*cache_folder" => Item::Folder(true),
         // (On the bar too, which the simple view has not and the search does not look at.)
         "*zip_logs" => Item::ZipLogs,
+        "*bug_bundle" => Item::BugBundle,
+        "*phone_photos" => Item::PhonePhotos,
         // (Else only behind T, Tools, where nobody looks for it and the search does not go.)
         "*benchmark" => Item::Benchmark,
         _ => return None,
@@ -1550,6 +1608,8 @@ fn tools_action(item: Item) -> Option<&'static str> {
         Item::KeybindPresets => "look.keybinds",
         Item::AutoDetect => "look.auto",
         Item::ZipLogs => "look.zip_logs",
+        Item::BugBundle => "look.bug_bundle",
+        Item::PhonePhotos => "look.phone_photos",
         Item::Benchmark => "look.benchmark",
         Item::AddPlayer => "look.add_player",
         Item::SwitchPlayer => "look.switch_player",
@@ -1864,6 +1924,8 @@ fn run_action(s: &mut State, item: Item, armed: bool) {
         Item::KeybindPresets => super::tools::open_keybinds(),
         Item::AutoDetect => super::tools::run_auto(s),
         Item::ZipLogs => super::tools::zip_logs(s),
+        Item::BugBundle => super::tools::bug_bundle(s),
+        Item::PhonePhotos => super::tools::phone_photos(s),
         Item::Benchmark => {
             // (The page takes the keys: an open search box would have its letters.)
             if s.menu.look.search.take().is_some() {
@@ -2120,6 +2182,8 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         | Item::KeybindPresets
         | Item::AutoDetect
         | Item::ZipLogs
+        | Item::BugBundle
+        | Item::PhonePhotos
         | Item::Benchmark
         | Item::AddPlayer
         | Item::SwitchPlayer
@@ -2471,6 +2535,11 @@ fn left_button_down() -> bool {
     our_window().is_some() && unsafe { GetAsyncKeyState(0x01) } < 0
 }
 
+/// Whether the game is silent while another window is in front.
+pub(super) fn quiet_behind(on: bool) {
+    darner_sound::quiet_behind(on, || our_window().is_some(), super::base::folders::home().map(|home| home.join("quiet-outputs.txt")));
+}
+
 /// One of our windows in front, if one is.
 fn our_window() -> Option<windows_sys::Win32::Foundation::HWND> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -2771,7 +2840,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             }
             // The menu's actions are on the bar, not in a tab's rows; one put there would act
             // as on the bar.
-            Some(&item @ (Item::Export | Item::Import | Item::Restart(_) | Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow)) => {
+            Some(&item @ (Item::Export | Item::Import | Item::Restart(_) | Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::BugBundle | Item::PhonePhotos | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow)) => {
                 if act & CONFIRM != 0 {
                     run_action(s, item, armed);
                 }
@@ -2847,12 +2916,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(Item::Heap) => {
                 if act & RESET == 0 {
                     let now = super::extra::asked().or(super::extra::heap().flatten());
-                    let to = match now {
-                        Some(1024) if !back => 2048,
-                        Some(2048) if back => 1024,
-                        Some(mb @ (1024 | 2048)) => mb,
-                        _ => if back { 2048 } else { 1024 },
-                    };
+                    let to = super::extra::next_heap(now, back);
                     if Some(to) != now && !super::extra::set_heap(to) {
                         s.menu.note = Some(t("look.heap.refused").to_owned());
                     }
@@ -3147,8 +3211,8 @@ pub(super) fn text_names() -> Vec<&'static str> {
 
 fn heap_name(mb: Option<u32>) -> String {
     match mb {
-        Some(mb) => format!("{mb} MiB"),
-        None => format!("512 MiB ({})", t("look.heap.driver_default")),
+        Some(mb) if mb != 512 => format!("{mb} MiB"),
+        _ => format!("512 MiB ({})", t("look.heap.driver_default")),
     }
 }
 
@@ -3198,7 +3262,7 @@ fn view(s: &State) -> View {
                         pending,
                     }
                 }
-                item @ (Item::Export | Item::Import | Item::Restart(_) | Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow) => {
+                item @ (Item::Export | Item::Import | Item::Restart(_) | Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::BugBundle | Item::PhonePhotos | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow) => {
                     let key = action_key(item).unwrap_or_default();
                     Line::Row {
                         label: t(&format!("{key}.label")).to_owned(),
@@ -3354,8 +3418,9 @@ fn view(s: &State) -> View {
                 }
                 Item::Neural(k) => {
                     let r = neural::row(k);
+                    let values: Vec<String> = r.values.iter().map(|v| neural::choice_label(v)).collect();
                     Line::Row {
-                        label: neural::label(k), value: r.values[r.at].clone(), values: r.values,
+                        label: neural::label(k), value: values[r.at].clone(), values,
                         control: if matches!(k, "enabled" | "mask" | "ui") { Control::Switch(r.at == 1) } else { Control::Choice }, dim: false, pending: false,
                     }
                 }
@@ -3379,6 +3444,8 @@ fn view(s: &State) -> View {
                     let at = here.unwrap_or_else(|| super::extra::shown(s, i));
                     let fixed = super::extra::fixed(i);
                     let values: Vec<String> = o.values.iter().map(|v| super::picture::value_name(o.key, v.0, v.1)).collect();
+                    let pending = super::extra::fast_sim_pending(s, i);
+                    pending_any |= pending;
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
@@ -3386,7 +3453,7 @@ fn view(s: &State) -> View {
                         control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed || waiting(s, i).is_some(),
-                        pending: false,
+                        pending,
                     }
                 }
                 Item::See => Line::Row {
@@ -3432,7 +3499,8 @@ fn view(s: &State) -> View {
                                 Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
                                 _ => Control::Choice,
                             };
-                            let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
+                            let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_))
+                                || opt.def.key == "frame_warp" && crate::settings::warp_waits();
                             pending_any |= pending;
                             let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
                             let value = if !s.menu.look.expert && opt.wanted.is_none() {
@@ -3494,7 +3562,7 @@ fn view(s: &State) -> View {
                 notes,
             )
         }
-        Some(&item @ (Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow)) => {
+        Some(&item @ (Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::BugBundle | Item::PhonePhotos | Item::Benchmark | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow)) => {
             let key = tools_action(item).unwrap_or_default();
             (t(&format!("{key}.label")).to_owned(), t(&format!("{key}.about")).to_owned(), Vec::new(), Vec::new())
         }
@@ -3625,7 +3693,7 @@ fn view(s: &State) -> View {
         }
         Some(&Item::Neural(k)) => {
             let r = neural::row(k);
-            let options = r.values.into_iter().enumerate().map(|(i,v)| (v, i == r.at)).collect();
+            let options = r.values.into_iter().enumerate().map(|(i,v)| (neural::choice_label(&v), i == r.at)).collect();
             (neural::label(k), r.help, options, vec![crate::panels::f1::base::gpu::dlss::neural::status()])
         }
         Some(Item::Heap) => {
@@ -3665,6 +3733,7 @@ fn view(s: &State) -> View {
                 || super::lighting::locked(o.key)
                 || (o.key == "ds_haptics" && crate::panels::f1::base::modules::gameinput::dualsense_haptics_live())
                 || super::extra::live_row(o.key)
+                || super::base::ours::at_once(o.key)
                 || darner_input::dualsense::is(o.key)
             {
                 Vec::new()
@@ -4105,6 +4174,7 @@ fn waiting_card(s: &State, tabs: &[Tab], chinese: bool) -> Option<dmenu::Waiting
             Item::Console => {
                 !menu::console_fixed() && menu::series_s(s) != (crate::panels::f1::base::console::current() == crate::panels::f1::base::console::Console::SeriesS)
             }
+            Item::Start(i) => super::extra::fast_sim_pending(s, i),
             Item::Folder(cache) => !super::tools::folder_fixed(cache) && super::tools::folder_pending(cache),
             _ => false,
         };
@@ -4152,7 +4222,7 @@ fn upscaler_on(s: &State) -> bool {
 pub(super) fn simple(key: &str) -> bool {
     matches!(
         key,
-        "resolution" | "frame_rate" | "frame_generation" | "frame_generator" | "reflex"
+        "resolution" | "frame_rate" | "frame_generation" | "frame_generator" | "reflex" | "frame_warp"
             | "upscaler" | "upscaler_mode" | "upscaler_sharpening" | "texture_detail" | "motion_blur" | "exposure" | "color_temperature" | "gamma" | "reflection_quality" | "scaling_mode"
     )
 }

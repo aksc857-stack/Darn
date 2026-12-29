@@ -268,6 +268,9 @@ pub const USER_POSTFX_STRIPS: u32 = 0x10f;
 /// with b [`super::Tables::unordered_shift_base`].
 pub const USER_RAW_SHIFTS: u32 = 0x110;
 pub const USER_FRAMES: u32 = 0x111;
+/// `RootType::Other` code of a user-data dword the host sets for the two programs of `strands.rs`: how wide a strand of hair is to be at least, as a
+/// part of two drawn pixels (the bits of a float), or nought for the title's own way.
+pub const USER_STRANDS: u32 = 0x112;
 pub const GLASS_SMUDGE_SLOT_MASK: u32 = 0x00FF_FFFF;
 pub const GLASS_SMUDGE_FULL_BIT: u32 = 1 << 31;
 
@@ -411,6 +414,8 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    /// The program itself discards pixels: not only at the loops' limit.
+    pub kills: bool,
     /// Every view the program writes is coherent for the whole card ([`super::set_radeon`]).
     pub coherent_views: bool,
     /// A compute shader with this thread-group size.
@@ -508,6 +513,7 @@ impl Shader {
             table_samplers: Vec::new(),
             flags: 0,
             ordered_views: false,
+            kills: false,
             coherent_views: false,
             threads: None,
             wave_size: None,
@@ -886,7 +892,7 @@ impl Shader {
     ) -> V {
         // (Asked before the index is one for all lanes: `set_radeon`.)
         let nonuniform = nonuniform
-            || !matches!(index, V::Const(_)) && super::radeon() == Some(super::Radeon::Rdna2) && super::by_hash::current_hash() == DECALS_CUT;
+            || !matches!(index, V::Const(_)) && super::radeon().is_some_and(super::Radeon::is_rdna2) && super::by_hash::current_hash() == DECALS_CUT;
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -979,6 +985,7 @@ impl Shader {
         let zero = self.m.i32(0);
         let kill = self.m.cmp(block, pred::EQ, keep, zero);
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
+        self.kills = true;
     }
 
     /// A mesh program of up to 128 threads and triangles as one of 32 threads, for a host of 32-lane waves, where it can be
@@ -1065,11 +1072,12 @@ impl Shader {
                 self.fold_mesh();
             }
             // Nothing but its colours comes of the program, so the tests before it leave what tests after it would: said to the host for
-            // every such program of the pack, as the ready pack does. (Coverage, depth, the two bounded depths, stencil.)
+            // every such program of the pack, as the ready pack does. (Coverage, depth, the two bounded depths, stencil.) A lane stopped at the
+            // loops' limit still leaves no colour then, and what it leaves in the depth is of no account.
             if super::lean()
                 && self.pixel
                 && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
-                && self.m.lean_writes_outputs_alone()
+                && self.m.lean_writes_outputs_alone(!self.kills)
             {
                 self.flags |= flags::EARLY_DEPTH;
             }
@@ -1077,6 +1085,8 @@ impl Shader {
             if self.pixel && super::radeon().is_some() {
                 self.m.views_of_the_first_lane(VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed));
             }
+            #[cfg(test)]
+            TEST_FLAGS.set(self.flags);
             let used = self.m.usage();
             // (A skip is a wave operation the lowering knew nothing of.)
             if used.wave_ops {
@@ -1612,6 +1622,12 @@ impl Shader {
         }
         Some(self.m.md_node(list))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The flags of the program last finished on this thread.
+    pub(super) static TEST_FLAGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

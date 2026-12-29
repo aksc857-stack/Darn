@@ -38,7 +38,7 @@ const fn nothing(key: &'static str, why: &'static str) -> Row {
 }
 
 pub static ROWS: &[Row] = &[
-    now("card_budget", "DARNER_CARD_BUDGET_MB", &["", "4096", "6144", "8192", "10240", "12288", "16384", "20480"]),
+    now("card_budget", "DARNER_CARD_BUDGET_MB", &["", "4096", "5120", "6144", "7168", "8192", "9216", "10240", "11264", "12288", "14336", "16384", "18432", "20480", "22528"]),
     now("rrb", "DARNER_RRB", &["0", "1"]),
     Row {
         key: "host_cache",
@@ -53,7 +53,7 @@ pub static ROWS: &[Row] = &[
     now("advisor", "DARNER_ADVISOR", &["1", "0"]),
     now("fps_line", "DARNER_FPS_LINE", &["1", "0"]),
     now("cores", "DARNER_CORES", &["free", "ccd"]),
-    now("fog_filter", "DARNER_FOG_FILTER", &["0", "1"]),
+    now("fog_filter", "DARNER_FOG_FILTER", &["1", "0"]),
     now("water_filter", "DARNER_WATER_FILTER", &["0", "1"]),
     always("rebar", "The game writes straight into the card's memory. The renderer needs that and has no other way."),
     always("wc_no_back", "Only the few pictures the game itself reads are copied back."),

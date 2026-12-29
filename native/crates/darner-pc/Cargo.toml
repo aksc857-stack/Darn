@@ -22,8 +22,17 @@ vipt-probe = []
 # local lights, with full traversal outside the grid. Both require depth >= 2.
 # DARNER_VIPT_GI=visible also tests the runner-up when the strongest
 # candidate is blocked. A maximum of one emitter contributes per hit.
-# DARNER_VIPT_SAMPLES=4 opts into four stratified screen samples on rough
-# receivers in secondary mode. The normal shader uses one.
+# DARNER_VIPT_GI=indirect uses visible and tries the second diffuse hit
+# only when the first receives no local light. Requires depth >= 2.
+# DARNER_VIPT_GI=reflections adds validated off-screen mirror hits
+# to indirect, including the primary surface's colored specular response.
+# DARNER_VIPT_SDR_DITHER=1 reduces excess final SDR composite noise.
+# Independent of lighting. 'probe' only reports the active amplitude.
+# DARNER_VIPT_TEMPORAL=1 accumulates only validated, rough screen diffuse
+# in secondary mode. No history is allocated by default.
+# In secondary mode DARNER_VIPT_SAMPLES=2 pairs opposite azimuths on
+# rough receivers. 4 uses a full 2x2 grid. The default is one screen ray.
+# The additional samples never repeat the off-screen light path.
 vipt = ["vipt-probe"]
 # The bench kit drives the program from outside (src/bench_remote): never in one for players.
 bench-remote = ["darner-input/bench-remote"]
@@ -58,6 +67,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_EventLog",
     "Win32_System_IO",
     "Win32_System_Kernel",
     "Win32_System_LibraryLoader",

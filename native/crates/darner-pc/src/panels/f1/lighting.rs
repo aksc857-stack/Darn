@@ -3,7 +3,7 @@
 //! one way this build works, and the variables `darner run` sets from the menu's file
 //! ([`lighting_choices`]).
 //!
-//! What each drives (crate `darner-gpu`): `ambient` (Light estimate, Neutral probe light,
+//! What each drives (crate `darner-gpu`): `ambient` (Light estimate, by probes, Neutral probe light,
 //! Reflection estimate, Fog cap, Foliage speck fix), `mirror` (Mirror light), `planes` (Gray
 //! shadow lift, live), `lighting_passes` and `pipeline::make` (Water light, Heap defrag and
 //! heat haze, Distant RT shadows), `rt_mode` (Ray tracing). Exposure is the base's own row
@@ -77,7 +77,7 @@ const NOT_HERE: &[&str] = &["repainted_textures"];
 /// shown value decides, not the running mode: set ray tracing OFF and they can be changed at
 /// once; they apply at once, but act only once ray tracing is off, which takes a start.
 const RAYS_OFF_ONLY: &[&str] =
-    &["light_estimate", "neutral_probe", "reflection_estimate", "fog_cap", "chroma_scrub", "mirror_light"];
+    &["light_estimate", "probe_light", "neutral_probe", "reflection_estimate", "fog_cap", "chroma_scrub", "mirror_light"];
 
 /// Whether `key` is dimmed for `ray_tracing`, the Ray tracing row's value. Light estimate
 /// stays open with `DARNER_AMBIENT_RT` (`band`), which keeps it at work with rays too.
@@ -103,7 +103,7 @@ pub(super) fn rays_note(s: &super::State, key: &str) -> Option<&'static str> {
 /// readers in `darner-gpu` read their variable again when F1 sets it
 /// (`crate::panels::f1::base::core::live`: root constants and per-draw levels, no pipeline).
 const LIVE: &[&str] =
-    &["shadow_lift", "light_estimate", "neutral_probe", "reflection_estimate", "fog_cap", "chroma_scrub", "mirror_light"];
+    &["shadow_lift", "light_estimate", "probe_light", "neutral_probe", "reflection_estimate", "fog_cap", "chroma_scrub", "mirror_light"];
 
 /// Whether the row's value cannot be changed here ([`BASE_WAY`], [`NOT_HERE`]).
 pub(super) fn locked(key: &str) -> bool {
@@ -149,6 +149,7 @@ pub(super) fn set_live(key: &str, value: &str) -> bool {
 /// The rows `darner run` hands to the layer as variables: (row, variable).
 const VARIABLES: &[(&str, &str)] = &[
     ("light_estimate", "DARNER_AMBIENT"),
+    ("probe_light", "DARNER_AMBIENT_PROBES"),
     ("shadow_lift", "DARNER_SHADOW_LIFT"),
     ("neutral_probe", "DARNER_PROBE_NEUTRAL"),
     ("reflection_estimate", "DARNER_AMBIENT_SPECULAR"),

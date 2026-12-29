@@ -64,7 +64,12 @@ static MAKING_FIRST: Look = Look { about: "native.make.first", ..MAKING };
 /// Starts the game's Windows program. `console`: which one the command line says it is, before the menu's choice. `log`: this start's; the program's own
 /// lies beside it.
 pub(crate) fn start(game: &Path, console: Option<crate::Console>, log: Option<&Path>) -> Result<()> {
+    // (Mods' loaders beside this program are for the game, whose program loads them itself.)
+    card::windows_own_libraries_for_the_start();
     let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned())).context("this program's folder")?;
+    if let Some(others) = card::of_others(&beside) {
+        println!("native         files of mods or other programs beside darner.exe: {others}");
+    }
     let folder = beside.join("native");
     if parts::PARTS.is_empty() && !folder.is_dir() {
         bail!("this build of darner.exe was made without the game's Windows program");
@@ -125,10 +130,19 @@ pub(crate) fn is_on(asked: Option<&str>, kept: Option<&str>) -> bool {
 
 fn native(game: &Path, console: Option<crate::Console>, beside: &Path, folder: &Path, log: Option<&Path>, threads: usize, cvv: bool) -> Result<()> {
     let program = folder.join(PROGRAM);
-    let build = blake3::hash(&std::fs::read(game).with_context(|| format!("reading {}", game.display()))?).to_hex();
+    let bytes = std::fs::read(game).with_context(|| format!("reading {}", game.display()))?;
+    let build = blake3::hash(&bytes).to_hex();
     if build.as_str() != BUILD {
-        bail!("this is another version of the game than the native program is for (its BLAKE3 is {build})");
+        // (Which file it was tells a second copy of the game from one that something changed.)
+        bail!(
+            "{} is another version of the game than the native program is for, or was changed ({} bytes, its BLAKE3 is {build})",
+            game.display(),
+            bytes.len()
+        );
     }
+    drop(bytes);
+    // (Where a start ends without a word, the log says how far it came.)
+    println!("native         the game's file is the right one; the card is asked");
     let card = card::ask(cvv)?;
     if let Some(why) = card::without_resizable_bar(&card, cvv) {
         println!("native         no Resizable BAR ({why}): what the processor writes goes to the card by copies, which is slower");
@@ -155,6 +169,7 @@ fn native(game: &Path, console: Option<crate::Console>, beside: &Path, folder: &
         {
             return Ok(());
         }
+        println!("native         the card is all right; Darner's own files are looked at");
         let written = parts::write(folder, parts::PARTS)?;
         if !written.is_empty() {
             println!("native         wrote {} to {}", written.join(", "), folder.display());

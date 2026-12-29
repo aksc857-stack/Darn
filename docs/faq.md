@@ -16,7 +16,7 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 ### 2. Is Ray Tracing on by default? What does Series S vs Series X change?
 - **Ray Tracing:** **F1 > Picture > Ray tracing** is **hardware** by default; **off** is there for weaker cards (takes effect at the next start). It needs DXR tier 1.1. On a card without it the game runs with ray tracing off.
 - **Console:** **F1 > Picture > Console** (next start), or `--console series-s` / `--console series-x` on `darner.exe run`, which wins over the menu. Without either, Series X. The first start picks one from your card ([Setup §3](setup-and-quickstart.md#3-settings-the-f1-menu)); 8 GB cards play Series S.
-- **Resolution:** **F1 > Picture > Resolution** (next start): `1280x720`, `1664x936`, `1920x1080`, `2560x1440`, `3440x1440`, `5120x1440` or `3840x2160`; Native also has `2560x1080`, `3840x1600`, `5120x2160` and the sizes of 16:10 screens. Also `$env:DARNER_RESOLUTION`. On Series S without DLSS, keep `1920x1080` or smaller: larger sizes stop at the start.
+- **Resolution:** **F1 > Picture > Resolution** (next start): `1280x720`, `1664x936`, `1920x1080`, `2560x1440`, `3440x1440`, `5120x1440` or `3840x2160`; Native also has `2560x1080`, `3840x1080`, `3840x1200`, `3840x1600`, `5120x2160` and the sizes of 16:10 screens. Also `$env:DARNER_RESOLUTION`. On Series S without DLSS, keep `1920x1080` or smaller: larger sizes stop at the start.
 - **Upscaler Off** draws the scene at the full output size on Series X (up to 3840x2160); on Series S at the game's own two thirds. **native DLAA** in the upscaler mode row is DLSS at the full output size.
 - Short on video memory? See [Setup: Memory](setup-and-quickstart.md#memory-for-cards-with-less-video-memory).
 
@@ -67,7 +67,7 @@ Releases ship `darner.exe` alone. The `.cmd` files, `launch.ps1`, `options.ini`,
 
 ### 7. How do I switch between Gamepad and Keyboard/Mouse?
 - **Automatic (default):** controllers work; mouse and keyboard stay off until you turn on **F1 > Controls > Mouse and keyboard** (at once, kept in `controls.ini`), after which both work together. **Direct mouse aim** (1:1 camera) is on by default.
-- **Gamepad only or keyboard and mouse only:** **F1 > Controls > Input mode** (`Auto`, `Keyboard & Mouse`, `Gamepad`, `DualSense (native)`; next start), or `$env:DARNER_CONTROLS = 'pad'` (or `'mnk'`). Button icons: **Button prompts** (`Auto`, `Xbox`, `PlayStation`, keyboard keys) in the same tab.
+- **Gamepad only or keyboard and mouse only:** **F1 > Controls > Input mode** (`Auto`, `Keyboard & Mouse`, `Gamepad`, `DualSense (native)`; next start). Button icons: **Button prompts** (`Auto`, `Xbox`, `PlayStation`, keyboard keys) in the same tab.
 - Controller remaps, paddles, macros and Create + button combos: **F1 > Controls > Controller bindings**. See [Controls & Input](controls-and-input.md).
 
 ---
@@ -103,7 +103,7 @@ Key bindings are not context-sensitive: if one key is on several actions, every 
 ---
 
 ### 13. How do I report a bug?
-Use **F1 > Zip logs for a bug report** (on the bar under the list; or `darner.exe zip-logs`). It zips the newest logs and settings with your user name taken out and shows the zip in File Explorer. Check it, then attach it to an issue at [git.gtahub.st/TrustNo1/Darner/issues](https://git.gtahub.st/TrustNo1/Darner/issues) or post it on the Darner Fluxer server.
+Use **F1 > Zip logs for a bug report** (on the bar under the list; or `darner.exe zip-logs`). It zips the newest logs and settings with your user name taken out and shows the zip in File Explorer. Check it, then attach it to an issue at [git.gtahub.st/TrustNo1/Darner/issues](https://git.gtahub.st/TrustNo1/Darner/issues) or post it on the Darner Fluxer server. For a picture defect, press **Ctrl+F12** where it shows and attach the bug bundle instead: it has the picture and the logs ([what is in it](troubleshooting-and-crashes.md#a-picture-defect-the-bug-bundle)).
 
 ---
 

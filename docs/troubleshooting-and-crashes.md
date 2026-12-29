@@ -32,7 +32,7 @@ Both are in the Darner folder: `%LOCALAPPDATA%\darner`, unless you picked anothe
 
 ### A. Device removed (`0x887A0005`) or device hung (`0x887A0006`)
 - **On NVIDIA GPUs:** Almost always caused by NVIDIA's default **512 MiB shader heap** filling up.
-  - **Fix:** the start sets it for you. With the heap below 1024 MiB, darner raises it to 2048 MiB, or 1024 MiB on an 8 GB card (Windows asks for an administrator's yes) and starts again. If you answered no, a `nv-heap-declined` file in the Darner folder stops further tries: delete it, or set **F1 > Memory > NVIDIA shader heap** (it also asks for Administrator rights; takes effect at the next start).
+  - **Fix:** the start sets it for you. With the heap below 1024 MiB, darner raises it to 2048 MiB, or 1024 MiB on an 8 GB card (Windows asks for an administrator's yes) and starts again. If you answered no, a `nv-heap-declined` file in the Darner folder stops further tries: delete it, or set **F1 > Memory > NVIDIA shader heap** (it also asks for Administrator rights; takes effect at the next start). A size chosen there is kept, 512 or 768 MiB too: that may leave a small card a little more room, and a lost device is then the sign to go back to 1024.
   - By hand, from **PowerShell as Administrator**:
     ```powershell
     & "C:\path\to\game\darner.exe" nv-profile --mb 2048
@@ -75,8 +75,8 @@ Both are in the Darner folder: `%LOCALAPPDATA%\darner`, unless you picked anothe
 - **Fix:** make sure the Darner folder can be written (free space, no antivirus block), and remove `DARNER_SHADER_REPLACE` from your environment unless you mean to use your own folder. A `shader-replace` folder beside `darner.exe` (an older package's) is not used. To run a source build's `target\release\darner.exe` in place, see [Running a source build in place](../README.md#running-a-source-build-in-place).
 
 ### E. The Window Opens and Closes Immediately
-- **Cause:** usually `darner.exe` is not beside `game_scarlett_master.exe`. Started with nothing after its name, darner looks for the game there (else in the folder `DARNER_GAME_DIR` names).
-- **Fix:** put `darner.exe` into the game's folder, beside `game_scarlett_master.exe`, and start it again. On a double click the window stays open with the error (`No game_scarlett_master.exe beside this program ...`) until you press Enter. To read any other start error, run `darner.exe` from an open Command Prompt window in the game folder.
+- **Cause:** usually `darner.exe` is not beside `game_scarlett_master.exe`. Started with nothing after its name, darner looks for the game there (else in the folder `DARNER_GAME_DIR` names), then asks for the game's folder once.
+- **Fix:** put `darner.exe` into the game's folder, beside `game_scarlett_master.exe`, and start it again, or choose the game's folder when the start asks for it. On a double click the window stays open with the error (`No game_scarlett_master.exe beside this program ...`) until you press Enter. To read any other start error, run `darner.exe` from an open Command Prompt window in the game folder.
 
 ---
 
@@ -198,6 +198,19 @@ If your issue isn't solved above, bundle your logs. The zip masks common Windows
    - Which console you run as (**F1 > Picture > Console**: Series X or Series S)
 
 **What the zip holds:** every `*.log` and `*.txt` in the Darner folder's `logs\` (and in a `logs\` beside or above `darner.exe`, if there is one), `controls.ini`, `truekeys.ini` with TrueKeys' own logs of the last two runs (`truekeys-run<N>.log`, written only with `log = on` in it), each title's `crashes.log`, `settings.ini`, `menu_style.ini` (F1's other rows) and `trainer.ini` (the trainer's switches and keys), and the text files beside the compiled pipelines (`static-samplers.txt`, `quad-pipelines.txt`, `drawn-pipelines.txt`, under `cache/pipelines/` in the zip). Compiled pipelines, saves and Aftermath dumps are not included.
+
+### A picture defect: the bug bundle
+
+Stand where the defect shows and press **Ctrl+F12** (or **F1 > Folders > Bug bundle for a picture defect**). A note says where the zip was written: `darner-bug-bundle-<date>.zip`, in the same folder as the log zip. Plain **F12** still takes a screenshot. The zip stays on your PC until you attach it yourself.
+
+- `summary.txt`: version, card, driver, resolution, the picture settings, camera, place, clock, weather, whether Ray Reconstruction and frame generation are on, what was left out and why.
+- `picture.png`: the finished picture, without Darner's menu and notes. With DLSS or FSR frame generation it is also without the game's interface.
+- `scene.txt`: a scene that goes back to the spot. Set `DARNER_SCENE` to its path.
+- `logs/` and the settings files: what the log zip takes, with your account name and computer name masked.
+
+This zip is at most 45 MiB, so it can be attached where 50 MB is the limit. Saves are never included.
+
+A second zip beside it, `darner-bug-bundle-<date>-upscaler.zip`, has what DLSS or FSR was given for that frame (`color`, `depth`, `motion`) and what it made (`output`), as raw rows in `.bin` with a `.json` that says size and format. It can be up to 160 MiB: attach it when somebody asks for it. With the game's own upscaler there is none.
 
 ### What the first lines of `play.log` say
 

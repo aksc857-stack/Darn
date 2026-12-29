@@ -729,6 +729,9 @@ fn a_kept_texture_comes_back_from_gpu_visible_memory_without_a_read() {
         drop(released);
         captures
     };
+    assert_eq!(f.card.snapshot_stats(), (0, 0), "no memory is made while the books are held");
+    // (The books are free again: making room for rows needs them now and then.)
+    let captures: Vec<_> = captures.into_iter().filter_map(|a| f.set_aside(a)).collect();
     assert_eq!(captures.len(), 1, "captured on eviction");
     for capture in captures {
         f.card.send_capture(capture);
@@ -879,6 +882,8 @@ fn p_release_evict(f: &Files, handle: u64) {
         drop(released);
         captures
     };
+    // (The books are free again: making room for rows needs them now and then.)
+    let captures: Vec<_> = captures.into_iter().filter_map(|a| f.set_aside(a)).collect();
     assert!(captures.is_empty());
     for capture in captures {
         f.card.send_capture(capture);
@@ -938,6 +943,8 @@ fn a_restored_texture_released_before_it_is_made_is_not_kept() {
         drop(released);
         captures
     };
+    // (The books are free again: making room for rows needs them now and then.)
+    let captures: Vec<_> = captures.into_iter().filter_map(|a| f.set_aside(a)).collect();
     for capture in captures {
         f.card.send_capture(capture);
     }
@@ -954,6 +961,69 @@ fn a_restored_texture_released_before_it_is_made_is_not_kept() {
     assert_eq!(books.store.kept_bytes, 0);
     assert_eq!(books.store.host.resident_bytes, 0);
     drop(books);
+    b.quiet();
+}
+
+/// A texture that waits for room in RAM counts from the start and only so many bytes may wait; one that is wanted again, or that the cache has no
+/// room for any more, is let go; and cleaning gives no memory back itself.
+#[test]
+fn what_waits_for_its_snapshot_counts_and_is_let_go() {
+    let Some(b) = Bench::new() else { return };
+    let file = File::new(described(3, 256, 256, 1, 9, 98), 14);
+    let f = &b.port;
+    let host_allowed = f.books().store.host.allowed();
+    if host_allowed < file.layout.size {
+        println!("skipped: host cache budget is {host_allowed} bytes");
+        return;
+    }
+    let range = file.range(Kind::Whole, 0, Some(4));
+    let load = || {
+        let handle = f.hand_out(&range);
+        if f.wants_reads(handle) {
+            b.read(handle, 0, &file.tiled, true);
+        }
+        f.issued(handle);
+        f.settle();
+        handle
+    };
+    let evict = |handle: u64| {
+        f.release(handle);
+        f.frame();
+        let evicted = f.books().store.trim(0);
+        assert_eq!(evicted.len(), 1);
+        let mut books = f.books();
+        let allowed = books.store.host.allowed();
+        f.take_evicted(&mut books, evicted, allowed, true, &mut Vec::new())
+    };
+    let waiting = || (f.counts.capturing.load(Relaxed), f.counts.capture_bytes.load(Relaxed));
+    // Too much waits already.
+    f.counts.capture_bytes.store(CAPTURE_PENDING_MAX, Relaxed);
+    assert!(evict(load()).is_empty());
+    f.counts.capture_bytes.store(0, Relaxed);
+    // It counts before anybody has made room, and no longer once it is wanted again.
+    let mut asides = evict(load());
+    assert_eq!((asides.len(), waiting()), (1, (1, asides[0].held)));
+    let again = load();
+    assert!(f.set_aside(asides.remove(0)).is_none());
+    assert_eq!((waiting(), f.card.snapshot_stats()), ((0, 0), (0, 0)));
+    // The limit went down while it waited.
+    let mut asides = evict(again);
+    f.card.snapshot_set_limit(0);
+    assert!(f.set_aside(asides.remove(0)).is_none());
+    assert_eq!((waiting(), f.card.snapshot_stats()), ((0, 0), (0, 0)));
+    f.card.snapshot_set_limit(host_allowed);
+    // One that is kept, until its time is over: cleaning drops it from the cache, and its memory goes later.
+    for a in evict(load()) {
+        f.card.send_capture(f.set_aside(a).expect("room"));
+    }
+    f.settle();
+    assert_eq!((waiting(), f.books().store.host.entries.len()), ((0, 0), 1));
+    let made = f.card.snapshot_stats().0;
+    f.books().store.host.started = Instant::now().checked_sub(2 * HOST_TTL).expect("a PC that runs for a minute");
+    f.trim();
+    assert_eq!((f.books().store.host.entries.len(), f.card.snapshot_stats()), (0, (made, 0)));
+    f.card.snapshot_trim();
+    assert_eq!(f.card.snapshot_stats(), (0, 0));
     b.quiet();
 }
 
@@ -978,4 +1048,22 @@ fn zero_host_budget_never_allocates_snapshots() {
     assert!(f.books().store.host.entries.is_empty());
     assert_eq!(f.card.snapshot_stats(), (0, 0));
     b.quiet();
+}
+
+#[test]
+fn a_wait_for_the_books_is_told_of() {
+    let books = std::sync::Mutex::new(());
+    let told = || super::slow::sums()[super::On::Books as usize];
+    let held = books.lock().unwrap();
+    std::thread::scope(|s| {
+        let waits = s.spawn(|| {
+            let before = told();
+            drop(super::lock_timed(&books));
+            told() - before
+        });
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        drop(held);
+        // (The thread may have begun late: half of it is enough.)
+        assert!(waits.join().unwrap() >= 30_000_000);
+    });
 }

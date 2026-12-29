@@ -2,6 +2,8 @@
 //! and resolve run on the same list as NGX. Only an explicit witness
 //! requests a readback. See secondary.rs for producer ordering.
 use super::*;
+#[path = "vipt_temporal.rs"]
+pub(in crate::render) mod temporal;
 use crate::render::{
     desc::Stage,
     passes::{self, Is, plain, texture, turn},
@@ -14,13 +16,21 @@ const FLOAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const SLOTS: usize = 4;
 
 // Keep the low-cost shader as a separate PSO. A runtime branch inside
-// the four-sample kernel would still change the one-sample register cost.
-fn four_samples() -> bool {
-    static FOUR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FOUR.get_or_init(|| {
-        let on = std::env::var_os("DARNER_VIPT_SAMPLES").as_deref() == Some(std::ffi::OsStr::new("4"));
-        tracing::info!("VIPT diffuse screen samples on rough surfaces: {}", if on { 4 } else { 1 });
-        on
+// the multi-sample kernel would still change the one-sample register cost.
+fn screen_samples(value: Option<&str>) -> u32 {
+    match value {
+        Some("2") => 2,
+        Some("4") => 4,
+        _ => 1,
+    }
+}
+
+fn samples() -> u32 {
+    static COUNT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let n = screen_samples(std::env::var("DARNER_VIPT_SAMPLES").ok().as_deref());
+        tracing::info!("VIPT diffuse screen samples on rough surfaces: {n}");
+        n
     })
 }
 
@@ -278,7 +288,11 @@ impl Lighting {
         if pool.len() == SLOTS {
             return Ok(None);
         }
-        let slot = Arc::new(Mutex::new(Slot::new(device, size, self.secondary.is_some())?));
+        let (reflections, weighted) = self.secondary.as_ref().map_or((false, false), |s| {
+            let state = s.lock().unwrap_or_else(|e| e.into_inner());
+            (state.reflections(), state.weighted())
+        });
+        let slot = Arc::new(Mutex::new(Slot::new(device, size, self.secondary.is_some(), reflections, weighted)?));
         pool.push(slot.clone());
         Ok(Some(slot))
     }
@@ -298,6 +312,7 @@ impl Lighting {
         frame: u64,
         exposure: f32,
         reset: bool,
+        history: temporal::Request<'_>,
     ) -> Option<Output> {
         if self.disabled.load(Relaxed) {
             return None;
@@ -403,7 +418,23 @@ impl Lighting {
         // Order inline reads after the AS writes that fed this picture.
         rays::barrier(list);
         self.counts.lock().unwrap_or_else(|e| e.into_inner())[12] += 1;
-        Some(slot.record(&r.device, list, &words, reads, scene.addresses, sample))
+        let f0 = &found.surfaces[2];
+        let head_on = (slot.reflections && fits(f0) && f0.view_format(28, false, 0) == Some(28)
+            && f0.id != face.id && f0.id != color.id && f0.id != depth.id)
+            .then_some((&f0.resource, DXGI_FORMAT_R8G8B8A8_UNORM));
+        if head_on.is_some() && sample.as_ref().is_some_and(|s| s.params[3] >> 5 == 5) {
+            words[15] |= secondary::refinements();
+        }
+        let temporal = sample.as_ref().and_then(|s| match history.prepare(&r.device, found, &mut slot, s, &words) {
+            Ok(active) => active,
+            Err(why) => {
+                if frame % 300 == 0 {
+                    tracing::warn!("VIPT temporal: retaining current screen light: {why}");
+                }
+                None
+            }
+        });
+        Some(slot.record(&r.device, list, &words, reads, scene.addresses, sample, head_on, temporal))
     }
 }
 
@@ -414,6 +445,9 @@ pub(in crate::render) struct Output {
 }
 
 pub(crate) struct Slot {
+    history: Option<Box<temporal::History>>,
+    reflections: bool,
+    weighted: bool,
     control: Option<Control>,
     size: [u32; 2],
     trace: passes::Pass,
@@ -423,18 +457,31 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
-    fn new(device: &ID3D12Device, size: [u32; 2], secondary: bool) -> Result<Self, String> {
+    fn new(device: &ID3D12Device, size: [u32; 2], secondary: bool, reflections: bool, weighted: bool) -> Result<Self, String> {
         const LOCAL_SUN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_LOCAL_SUN.dxil"));
         let trace = if secondary {
             const HIT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SECOND_TRACE.dxil"));
             const FOUR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_FOUR_TRACE.dxil"));
-            passes::Pass::with_buffers(device, if four_samples() { FOUR } else { HIT }, 24, 7, 2, [3, 2])?
+            const MIRROR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_MIRROR_TRACE.dxil"));
+            const WIDE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_MIRROR_FOUR.dxil"));
+            let code = match (reflections, samples() > 1) {
+                (true, true) if weighted => include_bytes!(concat!(env!("OUT_DIR"), "/vipt_WEIGHTED_FOUR.dxil")).as_slice(),
+                (true, false) if weighted => include_bytes!(concat!(env!("OUT_DIR"), "/vipt_WEIGHTED_TRACE.dxil")).as_slice(),
+                (true, true) => WIDE,
+                (true, false) => MIRROR,
+                (false, true) => FOUR,
+                (false, false) => HIT,
+            };
+            passes::Pass::with_buffers(device, code, 24, 7, 2, [3, 2])?
         } else {
             passes::Pass::with_buffers(device, TRACE, 20, 7, 2, [2, 0])?
         };
         let rgba = || texture(device, size, FLOAT);
         Ok(Self {
+            reflections,
+            weighted,
             control: None,
+            history: None,
             size,
             trace,
             resolve: passes::Pass::new(device, if secondary { LOCAL_SUN } else { RESOLVE }, 20, 9, 5)?,
@@ -449,11 +496,12 @@ impl Slot {
 
     fn prepare_secondary(&mut self, device: &ID3D12Device, verify: bool) -> Result<(), String> {
         if verify && self.control.is_none() {
-            self.control = Some(Control::new(device)?);
+            self.control = Some(Control::new(device, self.reflections, self.weighted)?);
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record(
         &mut self,
         device: &ID3D12Device,
@@ -462,6 +510,8 @@ impl Slot {
         reads: [Option<passes::Seen<'_>>; 7],
         scenes: [u64; 2],
         sample: Option<secondary::Sample>,
+        head_on: Option<passes::Seen<'_>>,
+        temporal: Option<temporal::Frame<'_>>,
     ) -> Output {
         let groups = self.size.map(|n| n.div_ceil(8));
         let [a, b] = &self.samples;
@@ -482,8 +532,27 @@ impl Slot {
             let mut params = [0; 24];
             params[..20].copy_from_slice(words);
             params[20..].copy_from_slice(&s.params);
+            // Only the trace sees bit 1. Resolve still reads the original
+            // distance-guide flag from words[15], including in the control.
+            if samples() == 2 {
+                params[15] |= 2;
+            }
             let [gate, data, pool] = s.buffers;
-            p.run_with(device, list, &params, &reads, &rays, &[scenes[0], scenes[1], gate, data, pool], groups);
+            // The trace variant reads the same opaque F0 source as guides.
+            // Keep the distance SRV and all other inputs intact for resolve.
+            let mut trace_reads = reads;
+            if self.reflections {
+                if let Some((tex, _)) = head_on {
+                    turn(list, tex, Is::Home, Is::Read);
+                    trace_reads[5] = head_on;
+                } else if params[23] >> 5 == 5 {
+                    params[23] = (params[23] & 31) | (4 << 5);
+                }
+            }
+            p.run_with(device, list, &params, &trace_reads, &rays, &[scenes[0], scenes[1], gate, data, pool], groups);
+            if let Some((tex, _)) = head_on {
+                turn(list, tex, Is::Read, Is::Home);
+            }
             if s.verify() { rays::barrier(list); }
         } else {
             self.trace.run_with(device, list, words, &reads, &rays, &scenes, groups);
@@ -499,13 +568,17 @@ impl Slot {
         all[7] = Some(rays[0]);
         all[8] = Some(rays[1]);
         clock::part("VIPT resolve");
-        self.resolve.run(device, list, words, &all, &writes, groups);
-        if let Some((control, s)) = self.control.as_mut().zip(sample.as_ref().filter(|s| s.verify())) {
-            clock::part("VIPT single-ray control");
-            control.measure(device, list, words, &all, &writes, s);
+        let proof = self.control.as_mut().zip(sample.as_ref().filter(|s| s.verify()));
+        if let (Some(t), Some(h), Some(s)) = (temporal, self.history.as_mut(), sample.as_ref()) {
+            h.run(device, list, t, &all, &writes, &s.buffers[..2], groups, proof);
         } else {
-            for (t, _) in writes {
-                turn(list, t, Is::Written, Is::Home)
+            self.resolve.run(device, list, words, &all, &writes, groups);
+            if let Some((control, s)) = proof {
+                control.measure(device, list, words, &all, &writes, s, None);
+            } else {
+                for (t, _) in writes {
+                    turn(list, t, Is::Written, Is::Home)
+                }
             }
         }
         for &(t, _) in all.iter().flatten() {
@@ -530,36 +603,49 @@ struct Control {
 }
 
 impl Control {
-    fn new(device: &ID3D12Device) -> Result<Self, String> {
+    fn new(device: &ID3D12Device, reflections: bool, weighted: bool) -> Result<Self, String> {
         const MEASURE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_PROOF_TRACE.dxil"));
         const FOUR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_FOUR_PROOF.dxil"));
         const CONTROL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_CONTROL.dxil"));
         const CHECK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_WITNESS.dxil"));
+        const MIRROR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_MIRROR_PROOF.dxil"));
+        const WIDE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_MIRROR_FOUR_PROOF.dxil"));
+        let code = match (reflections, samples() > 1) {
+            (true, true) if weighted => include_bytes!(concat!(env!("OUT_DIR"), "/vipt_WEIGHTED_FOUR_PROOF.dxil")).as_slice(),
+            (true, false) if weighted => include_bytes!(concat!(env!("OUT_DIR"), "/vipt_WEIGHTED_PROOF.dxil")).as_slice(),
+            (true, true) => WIDE,
+            (true, false) => MIRROR,
+            (false, true) => FOUR,
+            (false, false) => MEASURE,
+        };
         let rgba = || texture(device, [5, 5], FLOAT);
         Ok(Self {
-            trace: passes::Pass::with_buffers(device, if four_samples() { FOUR } else { MEASURE }, 24, 7, 2, [3, 2])?,
+            trace: passes::Pass::with_buffers(device, code, 24, 7, 2, [3, 2])?,
             resolve: passes::Pass::with_buffers(device, CONTROL, 20, 9, 5, [1, 1])?,
             compare: passes::Pass::with_buffers(device, CHECK, 1, 10, 0, [1, 1])?,
             targets: [rgba()?, rgba()?, rgba()?, rgba()?, texture(device, [5, 5], rr::FORMATS[3])?],
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn measure(
         &mut self,
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList7,
-        words: &[u32; 20],
-        inputs: &[Option<passes::Seen<'_>>; 9],
+        words: &[u32],
+        inputs: &[Option<passes::Seen<'_>>],
         result: &[passes::Seen<'_>; 5],
         sample: &secondary::Sample,
+        temporal: Option<&mut passes::Pass>,
     ) {
+        clock::part("VIPT single-ray control");
         let control: [_; 5] = std::array::from_fn(|i| (&self.targets[i], result[i].1));
         for (t, _) in control {
             turn(list, t, Is::Home, Is::Written);
         }
         let buffers = &sample.buffers[..2];
         let pixels = if (sample.params[3] >> 2) & 7 > 1 { secondary::MAX_COMPARE } else { 0 };
-        self.resolve.run_with(device, list, words, inputs, &control, buffers, [1 + pixels.div_ceil(64), 1]);
+        temporal.unwrap_or(&mut self.resolve).run_with(device, list, words, inputs, &control, buffers, [1 + pixels.div_ceil(64), 1]);
         rays::barrier(list);
         let both: [_; 10] = std::array::from_fn(|i| Some(if i < 5 { result[i] } else { control[i - 5] }));
         for &(t, _) in both.iter().flatten() {
@@ -685,10 +771,190 @@ mod tests {
     }
 
     #[test]
+    fn only_the_two_supported_grids_select_extra_screen_rays() {
+        for (value, n) in [(None, 1), (Some("1"), 1), (Some("2"), 2), (Some("3"), 1), (Some("4"), 4)] {
+            assert_eq!(screen_samples(value), n);
+        }
+    }
+
+    #[test]
+    fn screen_footprint_and_secondary_terms_are_independent_before_rr() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let device = &gpu.device;
+        let size = [9, 9];
+        let upload = rays::own_buffer(device, 9 * 256).unwrap();
+        let image = |fmt, pixel: &[u8], centre: &[u8], radius: usize, edge: bool| {
+            let resource = texture(device, size, fmt).unwrap();
+            let mut rows = vec![0; 9 * 256];
+            for y in 0usize..9 {
+                for x in 0usize..9 {
+                    let at = y * 256 + x * pixel.len();
+                    let active = if edge { x > 4 } else { x.abs_diff(4).max(y.abs_diff(4)) <= radius };
+                    rows[at..at + pixel.len()].copy_from_slice(if active { centre } else { pixel });
+                }
+            }
+            gpu.write_buffer(&upload, 0, &rows);
+            gpu.copy_rows(&resource, &upload, fmt, size, 256, true);
+            resource
+        };
+        let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let solid = |fmt, px: &[u8]| image(fmt, px, px, 0, false);
+        let hdr = solid(rgba, &[255; 4]);
+        let depth = solid(DXGI_FORMAT_R32_FLOAT, &1f32.to_le_bytes());
+        let step = image(DXGI_FORMAT_R32_FLOAT, &1f32.to_le_bytes(), &0.5f32.to_le_bytes(), 0, true);
+        let albedo = solid(rgba, &[255; 4]);
+        let paint = image(rgba, &[255; 4], &[64, 128, 255, 255], 0, true);
+        let n = solid(rgba, &[255, 0, 0, 255]);
+        let f = solid(rgba, &[0, 255, 15, 128]);
+        let mirror = solid(FLOAT, &[0; 8]);
+        // Read the mathematical output before the UAV rounds to FP16.
+        let targets = |i: usize| match i {
+            0 => DXGI_FORMAT_R32G32B32A32_FLOAT,
+            4 => rr::FORMATS[3],
+            _ => FLOAT,
+        };
+        let out: [_; 5] = std::array::from_fn(|i| texture(device, size, targets(i)).unwrap());
+        let writes: [_; 5] = std::array::from_fn(|i| (&out[i], targets(i)));
+        let shader = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_LOCAL_SUN.dxil"));
+        let mut resolve = passes::Pass::new(device, shader, 20, 9, 5).unwrap();
+        let mut camera = [0; 20];
+        camera[..4].copy_from_slice(&[9, 9, 0, 1f32.to_bits()]);
+        camera[16] = 1f32.to_bits();
+        // With a flat receiver the per-pixel denominator is exactly 25.
+        // Include a bright impulse, coherent lights, depth and albedo
+        // boundaries and a local term, which must not enter the footprint.
+        for (case, red, kind, radius) in [
+            ("single", 0x3a40u16, 0u16, 0),
+            ("pair", 0x3640, 0, 0),
+            ("bright", 0x4800, 0, 0),
+            ("limited", 0x4800, 0, 0),
+            ("detail", 0x3400, 0, 1),
+            ("group", 0x3400, 0, 1),
+            ("field", 0x3400, 0, 4),
+            ("step", 0x3a40, 0, 0),
+            ("paint", 0x3a40, 0, 0),
+            ("local", 0x3800, 0xbc00, 0),
+        ] {
+            camera[15] = if matches!(case, "limited" | "detail") { 32 } else { 0 };
+            let ray = image(FLOAT, &[0; 8], &[red, 0, 0, kind].map(u16::to_le_bytes).concat(), radius, false);
+            let d = if case == "step" { &step } else { &depth };
+            let a = if case == "paint" { &paint } else { &albedo };
+            let reads = [
+                Some((&hdr, rgba)),
+                Some((d, DXGI_FORMAT_R32_FLOAT)),
+                Some((a, rgba)),
+                None,
+                Some((&n, rgba)),
+                None,
+                Some((&f, rgba)),
+                Some((&ray, FLOAT)),
+                Some((&mirror, FLOAT)),
+            ];
+            gpu.run(|list| {
+                for &(t, _) in reads.iter().flatten() {
+                    turn(list, t, Is::Home, Is::Read);
+                }
+                for &(t, _) in &writes {
+                    turn(list, t, Is::Home, Is::Written);
+                }
+                resolve.run(device, list, &camera, &reads, &writes, [2, 2]);
+                for &(t, _) in &writes {
+                    turn(list, t, Is::Written, Is::Home);
+                }
+                for &(t, _) in reads.iter().flatten() {
+                    turn(list, t, Is::Read, Is::Home);
+                }
+            });
+            gpu.copy_rows(&out[0], &upload, targets(0), size, 256, false);
+            let bytes = gpu.read_buffer(&upload, 0, 9 * 256);
+            let mut field = [[0f32; 9]; 9];
+            for (y, row) in field.iter_mut().enumerate() {
+                for (x, v) in row.iter_mut().enumerate() {
+                    let at = y * 256 + x * 16;
+                    *v = f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) - 1.;
+                    let dx = x.abs_diff(4);
+                    let dy = y.abs_diff(4);
+                    let centre = dx == 0 && dy == 0;
+                    let nearby = dx.max(dy) <= 2;
+                    let overlap = |k: usize| (4usize.saturating_sub(k)).min(3) as f32;
+                    let expected = match case {
+                        "local" => {
+                            if centre {
+                                0.5
+                            } else {
+                                0.
+                            }
+                        }
+                        "field" => 0.25,
+                        "group" | "detail" => 0.25 * overlap(dx) * overlap(dy) / 25.,
+                        _ if !nearby => 0.,
+                        "step" => {
+                            if x > 4 {
+                                0.
+                            } else {
+                                (25. / 32.) / ((7 - x) * 5) as f32
+                            }
+                        }
+                        "paint" if x > 4 => (64. / 255.) / 32.,
+                        "pair" => 1. / 64.,
+                        "limited" => if centre { 8. / 25. } else { 0.4 / 25. },
+                        "bright" => {
+                            if centre {
+                                8. / 25.
+                            } else {
+                                1. / 25.
+                            }
+                        }
+                        _ => 1. / 32.,
+                    };
+                    assert!((*v - expected).abs() < 2e-6, "{case} {x} {y} {v} vs {expected}");
+                }
+            }
+            eprintln!(
+                "VIPT footprint {case}: centre {}, inner {}, corner {}, sum {}",
+                field[4][4],
+                field[4][3],
+                field[2][2],
+                field.iter().flatten().sum::<f32>()
+            );
+        }
+        // The extra shiny-pixel guard changes amplitude only. A second
+        // agreeing sample, a guide discontinuity or a miss retains detail.
+        let spec = solid(rgba, &[255; 4]);
+        let miss = solid(DXGI_FORMAT_R16_FLOAT, &0x4400u16.to_le_bytes());
+        for (flag, radius, distance, expected) in [(0,0,0xbc00u16,0.5), (32,0,0xbc00,0.12), (32,1,0xbc00,0.5), (5,0,0xfbff,0.5)] {
+            camera[15]=flag;
+            let shine=image(FLOAT, &[0,0,0,distance].map(u16::to_le_bytes).concat(),
+                &[0x3800,0x3400,0x3000,distance].map(u16::to_le_bytes).concat(),radius,false);
+            let reads = [
+                Some((&hdr, rgba)), Some((&depth, DXGI_FORMAT_R32_FLOAT)), Some((&albedo,rgba)), Some((&spec,rgba)),
+                Some((&n,rgba)), Some((&miss,DXGI_FORMAT_R16_FLOAT)), Some((&f,rgba)), Some((&mirror,FLOAT)), Some((&shine,FLOAT)),
+            ];
+            gpu.run(|list| {
+                for &(t,_) in reads.iter().flatten() { turn(list,t,Is::Home,Is::Read); }
+                for &(t,_) in &writes { turn(list,t,Is::Home,Is::Written); }
+                resolve.run(device,list,&camera,&reads,&writes,[2,2]);
+                for &(t,_) in &writes { turn(list,t,Is::Written,Is::Home); }
+                for &(t,_) in reads.iter().flatten() { turn(list,t,Is::Read,Is::Home); }
+            });
+            gpu.copy_rows(&out[0],&upload,targets(0),size,256,false);
+            let rgb=gpu.read_buffer(&upload,4*256+4*16,12);
+            for (i,c) in rgb.chunks_exact(4).enumerate() {
+                let added=f32::from_le_bytes(c.try_into().unwrap())-1.;
+                assert!((added-expected/(1<<i) as f32).abs()<2e-6, "flag {flag} {added}");
+            }
+            gpu.copy_rows(&out[4],&upload,targets(4),size,256,false);
+            let guide=gpu.read_buffer(&upload,4*256+4*2,2);
+            assert_eq!(guide, if distance==0xfbff {0x4400u16} else {0x3c00u16}.to_le_bytes());
+        }
+        assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
     fn only_a_resolved_change_counts_towards_diffuse_coverage() {
         let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
         let device = &gpu.device;
-        let mut control = Control::new(device).unwrap();
+        let mut control = Control::new(device, false, false).unwrap();
         let buffer = |n| rays::own_buffer(device, n).unwrap();
         let texel = |format, data: &[u8]| {
             let t = texture(device, [1, 1], format).unwrap();
@@ -707,6 +973,9 @@ mod tests {
         // Rough receivers leave their mirror RGB free for the screen
         // samples, even if the primary diffuse ray returned local light.
         let mirror = texel(FLOAT, &[0x3000u16,0x3000,0x3000,0].map(u16::to_le_bytes).concat());
+        // A pre-exposed reflection at t=3 and a coloured specular guide.
+        let reflected = texel(FLOAT, &[0x3800u16, 0x3800, 0x3800, 0xc200].map(u16::to_le_bytes).concat());
+        let metal = texel(FLOAT, &[0x3800u16, 0x3400, 0, 0].map(u16::to_le_bytes).concat());
         let gate = buffer(32);
         gpu.write_buffer(&gate, 0, &1u32.to_le_bytes());
         // The first FP16 comparison pair follows the reserved lighting inputs.
@@ -724,21 +993,23 @@ mod tests {
         let result: [_; 5] = std::array::from_fn(|i| texture(device, [1, 1], targets(i)).unwrap());
         // RGB 0.125 -> 0.25 -> 0.5 changes the resolved pixel twice.
         // RGB 1 -> 2 -> 4 is completely absorbed by the 80% energy cap.
-        for (one, two, last, expected) in [(0x3000u16, 0x3400u16, 0x3800u16, 1), (0x3c00, 0x4000, 0x4400, 0)] {
-            let ray = [last, last, last, 0xc000].map(u16::to_le_bytes).concat();
+        for (one, two, last, expected) in [(0x3000u16, 0x3400u16, 0x3800u16, 1), (0x3c00, 0x4000, 0x4400, 0), (0, 0, 0x3000, 1)] {
+            let shiny = one == 0;
+            let ray = [last, last, last, if shiny { 0xbc00 } else { 0xc000 }].map(u16::to_le_bytes).concat();
             let diffuse = texel(FLOAT, &ray);
             let reads = [
                 Some((&hdr, rgba)),
                 Some((&depth, DXGI_FORMAT_R32_FLOAT)),
                 Some((&albedo, rgba)),
-                Some((&spec, rgba)),
+                Some(if shiny { (&metal, FLOAT) } else { (&spec, rgba) }),
                 Some((&normal, rgba)),
                 None,
                 Some((&surface, rgba)),
                 Some((&diffuse, FLOAT)),
-                Some((&mirror, FLOAT)),
+                Some((if shiny { &reflected } else { &mirror }, FLOAT)),
             ];
-            let row = [0, 0, one, one, one, two, two, two].map(u16::to_le_bytes).concat();
+            let words = if shiny { [0, 0, 7, 0, 0x4200, 0, 0, 0] } else { [0, 0, one, one, one, two, two, two] };
+            let row = words.map(u16::to_le_bytes).concat();
             let mut initial = vec![0u8; first as usize + 16];
             initial[8] = 1;
             initial[counts] = 1;
@@ -766,7 +1037,14 @@ mod tests {
                     turn(list, t, Is::Read, Is::Home);
                 }
             });
-            if expected == 1 {
+            if shiny {
+                let read = buffer(256);
+                gpu.copy_rows(&result[0], &read, FLOAT, [1, 1], 256, false);
+                // One white pixel + 0.125 diffuse + [0.25, 0.125, 0] reflection.
+                assert_eq!(gpu.read_buffer(&read, 0, 6), [0x3d80u16, 0x3d00, 0x3c80].map(u16::to_le_bytes).concat());
+                gpu.copy_rows(&result[4], &read, targets(4), [1, 1], 256, false);
+                assert_eq!(gpu.read_buffer(&read, 0, 2), 0x4200u16.to_le_bytes());
+            } else if expected == 1 {
                 let rgb = buffer(256);
                 gpu.copy_rows(&result[0], &rgb, FLOAT, [1, 1], 256, false);
                 // One white pixel + 0.5 local + 0.125 screen. The
@@ -775,7 +1053,13 @@ mod tests {
             }
             let read = gpu.read_buffer(&data, counts as u64, 32);
             let words: Vec<_> = read.chunks_exact(4).map(|p| u32::from_le_bytes(p.try_into().unwrap())).collect();
-            assert_eq!(words[..7], [1, 1, expected, expected, expected, expected, 0]);
+            if shiny {
+                let metrics = secondary::MEASURED - 512 * 28;
+                let subsets = gpu.read_buffer(&data, (metrics + 40 * 4) as u64, 12);
+                assert_eq!(subsets, [1u32; 3].map(u32::to_le_bytes).concat());
+            }
+            let gain = if shiny { 0 } else { expected };
+            assert_eq!(words[..7], [1, 1, gain, expected, expected, expected, 0]);
         }
         assert!(gpu.complaints().is_empty());
     }

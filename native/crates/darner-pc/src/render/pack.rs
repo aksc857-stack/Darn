@@ -592,7 +592,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&file);
     }
 
-    /// The one program of ours that has a raw form is also one of those a newer usual form runs in the place of ([`super::super::renewed`]).
+    /// A newer usual form ([`super::super::renewed`]) stays out of the raw pack, whatever program is in that. (Ours have no raw form today; packs before had this one.)
     #[test]
     fn a_newer_program_does_not_take_the_place_of_a_raw_form() {
         const HASH: u64 = 0xf0c9_1b4d_2578_f5bf;

@@ -55,17 +55,21 @@ struct Choice {
     part: u32,
 }
 
-/// How much is drawn if nothing is said. (F1 names it in `Target::layer_default`.)
-const PART: f32 = 2.0 / 3.0;
+/// How much `who` draws if nothing is said: DLSS all of it (DLAA), FSR two thirds each way.
+fn usual_part(who: Who) -> f32 {
+    if who == Who::Dlss { 1.0 } else { 2.0 / 3.0 }
+}
 
+/// The same for the upscaler that is chosen now. (F1 names it.)
 pub(crate) fn part_unsaid() -> f64 {
-    f64::from(PART)
+    f64::from(usual_part(meant(ASKED.load(Relaxed), Who::there)))
 }
 
 const NOTHING: u32 = u32::MAX;
 /// The number of the choice in the settings.
 static ASKED: AtomicU32 = AtomicU32::new(NOTHING);
-static ASKED_PART: AtomicU32 = AtomicU32::new(PART.to_bits());
+/// How much is to be drawn, as the bits of a float; [`NOTHING`]: as the upscaler does by itself.
+static ASKED_PART: AtomicU32 = AtomicU32::new(NOTHING);
 /// What the engine was told; nothing before it asks.
 static TAKEN: Mutex<Option<Choice>> = Mutex::new(None);
 
@@ -75,7 +79,7 @@ pub(crate) fn ask(which: Option<u32>) {
 }
 
 pub(crate) fn ask_part(part: Option<f64>) {
-    ASKED_PART.store((part.unwrap_or(f64::from(PART)).clamp(0.2, 1.0) as f32).to_bits(), Relaxed);
+    ASKED_PART.store(part.map_or(NOTHING, |part| (part.clamp(0.2, 1.0) as f32).to_bits()), Relaxed);
 }
 
 /// Whether the player wants one of ours, as far as is known before there is a card: whether it is to be had shows later.
@@ -96,7 +100,12 @@ fn meant(which: u32, there: impl Fn(Who) -> bool) -> Who {
 
 fn asked() -> Choice {
     let who = meant(ASKED.load(Relaxed), Who::there);
-    Choice { who, part: if who == Who::Own { crate::scale::wished() } else { ASKED_PART.load(Relaxed) } }
+    Choice { who, part: if who == Who::Own { crate::scale::wished() } else { part_for(who, ASKED_PART.load(Relaxed)) } }
+}
+
+/// What `who` draws where `said` was asked for.
+fn part_for(who: Who, said: u32) -> u32 {
+    if said == NOTHING { usual_part(who).to_bits() } else { said }
 }
 
 /// Those of ours were looked for: one that is not there will not come in this start.
@@ -325,6 +334,15 @@ mod tests {
         assert_eq!((drawn(2560, 1.0), drawn(1440, 1.0)), (2560, 1440));
         assert_eq!((drawn(2560, 2.0 / 3.0), drawn(1440, 2.0 / 3.0)), (1704, 960));
         assert_eq!((drawn(1080, 1.0), drawn(4, 0.5)), (1080, 8));
+    }
+
+    #[test]
+    fn unasked_dlss_draws_all_of_the_picture_and_fsr_two_thirds() {
+        let drawn = |who, said| f32::from_bits(part_for(who, said));
+        assert_eq!((drawn(Who::Dlss, NOTHING), drawn(Who::Fsr, NOTHING)), (1.0, 2.0 / 3.0));
+        // What the player chose counts for both.
+        let half = 0.5f32.to_bits();
+        assert_eq!((drawn(Who::Dlss, half), drawn(Who::Fsr, half)), (0.5, 0.5));
     }
 
     #[test]

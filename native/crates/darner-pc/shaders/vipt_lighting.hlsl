@@ -4,13 +4,42 @@
 // full_pt/path.hlsl: place, shown, onward (USE_PICTURE), together.
 // Experimental. A mirror sample and a bounded diffuse path from
 // supported off-screen hits. One diffuse bounce by default.
+#if defined(TEMPORAL) || defined(TEMPORAL_CONTROL)
+#define WITH_HISTORY
+#ifdef TEMPORAL_CONTROL
+#define CONTROL
+#else
+#define LOCAL_SUN
+#endif
+#endif
+// Separate PSOs keep the ordinary trace's resource and register costs.
+#if defined(WEIGHTED_TRACE) || defined(WEIGHTED_PROOF) || defined(WEIGHTED_FOUR) || defined(WEIGHTED_FOUR_PROOF)
+#define WEIGHTED_LAMPS
+#define MIRROR_TRACE
+#endif
+#if defined(WEIGHTED_FOUR) || defined(WEIGHTED_FOUR_PROOF)
+#define FOUR_TRACE
+#endif
+#if defined(WEIGHTED_PROOF) || defined(WEIGHTED_FOUR_PROOF)
+#define PROOF_TRACE
+#endif
+#if defined(MIRROR_TRACE) || defined(MIRROR_PROOF) || defined(MIRROR_FOUR) || defined(MIRROR_FOUR_PROOF)
+#define REFLECTION_TRACE
+#define SECOND_TRACE
+#endif
+#if defined(MIRROR_PROOF) || defined(MIRROR_FOUR_PROOF)
+#define PROOF_TRACE
+#endif
+#if defined(MIRROR_FOUR) || defined(MIRROR_FOUR_PROOF)
+#define FOUR_TRACE
+#endif
 #ifdef FOUR_PROOF
 #define PROOF_TRACE
 #endif
-#if defined(FOUR_TRACE) || defined(PROOF_TRACE)
+#if (defined(FOUR_TRACE) || defined(PROOF_TRACE)) && !defined(SECOND_TRACE)
 #define SECOND_TRACE
 #endif
-#if defined(SECOND_TRACE) || defined(CONTROL)
+#if defined(SECOND_TRACE) || defined(CONTROL) || defined(WITH_HISTORY)
 #include "vipt_frame.hlsli"
 RWByteAddressBuffer snapshot : register(u0, space1);
 #endif
@@ -19,7 +48,7 @@ RWByteAddressBuffer snapshot : register(u0, space1);
 ByteAddressBuffer orderOK : register(t2, space1);
 RWByteAddressBuffer triangles : register(u1, space1);
 #endif
-#ifdef CONTROL
+#if defined(CONTROL) || defined(WITH_HISTORY)
 ByteAddressBuffer orderOK : register(t0, space1);
 #endif
 cbuffer Frame : register(b0) {
@@ -30,6 +59,10 @@ cbuffer Frame : register(b0) {
     float nearZ; float bias; float2 jitter;
 #ifdef SECOND_TRACE
     uint records; uint poolBytes; uint highTick; uint mode;
+#elif defined(WITH_HISTORY)
+    row_major float4x4 toPrevious;
+    float2 mvScale, previousJitter;
+    uint continuous, vectorsJittered, statistics, reserved;
 #endif
 };
 Texture2D<float4> hdr : register(t0);
@@ -37,7 +70,12 @@ Texture2D<float> depth : register(t1);
 Texture2D<float4> albedo : register(t2);
 Texture2D<float4> specular : register(t3);
 Texture2D<float4> normal : register(t4);
+#ifdef REFLECTION_TRACE
+// Trace does not read the distance guide. Resolve retains its original t5.
+Texture2D<float4> headOn : register(t5);
+#else
 Texture2D<float> distanceIn : register(t5);
+#endif
 Texture2D<float4> surface : register(t6);
 
 float linearDepth(int2 p) { return nearZ / (depth[p] + bias); }
@@ -132,6 +170,9 @@ float4 shown(float3 o, float3 d, float t) {
 
 #ifdef SECOND_TRACE
 #include "vipt_secondary.hlsli"
+#ifdef REFLECTION_TRACE
+#include "vipt_reflection.hlsli"
+#endif
 #endif
 
 [numthreads(8,8,1)]
@@ -172,33 +213,46 @@ void main(uint2 id : SV_DispatchThreadID) {
         diff = shown(o,d,intersect(o,d));
 #endif
         float3 r = reflect(-eye,n);
-        float distance = intersect(o,r);
-        if (nr.w < 0.4) mir = shown(o,r,distance);
+#ifdef REFLECTION_TRACE
+        [branch] if ((mode >> 5) == 5 && nr.w >= 0 && nr.w < ((flags&4) ? 0.58 : 0.4)) {
+            mir = reflectOutside(id,o,eye,n,nr.w);
+        } else
+#endif
+        {
+            float t = intersect(o,r);
+            if (nr.w < 0.4) mir = shown(o,r,t);
+            mir.w = t > 0 ? t : 65504;
+        }
 #if defined(FOUR_TRACE) || defined(FOUR_PROOF)
-        else {
+        if (nr.w >= 0.4 && mir.w>=0) {
             // The broad diffuse lobe can otherwise project one bright
             // screen hit across a whole patch. Stratify both dimensions,
             // keeping the same pixel, footprint and normalization.
             float3 screen = diff.w < 0 ? 0 : diff.rgb;
-            [loop] for (uint k = 1; k < 4; ++k) {
-                float2 offset = float2(k & 1u,k >> 1) * 0.5;
+            // Take the diagonal pair or all four strata. Pairing azimuth
+            // and squared radius puts ray two in the opposite half of
+            // both dimensions. Choose the count before looking at energy:
+            // a bright hit and a miss must have the same sampling weight.
+            uint count = (flags & 2) ? 2 : 4;
+            [loop] for (uint k = 1; k < count; ++k) {
+                float2 offset = count == 2 ? float2(0.5,0.5) : float2(k & 1u,k >> 1) * 0.5;
                 float3 dir = cosineSample(n,frac(xi + offset));
                 screen += shown(o,dir,intersect(o,dir)).rgb;
             }
+            screen *= count == 2 ? 0.5 : 0.25;
             // Only the original ray estimates off-screen transport.
             // Here the mirror lobe is inactive. Its unused RGB can hold
             // the screen estimate without changing the RR distance.
             if (diff.w < 0) {
                 if (any(screen > 0)) {
-                    mir.rgb = screen * 0.25;
+                    mir.rgb = screen;
                     diff.w = -2;
                 }
             } else {
-                diff.rgb = screen * 0.25;
+                diff.rgb = screen;
             }
         }
 #endif
-        mir.w = distance > 0 ? distance : 65504;
     }
     diffuseRay[id] = diff;
     mirrorRay[id] = mir;
@@ -211,6 +265,12 @@ RWTexture2D<float4> diffuseOut : register(u1);
 RWTexture2D<float4> specularOut : register(u2);
 RWTexture2D<float4> normalOut : register(u3);
 RWTexture2D<float> hitOut : register(u4);
+
+#include "vipt_peaks.hlsli"
+#ifdef WITH_HISTORY
+static const uint HISTORY_STATS = METRICS + 7*28;
+#include "vipt_temporal.hlsli"
+#endif
 
 [numthreads(8,8,1)]
 void main(uint2 id : SV_DispatchThreadID) {
@@ -226,7 +286,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         if (index >= min(MAX_COMPARE,snapshot.Load(COMPARE))) return;
         row = compareRow(index);
         uint4 data = snapshot.Load4(row);
-        id = uint2(data.x & 65535, data.x >> 16);
+        id = uint2(data.x & 65535, (data.x & ~(WEIGHT_ROW | PROFILE_ROW)) >> 16);
         terms = data.yzw;
     } else {
         // The first group keeps the selected ray and 24 neighbours.
@@ -236,12 +296,19 @@ void main(uint2 id : SV_DispatchThreadID) {
     }
 #endif
     if (any(id >= size)) return;
+#ifdef TEMPORAL
+    // Invalid pixels cannot be read as history in the next picture.
+    irradianceOut[id] = 0;
+    receiverOut[id] = 0;
+    materialOut[id] = 0;
+#endif
     float4 color = hdr[id], a = albedo[id], s = specular[id], nr = normal[id];
-    float dist = flags != 0 ? distanceIn[id] : 65504;
+    float dist = (flags&1) != 0 ? distanceIn[id] : 65504;
     if (opaque(id,nr.xyz)) {
         float z = linearDepth(id);
         float3 sum = 0;
         float4 brightest = 0;
+        float nextPower=0, centrePower=0;
 #if defined(LOCAL_SUN) || defined(CONTROL)
         float3 localSun = 0;
 #endif
@@ -261,7 +328,7 @@ void main(uint2 id : SV_DispatchThreadID) {
                 float3 term = w * (bounced.w == -2 ? mirrorRay[at].rgb : (bounced.w < 0 ? 0 : bounced.rgb));
                 if (i == 0 && j == 0 && bounced.w < 0) {
 #ifdef CONTROL
-                    if (!row && all(id == selected)) {
+                    if (!row && all(id == selected) && mirrorRay[id].w >= 0) {
                         // Depth two compares to one. Longer paths compare to
                         // the identical first two hits. Quantize once, like the
                         // real FP16 ray texture, after applying exposure.
@@ -284,7 +351,10 @@ void main(uint2 id : SV_DispatchThreadID) {
                 if (i != 0 || j != 0) {
                     float3 received = a.rgb * term;
                     float power = max(received.r, max(received.g, received.b));
+                    nextPower=max(nextPower,min(power,brightest.w));
                     brightest = power > brightest.w ? float4(term, power) : brightest;
+                } else {
+                    centrePower=peakEnergy(a.rgb*term);
                 }
                 weight += w;
             }
@@ -296,22 +366,65 @@ void main(uint2 id : SV_DispatchThreadID) {
         float3 received = a.rgb * rest;
         float limit = max(received.r, max(received.g, received.b))
             + max(0, max(color.r, max(color.g, color.b))) / preExposure;
+        // Preserve the central sample and any neighbouring highlight
+        // supported by another tap. Only tighten the borrowed peak.
+        bool limited=false;
+        if ((flags&32) && weight>=8 && brightest.w>0) {
+            float ratio=peakRatio(brightest.w,max(nextPower,centrePower),0.4*peakEnergy(max(color.rgb,0))/preExposure,4);
+            limited=ratio*brightest.w<min(brightest.w,limit);
+            limit=min(limit,ratio*brightest.w);
+        }
         if (brightest.w > limit) sum = rest + brightest.rgb * (limit / brightest.w);
         float4 mirror = mirrorRay[id];
-        float3 light = a.rgb * (sum / max(weight,1));
+        float3 screen = sum / max(weight,1);
+#ifdef WITH_HISTORY
+        screen = accumulateScreen(id,screen,z,nr,a.rgb,color.rgb);
+#endif
+        float3 light = a.rgb * screen;
         // 65504 is a miss. Keep a valid current RR distance for that pixel.
         if (mirror.w > 0 && mirror.w < 65504) {
             light += s.rgb * mirror.rgb * saturate(1 - nr.w / 0.4);
             dist = mirror.w;
         }
+#if defined(LOCAL_SUN) || defined(CONTROL)
+        bool finiteHit = mirror.w < 0 && mirror.w >= -250;
+        bool reflected = finiteHit || ((flags&4) && mirror.w == -65504);
+        if (finiteHit) dist = -mirror.w;
+        [branch] if ((flags&32) && reflected) {
+            float keep=mirrorLimit(id,mirror,nr,z,s.rgb,color.rgb);
+            limited=limited || keep<1;
+            mirror.rgb*=keep;
+#ifdef CONTROL
+            if (!row && all(id==selected) && keep<1) {
+                // Preserve the CPU witness's pre-quantization reconstruction.
+                snapshot.Store(PATH+60,asuint(asfloat(snapshot.Load(PATH+60))*keep));
+                snapshot.Store3(PATH+112,asuint(asfloat(snapshot.Load3(PATH+112))*keep));
+            }
+#endif
+        }
+#endif
         // Keep stock direct lighting; bound the extra indirect energy in
         // camera space. Reapply the same exposure once, before RR.
 #ifdef CONTROL
         if (row) {
             // Include the same screen samples, mirror and energy limiter
             // as in the actual resolve. Pack in place for the next pass.
+            if (limited) {
+                uint count;
+                snapshot.InterlockedAdd(GLOSS_STATS+28,1,count);
+            }
             float3 base = light * preExposure;
             float3 cap = max(color.rgb,0) * 0.8;
+            if (reflected) {
+                // Reflections have only one control color. Reuse the low
+                // half words for the material flags and expected RR distance.
+                float3 control = color.rgb + min(base + a.rgb * localSun,cap);
+                // Sky misses must keep the original (possibly absent) guide.
+                uint expected = (terms.x&32u) ? f32tof16(dist) : terms.y;
+                uint3 comparison = (f32tof16(min(control,65000)) << 16) | uint3(MIRROR_ROW,terms.x,expected);
+                snapshot.Store3(row+4,comparison);
+                return;
+            }
             float3 one = color.rgb + min(base + a.rgb * firstRGB(terms),cap);
             float3 two = color.rgb + min(base + a.rgb * secondRGB(terms),cap);
             snapshot.Store3(row+4,packedRGB(min(one,65000),min(two,65000)));
@@ -320,15 +433,22 @@ void main(uint2 id : SV_DispatchThreadID) {
         // Retain the three terms needed to independently reconstruct the
         // two resolved colors, including the exposure and energy bound.
         if (all(id == selected)) {
-            snapshot.Store3(44, asuint(a.rgb));
+            snapshot.Store3(44, asuint(reflected ? s.rgb : a.rgb));
             snapshot.Store3(232, asuint(color.rgb));
-            snapshot.Store3(244, asuint(light * preExposure));
+            snapshot.Store3(244, asuint(light * preExposure + (reflected ? a.rgb * localSun : 0)));
         }
 #endif
         float3 addition = light * preExposure;
 #if defined(LOCAL_SUN) || defined(CONTROL)
         // The off-screen term already includes Final Gather's exposure.
         addition += a.rgb * localSun;
+        // The guide is the integrated directional weight from guides.hlsl.
+        // Control omits only the extra mirror ray and preserves its distance.
+#ifdef CONTROL
+        if (reflected && any(id != selected)) addition += s.rgb * mirror.rgb;
+#else
+        if (reflected) addition += s.rgb * mirror.rgb;
+#endif
 #endif
         addition = min(addition, max(color.rgb, 0) * 0.8);
         if (all(isfinite(addition))) color.rgb = min(color.rgb + addition,65000);

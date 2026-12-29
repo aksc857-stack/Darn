@@ -308,3 +308,12 @@ fn all_kinds_of_lists_in_any_order() {
     live.iter_mut().for_each(|(asks, _)| p.give_back(asks.list()));
     assert!(is_empty(&p) && WRONG.get() == 0);
 }
+
+#[test]
+fn textures_are_made_smaller_from_a_full_card_until_there_is_room() {
+    let mib = |used: u64, room: u64| Some([used << 20, room << 20]);
+    assert!(shrinks(false, mib(9150, 9147)));
+    assert!(shrinks(true, mib(9147, 9147)) && shrinks(true, mib(8700, 9147)), "it does not come and go at the limit");
+    assert!(!shrinks(false, mib(8800, 9147)), "close to it is not over it");
+    assert!(!shrinks(true, mib(8600, 9147)) && !shrinks(true, None));
+}

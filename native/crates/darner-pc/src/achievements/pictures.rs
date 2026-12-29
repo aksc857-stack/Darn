@@ -15,7 +15,7 @@ pub(super) fn load() -> Vec<Option<Vec<u8>>> {
     let mut found = 0;
     let icons: Vec<Option<Vec<u8>>> = (0..super::WORTH.len())
         .map(|i| {
-            let picture = EMBEDDED[i].and_then(|bytes| decode(Source::Bytes(bytes)).ok()).or_else(|| {
+            let picture = EMBEDDED.get(i).copied().flatten().and_then(|bytes| decode(Source::Bytes(bytes)).ok()).or_else(|| {
                 let path = folder.as_ref()?.join(format!("{}.png", i + 1));
                 path.is_file().then(|| decode(Source::File(&path)).ok()).flatten()
             });
@@ -105,6 +105,14 @@ mod tests {
     #[test]
     fn the_manifest_has_a_slot_for_every_achievement() {
         assert_eq!(super::EMBEDDED.len(), super::super::WORTH.len());
+    }
+
+    #[test]
+    fn what_is_built_in_can_be_read() {
+        let read: Vec<bool> = super::load().iter().map(Option::is_some).collect();
+        for (i, bytes) in super::EMBEDDED.iter().enumerate() {
+            assert!(bytes.is_none() || read[i], "picture {}", i + 1);
+        }
     }
 
     #[test]

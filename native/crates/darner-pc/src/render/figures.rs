@@ -3,6 +3,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::Ordering::Relaxed;
 
 use windows::Win32::Graphics::Dxgi::*;
+use windows::core::Interface;
 
 use super::slow::{self, KINDS};
 use super::{card, frames, handles, hdr, hooks, reflex, rr, upscaler};
@@ -103,6 +104,11 @@ pub(crate) fn card_name() -> Option<String> {
     // SAFETY: a plain question.
     let said = unsafe { adapter()?.GetDesc1() }.ok()?;
     Some(String::from_utf16_lossy(said.Description.split(|&c| c == 0).next()?))
+}
+
+pub(crate) fn driver() -> Option<String> {
+    let said = unsafe { adapter()?.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()?;
+    Some(card::version_of(said as u64))
 }
 
 /// The card's maker, its number and its board's.

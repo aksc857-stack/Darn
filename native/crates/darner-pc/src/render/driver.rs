@@ -41,9 +41,10 @@ pub(super) fn with_its_own(device: &ID3D12Device) -> &'static str {
     }
 }
 
-/// Tells the driver that nothing it has found out about the programs while they ran is of use any more. By that it compiles some of them again, on two
-/// threads of its own beside the game, and puts them into Windows' file: `DARNER_PC_RENDER_LEARN=0` says it every second, to see what the learning is
-/// worth and what it costs. (Not to do such a thing at all it can only be told where the PC is set up for developers.)
+/// Tells the driver that nothing it has found out about the programs while they ran is of use any more. By what it finds out it compiles some of them
+/// again, on two threads of its own beside the game, and puts them into Windows' file: `DARNER_PC_RENDER_LEARN=0` says it every second. That is no switch
+/// for those threads: the driver may go on as before, and on an RTX 2070 Super they worked as much with it. (Not to do such a thing at all it can only be
+/// told where the PC is set up for developers.)
 pub(super) fn learnt_nothing(device: &ID3D12Device) -> Result<(), String> {
     let device = device.cast::<ID3D12Device6>().map_err(err("a device that learns"))?;
     // SAFETY: a plain call; there is nothing to signal.

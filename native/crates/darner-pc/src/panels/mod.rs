@@ -6,7 +6,7 @@ pub(crate) mod awards;
 mod awards_glyphs;
 pub(crate) mod building;
 mod f1;
-pub(crate) use f1::{benchmark_goes_on, set_by_rows};
+pub(crate) use f1::{benchmark_goes_on, menu_says, picture_settings, set_by_rows};
 pub(crate) use f1::base::folders::home as darner_folder;
 pub(crate) use f1::base::rig::{on_wine, windows_build};
 mod figures;
@@ -20,25 +20,34 @@ mod page;
 mod paint;
 pub(crate) mod waiting;
 
+/// The sizes of the driver's shader heap there are to choose from, in MiB (512: what the driver has where nothing is set).
+pub(crate) const HEAP_SIZES: [u32; 4] = [512, 768, 1024, 2048];
+
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use darner_input::{Asked, mnk, pad};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, VK_CONTROL};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, HTCLIENT, IDC_ARROW, LoadCursorW, SetCursor, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_SETCURSOR, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
-use crate::{render, rows, screenshot, settings};
+use crate::{bug_bundle, render, rows, screenshot, settings};
 use crate::achievements::page::{self as awards_page, Go};
 use figures::Figures;
 use load::Load;
 use notice::Notices;
 pub(crate) use notice::{brief, lasting as lasting_notice, show as notice};
 use page::Page;
+
+/// Other programs hold so many GB of the card's memory.
+pub(crate) fn others_hold(gigabytes: &str) {
+    use f1::i18n;
+    lasting_notice(i18n::text("card.others.head"), i18n::format("card.others.text", &[&gigabytes]));
+}
 
 /// A panel as it lies over a picture.
 pub(crate) struct Pane {
@@ -99,11 +108,7 @@ pub fn install() {
         Err(e) => tracing::warn!("panels: there are none: {e}"),
     }
     let begins = std::env::var("DARNER_PERF_OVERLAY").unwrap_or_default();
-    let figures = match begins.trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "off" => 0,
-        "mini" | "small" | "simple" => 1,
-        _ => 2,
-    };
+    let figures = overlay::size_named(&begins);
     FIGURES.store(figures, Relaxed);
     if figures > 0 || rows::limits() || rows::fps_line() || notice::waits() {
         tell(Event::Changed);
@@ -155,7 +160,7 @@ pub(crate) fn page_changed() {
 }
 
 fn more_figures() {
-    FIGURES.store((FIGURES.load(Relaxed) + 1) % 3, Relaxed);
+    FIGURES.store(overlay::next_size(FIGURES.load(Relaxed)), Relaxed);
     tell(Event::Changed);
 }
 
@@ -194,6 +199,29 @@ pub fn load(settings: std::path::PathBuf) {
     f1::load(settings);
 }
 
+/// Whether F1 to F4 are ours: a mod may want them for itself. F10 opens the menu either way, and in the menu every key is the menu's.
+static PANEL_KEYS: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn let_panel_keys(on: bool) {
+    PANEL_KEYS.store(on, Relaxed);
+}
+
+/// Whether F10 opens the menu as F1 does. A program beside the game may have it for something else.
+static F10_OPENS: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn let_f10(on: bool) {
+    F10_OPENS.store(on, Relaxed);
+}
+
+/// Whether F10 does nothing now. It works whatever the player chose while F1 is left to mods: one key must open the menu.
+fn f10_rests(key: usize, open: bool, panel_keys: bool, opens: bool) -> bool {
+    key == 0x79 && !open && panel_keys && !opens
+}
+
+fn left_alone(key: usize, open: bool, ours: bool) -> bool {
+    !ours && !open && (0x70..=0x73).contains(&key)
+}
+
 /// A message for the game's window. True: it was for a panel, and Windows has nothing more to do with it.
 pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     const F1: usize = 0x70;
@@ -212,9 +240,18 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
         return open();
     }
     let again = lparam & STILL_DOWN != 0;
+    let ctrl = || unsafe { GetKeyState(VK_CONTROL.into()) } < 0;
+    let bundle = bundle_chord(wparam, ctrl, again);
     let key = |down| tell(Event::Key { vk: which(wparam, lparam), down });
     // (While the menu waits for a key, any may be it.)
     let ours = !mnk::capturing_rebind();
+    if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) && left_alone(wparam, open(), PANEL_KEYS.load(Relaxed)) {
+        return false;
+    }
+    // (Windows is not to have it either: F10 opens a window's own menu there, and the game would stand still.)
+    if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) && f10_rests(wparam, open(), PANEL_KEYS.load(Relaxed), F10_OPENS.load(Relaxed)) {
+        return true;
+    }
     match message {
         WM_KEYDOWN | WM_SYSKEYDOWN if ours && wparam == F2 => {
             if !again {
@@ -242,6 +279,12 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             }
             true
         }
+        WM_KEYDOWN | WM_SYSKEYDOWN if ours && bundle.is_some() => {
+            if bundle == Some(Chord::Pressed) {
+                bug_bundle::take();
+            }
+            true
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN if ours && screenshot::is_key(wparam) => {
             if !again {
                 screenshot::take();
@@ -250,6 +293,7 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
         }
         WM_KEYDOWN | WM_SYSKEYDOWN if open() || matches!(wparam, F1 | F10) => {
             if !again {
+                f1::textbox::window_has_a_key();
                 key(true);
             }
             true
@@ -275,6 +319,17 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
         }
         _ => false,
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum Chord {
+    Pressed,
+    Held,
+}
+
+fn bundle_chord(vk: usize, ctrl: impl FnOnce() -> bool, again: bool) -> Option<Chord> {
+    const F12: usize = 0x7B;
+    (vk == F12 && ctrl()).then_some(if again { Chord::Held } else { Chord::Pressed })
 }
 
 /// Words the player's input method has finished, for the box that takes text.
@@ -503,18 +558,18 @@ impl Panels {
         if !limits {
             self.painted[3] = None;
         }
-        if figures != 2 && !limits {
+        if figures < overlay::MEDIUM && !limits {
             self.load = None;
         }
         if figures == 0 && !limits && !rate {
             self.next = None;
         } else if figures_due {
             self.next = Some(now + Self::FIGURES);
-            let all = figures == 2;
+            let more = figures >= overlay::MEDIUM;
             let mut numbers = Figures::of_frames(&render::frames::last_minute());
             numbers.shown = render::frames::with_generated();
             numbers.less = render::streamline::less();
-            if all || limits {
+            if more || limits {
                 self.load.get_or_insert_with(Load::default).fill(&mut numbers, now);
             }
             if let Some(line) = &mut self.rate {
@@ -523,8 +578,8 @@ impl Panels {
             let [place, other] = if settings::panel_left() { [Place::Left, Place::Right] } else { [Place::Right, Place::Left] };
             if figures > 0 {
                 // (The plain panel stands in where Darner's cannot be painted.)
-                let own = self.overlay.pane(&numbers, all, picture, now);
-                self.painted[1] = own.or_else(|| self.paint(&numbers.page(all), settings::panel_scale(), place));
+                let own = self.overlay.pane(&numbers, figures, picture, now);
+                self.painted[1] = own.or_else(|| self.paint(&numbers.page(more), settings::panel_scale(), place));
             }
             if limits {
                 self.painted[3] = self.paint(&limits::page(&numbers, &limits::Also::now()), settings::panel_scale(), other);
@@ -618,6 +673,21 @@ enum Place {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_first_four_keys_can_be_left_to_mods() {
+        let free = |open, ours| (0x70..=0x7b).filter(|&key| super::left_alone(key, open, ours)).collect::<Vec<usize>>();
+        assert_eq!(free(false, false), [0x70, 0x71, 0x72, 0x73], "F10 opens the menu still");
+        assert!(free(false, true).is_empty() && free(true, false).is_empty() && free(true, true).is_empty());
+    }
+
+    #[test]
+    fn f10_can_rest_as_long_as_f1_opens_the_menu() {
+        let rests = |open, panel_keys, opens| (0x70..=0x7b).filter(|&key| super::f10_rests(key, open, panel_keys, opens)).collect::<Vec<usize>>();
+        assert_eq!(rests(false, true, false), [0x79]);
+        assert!(rests(false, false, false).is_empty(), "with F1 left to mods F10 is the only way in");
+        assert!(rests(true, true, false).is_empty() && rests(false, true, true).is_empty());
+    }
+
     use super::*;
 
     #[test]
@@ -631,6 +701,16 @@ mod tests {
         assert!([0x70, 0x79].iter().all(|&key| !message(WM_KEYDOWN, key, 0)) && !open());
         asked(Asked::Menu);
         assert!(!open());
+    }
+
+    #[test]
+    fn ctrl_f12_makes_a_bundle_once_and_f12_alone_stays_the_screenshot() {
+        const F12: usize = 0x7B;
+        assert_eq!(bundle_chord(F12, || true, false), Some(Chord::Pressed));
+        assert_eq!(bundle_chord(F12, || true, true), Some(Chord::Held), "held: still ours, and nothing more is made");
+        assert_eq!(bundle_chord(F12, || false, false), None);
+        assert!(screenshot::is_key(F12));
+        assert_eq!(bundle_chord(0x70, || true, false), None);
     }
 
     #[test]

@@ -34,6 +34,7 @@ tests pass, not that it was seen in the game. What other branches bring is named
 | Co-op and multiplayer | nat-coop | `darner-coop`, `darner-mp` |
 | Update notice | there | added here; asks only in a program built with a release's name (`DARNER_BUILD_ID`) |
 | Log zip from inside the game | nat-size | `darner zip-logs` takes the native log too |
+| Bug bundle for a picture defect (Ctrl+F12) | there | added here; made from the menu's row in the game, the keys not pressed there yet. `src/bug_bundle.rs`, `render/bundle.rs` |
 | Ultrawide | nat-size | `mods.rs` says so itself |
 | Settings export and import | missing | |
 | Key presets | layouts there | Classic PC, Modern PC: `layouts::set_layout`; saved files: nat-menu |

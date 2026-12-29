@@ -90,6 +90,12 @@ pub(super) fn ask_windows() {
     });
 }
 
+/// `DARNER_PC_RENDER_GPU_UPLOAD=buffers`: only the buffers are written in place, and the frames' data lies beside the card. Where a picture is wrong with
+/// both in place and right with neither, this says which of them it is.
+pub(super) fn buffers_alone() -> bool {
+    std::env::var("DARNER_PC_RENDER_GPU_UPLOAD").is_ok_and(|v| v.trim() == "buffers")
+}
+
 /// What Windows says of such heaps on this card.
 pub(super) fn by_windows(device: &ID3D12Device) -> bool {
     static TAKEN: OnceLock<bool> = OnceLock::new();

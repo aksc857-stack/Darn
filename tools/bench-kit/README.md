@@ -183,7 +183,7 @@ of a new build or route and fly each side at least twice. To find a street's hei
 | `ResultsDir` | `results` | records and `results2.csv` |
 | `SaveBackupDir` | `save-backups` | where your own saves wait during a run |
 | `Res`, `Dlss`, `FrameGen` | `1440`, `off`, `0` | resolution (`2160` or `4k`, `1440`, `1080`, `720`), DLSS mode (`off`, `dlaa`, `quality`, `balanced`, `performance`), frame generation (0 = off, 2-6; the fps counted are rendered frames either way) |
-| `LayerSettings` | none | extra `DARNER_*=value` switches for every run  |
+| `LayerSettings` | none | extra `DARNER_*=value` switches for every run. In a native `bench-remote` build, `DARNER_BENCH_CLOCK=12:00` and `DARNER_BENCH_WEATHER=am_sunny` hold hour and weather, the same in every run |
 | `Native` | the kit's `native\` | what native keeps elsewhere: the same keys as above and `DataDir`. The folders for data, saves, logs and save backups must be set (a native run is refused without them); an empty `CacheDir` takes the key above |
 | `AltLayerDir`, `AltCacheDir` | empty | a second build for `bench.ps1 -Build new`; set both (a second build needs its own cache) |
 

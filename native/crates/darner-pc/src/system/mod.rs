@@ -6,6 +6,7 @@ pub mod census;
 pub(crate) mod comfort;
 pub(crate) mod cores;
 pub(crate) mod ending;
+pub(crate) mod faults;
 mod files;
 mod heap_check;
 mod heap_watch;
@@ -44,6 +45,7 @@ use windows::core::HRESULT;
 
 pub use alone::alone;
 pub use ending::{after_the_one_before, end};
+pub(crate) use files::storage;
 pub(crate) use ending::{again, gone, log_beside, lost};
 pub(crate) use imports::Ours;
 pub(crate) use memory::{Allocate, Free, allocator};

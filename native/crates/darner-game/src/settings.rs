@@ -87,6 +87,8 @@ pub enum Target {
     TextureDetail,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
+    /// The game's own prompt for it among its prompts.
+    FirstPersonPrompt,
     /// Horizontal field of view in whole degrees at 16:9 for one view ([`Fov`]). Default leaves the camera alone.
     Fov(Fov),
     /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
@@ -156,6 +158,8 @@ pub enum Ours {
     AspectRatio,
     /// The title makes so much larger a picture than the window is for, each way.
     Supersampling,
+    /// The indirect light's temporal resolve with the steady and hold rules: 0 off, 1 on.
+    SteadyLight,
     /// The picture fills the window whatever its shape is.
     Stretch,
     /// Black beside the menus that stop the game, on a picture wider than they are.
@@ -174,7 +178,7 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
-            Target::UpscalerScale => Some("quality"),
+            Target::UpscalerScale => Some("native with DLSS, quality with FSR"),
             Target::Sharpening => Some("0.2"),
             Target::Exposure => Some("0.0 EV"),
             Target::Warmth => Some("0%"),
@@ -196,7 +200,7 @@ impl Target {
             Target::FrameGenerator => Some("dlss"),
             Target::UnderScreen | Target::SharperTextures => Some("off"),
             Target::TextureDetail => Some("full"),
-            Target::FirstPerson => Some("off"),
+            Target::FirstPerson | Target::FirstPersonPrompt => Some("off"),
             // (In a vehicle through the eyes: the angle on foot, as when there was one angle for both.)
             Target::Fov(Fov::FirstInVehicle) => Some("as on foot"),
             Target::Fov(_) => Some("game"),
@@ -243,6 +247,7 @@ impl Target {
             | Target::SharperTextures
             | Target::TextureDetail
             | Target::FirstPerson
+            | Target::FirstPersonPrompt
             | Target::Fov(_)
             | Target::ScreenEffect(_)
             | Target::Darkening
@@ -273,7 +278,7 @@ impl Ours {
             Ours::PreloadWorkers => "auto",
             Ours::ScreenshotFolder => "darner",
             Ours::SpeakerVolume => "100%",
-            Ours::Pace | Ours::PauseIdle | Ours::RecordSide | Ours::SkipIntro | Ours::SkipStart | Ours::Supersampling | Ours::Stretch => "off",
+            Ours::Pace | Ours::PauseIdle | Ours::RecordSide | Ours::SkipIntro | Ours::SkipStart | Ours::Supersampling | Ours::SteadyLight | Ours::Stretch => "off",
         }
     }
 }
@@ -336,6 +341,8 @@ pub enum Light {
     Reflections,
     Air,
     Mirror,
+    /// Whether rays of its probes and reflections get the light last seen where they go: 0 off (the estimate is put over the picture), 1 on.
+    Probes,
 }
 
 impl Light {
@@ -343,7 +350,7 @@ impl Light {
         match self {
             Light::Rays => "hardware",
             Light::RaysBuild => "card",
-            Light::RaysTriangles | Light::DistantShadows | Light::Water => "on",
+            Light::RaysTriangles | Light::DistantShadows | Light::Water | Light::Probes => "on",
             Light::RaysCompaction => "title",
             Light::Passes => "run",
             Light::ShadowLift | Light::Neutral | Light::Reflections => "off",
@@ -721,6 +728,8 @@ pub const SETTINGS: &[Setting] = &[
             c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
             c("3840x1600", size(3840, 1600)),
+            c("3840x1200", size(3840, 1200)),
+            c("3840x1080", size(3840, 1080)),
             c("3440x1440", size(3440, 1440)),
             c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
@@ -914,7 +923,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_scale",
         page: Page::Picture,
         label: "HUD scale",
-        about: "Experimental: the size of the radar, which stays in the lower left corner. Not at 3840x2160, where the engine draws the interface into the picture itself.",
+        about: "Experimental: the size of the radar, which stays in the lower left corner. At 3840x2160, where the engine draws the interface into the picture itself, only if Frame Warp was on at the start.",
         target: Target::HudScale,
         choices: &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
         when: When::Now,
@@ -1081,6 +1090,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("DARNER_FIRST_PERSON"),
+    },
+    Setting {
+        key: "first_person_prompt",
+        page: Page::Picture,
+        label: "First-person button in the game",
+        about: "Puts the game's own button for first and third person among its on-screen prompts. It may take the place of another prompt on the same button, such as the one that calls the other character over. Off: F7 or a controller button bound to it still switches the view. Game build b99f876b only.",
+        target: Target::FirstPersonPrompt,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("DARNER_FIRST_PERSON_PROMPT"),
     },
     // (The first keeps its key from when it was the only one, so files that set it still do.)
     Setting {
@@ -1264,6 +1283,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("0.8", 0.8), c("1", 1.0), c("0.5", 0.5), c("off", 0.0)],
         when: When::Now,
         env: Some("DARNER_AMBIENT"),
+    },
+    Setting {
+        key: "probe_light",
+        page: Page::Picture,
+        label: "Light estimate by probes",
+        about: "On: the game lights surfaces itself, with the light last seen in each direction. Off: the estimate is put over the picture. Needs the light estimate. Only with ray tracing off.",
+        target: Target::Light(Light::Probes),
+        choices: &[c("on", 1.0), c("off", 0.0)],
+        when: When::Now,
+        env: Some("DARNER_AMBIENT_PROBES"),
     },
     Setting {
         key: "neutral_probe",
@@ -1520,10 +1549,10 @@ pub const SETTINGS: &[Setting] = &[
     untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
     untested("mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset),
     untested("particle_quality", "Particle quality", "Quality of particles.", 0x4c0, Kind::I32, QUALITY, When::Now),
-    untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Start("a crash was reported after changing reflections during play")),
+    untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Start("at once it can crash")),
     untested("subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and the like).", 0x4c8, Kind::I32, QUALITY, When::Reset),
     untested("tessellation", "Tessellation", "Tessellation level.", 0x4d0, Kind::I32, QUALITY, When::Now),
-    untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
+    untested("texture_quality", "Texture quality (no effect)", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
     untested("volumetrics_quality", "Volumetrics quality", "Fog and light shafts as a whole. The game leaves this one unused and goes by \"Volumetric lighting quality\" and \"Volumetric ray marching quality\": change those.", 0x4d8, Kind::I32, QUALITY, When::Now),
     untested("water_quality", "Water quality", "Water as a whole. The game leaves this one unused and goes by \"Water lighting quality\" and \"Water simulation quality\": change those.", 0x4dc, Kind::I32, QUALITY, When::Now),
     untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
@@ -1615,9 +1644,9 @@ pub const SETTINGS: &[Setting] = &[
     ours(
         "pace",
         "Frame pacing",
-        "Each frame stays for the same number of screen refreshes. Auto: for as few as the PC keeps up with.",
+        "Each frame stays for the same number of screen refreshes. Auto: for as few as the PC keeps up with. Even: at even distances by the clock.",
         Ours::Pace,
-        &[c("off", 0.0), c("auto", -1.0), c("1", 1.0), c("2", 2.0), c("4", 4.0)],
+        &[c("off", 0.0), c("auto", -1.0), c("even", -2.0), c("1", 1.0), c("2", 2.0), c("4", 4.0)],
         When::Now,
         Some("DARNER_PACE"),
     ),
@@ -1704,6 +1733,15 @@ pub const SETTINGS: &[Setting] = &[
         Some("DARNER_SUPERSAMPLING"),
     ),
     ours(
+        "steady_light",
+        "Steady indirect light",
+        "Keeps the indirect light in dark places from flickering while the view rests: it is averaged over more frames.",
+        Ours::SteadyLight,
+        SWITCH,
+        When::Start("its program is made before the game begins"),
+        None,
+    ),
+    ours(
         "stretch",
         "Stretch",
         "Fills a window of another shape with the picture, in place of black beside it.",
@@ -1777,7 +1815,7 @@ mod tests {
             assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
             // Only offer unlisted sizes covered by the hosted patches.
             if !title_lists(w, h) {
-                assert!(w * 10 == h * 16 || [(2560, 1080), (3440, 1440), (3840, 1600), (5120, 1440), (5120, 2160)].contains(&(w, h)), "{w}x{h}");
+                assert!(w * 10 == h * 16 || [(2560, 1080), (3440, 1440), (3840, 1080), (3840, 1200), (3840, 1600), (5120, 1440), (5120, 2160)].contains(&(w, h)), "{w}x{h}");
                 assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));
             }
         }
@@ -1787,6 +1825,10 @@ mod tests {
         assert_eq!(ui_plane(5120, 2160), (5171, 2182));
         assert_eq!(ui_plane(3840, 1600), (5184, 2160));
         assert_eq!(ui_plane(2560, 1080), (5120, 2160));
+        assert_eq!(ui_plane(3840, 1200), (6912, 2160));
+        assert_eq!(ui_plane(3840, 1080), (7680, 2160));
+        assert_eq!(output_choice("3840x1200"), Some((3840, 1200)));
+        assert_eq!(output_choice("3840x1080"), Some((3840, 1080)));
         assert_eq!(ui_plane(1920, 1080), (3840, 2160));
         assert_eq!(output_choice(" 2560x1600 "), Some((2560, 1600)));
         assert!(!title_lists(2560, 1600));

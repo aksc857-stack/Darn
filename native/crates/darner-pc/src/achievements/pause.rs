@@ -15,7 +15,7 @@ use std::collections::HashSet;
 
 use std::ffi::{CString, c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use darner_input::Look;
@@ -388,17 +388,31 @@ unsafe extern "system" fn exit(p: *mut c_void, a: usize, b: usize, c: usize) -> 
     unsafe { forward(1, p, a, b, c) }
 }
 
-/// Our texts in the player's language, with a nought at the end; kept for good.
+/// Our texts in the player's language, with a nought at the end; kept for good, for every language that was chosen.
 fn label_text(label: u32) -> *const c_char {
-    static TEXTS: OnceLock<[CString; 3]> = OnceLock::new();
+    static TEXTS: Mutex<Vec<(&str, &[CString; 3])>> = Mutex::new(Vec::new());
     let of = |key: &str| CString::new(super::text(key).replace('\0', "")).unwrap_or_default();
-    let texts = TEXTS.get_or_init(|| ["achievements.pause_entry", "achievements.pause_menu_entry", "achievements.pause_quit_entry"].map(of));
+    let language = darner_core::i18n::language();
+    let mut all = TEXTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = all.iter().find(|(of, _)| *of == language).map(|&(_, texts)| texts);
+    let texts = known.unwrap_or_else(|| {
+        // (The engine may hold on to them.)
+        let texts: &[CString; 3] = Box::leak(Box::new(["achievements.pause_entry", "achievements.pause_menu_entry", "achievements.pause_quit_entry"].map(of)));
+        all.push((language, texts));
+        texts
+    });
     let at = match label {
         ACH_LABEL => 0,
         MENU_LABEL => 1,
         _ => 2,
     };
     texts[at].as_ptr()
+}
+
+#[cfg(test)]
+pub(crate) fn quit_label() -> String {
+    // SAFETY: a text that is kept for good, with a nought at its end.
+    unsafe { std::ffi::CStr::from_ptr(label_text(QUIT_LABEL)) }.to_str().unwrap().to_owned()
 }
 
 unsafe extern "system" fn text_lookup(ctx: *mut c_void, key: u32, flag: u32) -> *const c_char {

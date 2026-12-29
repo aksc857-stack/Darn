@@ -21,7 +21,7 @@ mod online;
 pub(crate) mod overlay;
 mod picture;
 mod share;
-mod textbox;
+pub(super) mod textbox;
 mod tools;
 mod trainer;
 
@@ -35,6 +35,8 @@ use crate::settings;
 
 pub use extra::{by_menu, set_by_menu};
 pub(crate) use extra::set_by_rows;
+pub(crate) use share::picture_settings;
+pub(crate) use tools::menu_says;
 pub(crate) use bench_run::goes_on as benchmark_goes_on;
 pub(crate) use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad, input_with_state, takes_text, typed};
 
@@ -75,6 +77,9 @@ impl Opt {
         match (pick, self.def.target.layer_default(), self.title) {
             (Some(i), ..) => display_choice(self.def.target, self.def.choices[i].text),
             (None, Some(_), _) if self.def.target == Target::Upscaler => with("menu.value.default", i18n::text("menu.default.dlss_or_fsr").to_owned()),
+            (None, Some(_), _) if self.def.target == Target::UpscalerScale => {
+                with("menu.value.default", display_choice(self.def.target, &self.number(crate::render::upscaler::part_unsaid())))
+            }
             (None, Some(usual), _) => with("menu.value.default", display_choice(self.def.target, usual)),
             (None, None, Some(v)) => with("menu.value.title", self.number(v)),
             (None, None, None) => i18n::text("menu.value.title").to_owned(),
@@ -213,7 +218,8 @@ fn choose(s: &mut State, o: usize, to: Pick, keep: bool) {
         if keep {
             menu::set_value(s, key, tag);
         }
-        return renew(s);
+        renew(s);
+        return look::speaks_anew(s);
     }
     let went = if keep { settings::choose(key, to) } else { settings::try_out(key, to.map_or("default", |i| opt.def.choices[i].text)) };
     if let Err(why) = went {
@@ -238,7 +244,8 @@ fn display_choice(target: Target, text: &str) -> String {
     }
     let key = match text {
         "off" | "on" | "unlimited" | "low" | "medium" | "high" | "ultra" | "native" | "quality" | "balanced" | "performance" | "boost" | "full" | "auto"
-        | "ultra quality" | "ultra performance" | "1 level down" | "2 levels down" | "as on foot" => format!("menu.choice.{}", text.replace(' ', "_")),
+        | "ultra quality" | "ultra performance" | "1 level down" | "2 levels down" | "as on foot"
+        | "borderless" | "windowed" | "hardware" | "software" | "centered" | "screen edges" | "left" | "right" | "no cap" | "custom" | "auto-soft" | "run" | "left out" | "game" | "rain" | "varied" => format!("menu.choice.{}", text.replace([' ', '-'], "_")),
         _ => return text.to_owned(),
     };
     i18n::lookup(&key).unwrap_or(text).to_owned()

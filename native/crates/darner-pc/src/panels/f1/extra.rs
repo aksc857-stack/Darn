@@ -69,6 +69,12 @@ const GYRO_AIMS: &[(&str, &str)] = &[
     ("300", "300%"),
 ];
 
+/// The same for a PlayStation pad, where nobody had it before: off.
+const SONY_GYRO_AIMS: &[(&str, &str)] = &[
+    ("off", "menu.choice.off"), ("25", "25%"), ("50", "50%"), ("75", "75%"), ("100", "100%"), ("125", "125%"), ("150", "150%"), ("200", "200%"), ("250", "250%"),
+    ("300", "300%"),
+];
+
 /// The light bar's colour while one of the two people is played.
 const OWN_LIGHTBARS: &[(&str, &str)] = &[
     ("same", "look.lightbar.follows"),
@@ -281,6 +287,7 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "vibration_damage", store: Store::Controls, values: ON_OFF, first: None },
     Start { key: "vibration_crashes", store: Store::Controls, values: ON_OFF, first: None },
     Start { key: "vibration_landings", store: Store::Controls, values: ON_OFF, first: None },
+    Start { key: "vibration_gunfire", store: Store::Controls, values: OFF_ON, first: None },
     Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: Some("DARNER_WHEEL_SCROLL_INVERT") },
     // No stick acceleration for mouse (live): `crate::mousehook::linearlook`.
     Start { key: "mouse_linear_look", store: Store::Controls, values: ON_OFF, first: Some("DARNER_MOUSE_LINEAR_LOOK") },
@@ -301,7 +308,8 @@ pub(super) const STARTS: &[Start] = &[
             // beside XInput's and their prompts (`darner run`).
             ("dualsense", "look.controls.dualsense"),
         ],
-        first: Some("DARNER_CONTROLS"),
+        // (`DARNER_CONTROLS`, which launchers from before set, is read by nothing here: it must not lock the row.)
+        first: None,
     },
     Start {
         key: "prompts",
@@ -407,6 +415,7 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "ds_swipe_right_hold", store: Store::Menu, values: &swipes("off"), first: None },
     Start { key: "sc_haptics", store: Store::Menu, values: ON_OFF, first: None },
     Start { key: "sc_gyro", store: Store::Menu, values: GYRO_AIMS, first: None },
+    Start { key: "ds_gyro", store: Store::Menu, values: SONY_GYRO_AIMS, first: None },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("DARNER_MFG_UNLOCKER") },
     // Automatic (nothing kept): `crate::panels::f1::base::gpu::slfg` picks, Streamline on Windows when its files
     // are complete, else Darner's own path. Darner's path is kept as `darner`, not as the
@@ -421,14 +430,14 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "perf_overlay",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium"), ("large", "look.perf.large")],
         first: Some("DARNER_PERF_OVERLAY"),
     },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("DARNER_NO_ADVISOR") },
     Start {
         key: "panel_shown",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium"), ("large", "look.perf.large")],
         first: None,
     },
     Start {
@@ -451,13 +460,13 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "panel_opacity",
         store: Store::Menu,
-        values: &[("50", "50%"), ("0", "0%"), ("25", "25%"), ("75", "75%"), ("100", "100%")],
+        values: &[("75", "75%"), ("0", "0%"), ("25", "25%"), ("50", "50%"), ("100", "100%")],
         first: Some("DARNER_PANEL_OPACITY"),
     },
     Start {
         key: "panel_color",
         store: Store::Menu,
-        values: &[("black", "look.color.black"), ("plum", "look.color.plum"), ("graphite", "look.color.graphite"), ("navy", "look.color.navy"), ("petrol", "look.color.petrol"), ("forest", "look.color.forest"), ("wine", "look.color.wine"), ("violet", "look.color.violet"), ("brown", "look.color.brown"), ("midnight", "look.color.midnight")],
+        values: &[("darner", "Darner"), ("black", "look.color.black"), ("plum", "look.color.plum"), ("graphite", "look.color.graphite"), ("navy", "look.color.navy"), ("petrol", "look.color.petrol"), ("forest", "look.color.forest"), ("wine", "look.color.wine"), ("violet", "look.color.violet"), ("brown", "look.color.brown"), ("midnight", "look.color.midnight")],
         first: Some("DARNER_PANEL_COLOR"),
     },
     Start { key: "panel_small_detail", store: Store::Menu, values: ON_OFF, first: Some("DARNER_PANEL_SMALL_DETAIL") },
@@ -541,12 +550,19 @@ pub(super) const STARTS: &[Start] = &[
         values: &[
             ("", "menu.value.default"),
             ("4096", "4096 MB"),
+            ("5120", "5120 MB"),
             ("6144", "6144 MB"),
+            ("7168", "7168 MB"),
             ("8192", "8192 MB"),
+            ("9216", "9216 MB"),
             ("10240", "10240 MB"),
+            ("11264", "11264 MB"),
             ("12288", "12288 MB"),
+            ("14336", "14336 MB"),
             ("16384", "16384 MB"),
+            ("18432", "18432 MB"),
             ("20480", "20480 MB"),
+            ("22528", "22528 MB"),
         ],
         first: Some("--card-budget"),
     },
@@ -599,6 +615,7 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("DARNER_RAM_TRIM"),
     },
     Start { key: "pipeline_release", store: Store::Menu, values: ON_OFF, first: Some("DARNER_PIPELINE_RELEASE") },
+    Start { key: "fast_sim", store: Store::Menu, values: OFF_ON, first: Some("DARNER_FAST_SIM") },
     // One of two chiplets for the game (`crate::system::cores`).
     Start { key: "cores", store: Store::Menu, values: &[("free", "menu.choice.off"), ("ccd", "menu.choice.on")], first: Some("DARNER_CORES") },
     Start { key: "audio_heap_lock", store: Store::Menu, values: OFF_ON, first: Some("DARNER_AUDIO_HEAP_LOCK") },
@@ -608,12 +625,13 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "pc_controls",
         store: Store::Menu,
-        values: &[("truekeys", "TrueKeys"), ("darner", "Darner")],
+        values: &[("truekeys", "TrueKeys"), ("darner", "Darner"), ("external", "look.start.pc_controls.external")],
         first: Some("DARNER_PC_CONTROLS"),
     },
     Start { key: "preload_workers", store: Store::Menu, values: PRELOAD_WORKERS, first: Some("DARNER_PRELOAD_JOBS") },
     // Darner's F1 Lighting rows and its ray tracing rows (`super::lighting`).
     Start { key: "light_estimate", store: Store::Menu, values: super::lighting::LIGHT_ESTIMATE, first: Some("DARNER_AMBIENT") },
+    Start { key: "probe_light", store: Store::Menu, values: ON_OFF, first: Some("DARNER_AMBIENT_PROBES") },
     Start { key: "shadow_lift", store: Store::Menu, values: super::lighting::SHADOW_LIFT, first: Some("DARNER_SHADOW_LIFT") },
     Start { key: "neutral_probe", store: Store::Menu, values: super::lighting::NEUTRAL_PROBE, first: Some("DARNER_PROBE_NEUTRAL") },
     Start { key: "reflection_estimate", store: Store::Menu, values: OFF_ON, first: Some("DARNER_AMBIENT_SPECULAR") },
@@ -635,6 +653,11 @@ pub(super) const STARTS: &[Start] = &[
     // The words over the picture when the view changes (`crate::settings::change_first_person`).
     Start { key: "view_notice", store: Store::Menu, values: SHOWN_HIDDEN, first: None },
     Start { key: "view_key", store: Store::Menu, values: ON_OFF, first: None },
+    // F1 to F4 (`crate::panels::message`).
+    Start { key: "mod_keys", store: Store::Menu, values: ON_OFF, first: None },
+    Start { key: "f10_key", store: Store::Menu, values: ON_OFF, first: None },
+    // The game is silent while another window is in front (`darner_sound::quiet_behind`).
+    Start { key: "quiet_behind", store: Store::Menu, values: OFF_ON, first: None },
     // The small window while the picture waits for shaders (`crate::panels::building`).
     Start { key: "building_notice", store: Store::Menu, values: SHOWN_HIDDEN, first: None },
     Start { key: "cutscene_gate", store: Store::Menu, values: OFF_ON, first: Some("DARNER_CUTSCENE_GATE") },
@@ -645,7 +668,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "stats_see",
         store: Store::Menu,
-        values: &[("", "look.stats_see.default"), ("25", "25%"), ("50", "50%"), ("75", "75%"), ("100", "100%")],
+        values: &[("", "look.stats_see.default"), ("0", "0%"), ("25", "25%"), ("50", "50%"), ("75", "75%"), ("100", "100%")],
         first: Some("DARNER_PANEL_SEE"),
     },
     Start { key: "stats_fps", store: Store::Menu, values: SHOWN_HIDDEN, first: Some("DARNER_PANEL_FPS") },
@@ -662,7 +685,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "pace",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("auto", "menu.choice.auto"), ("1", "look.pace.1"), ("2", "look.pace.2"), ("4", "look.pace.4")],
+        values: &[("0", "menu.choice.off"), ("auto", "menu.choice.auto"), ("even", "look.pace.even"), ("1", "look.pace.1"), ("2", "look.pace.2"), ("4", "look.pace.4")],
         first: Some("DARNER_PACE"),
     },
     Start { key: "keep_awake", store: Store::Menu, values: ON_OFF, first: Some("DARNER_KEEP_AWAKE") },
@@ -807,8 +830,8 @@ pub(super) const STARTS: &[Start] = &[
     // Shown by default, unlike the rows above: off (`DARNER_NO_HEAT_HAZE=1`) leaves out the
     // shimmer alone, where the Lighting tab's `leave_out` also skips the heap defrag.
     Start { key: "heat_haze", store: Store::Menu, values: ON_OFF, first: Some("DARNER_NO_HEAT_HAZE") },
-    // The pattern in fog and smoke evened out (`crate::render::smooth`): off by default, at once.
-    Start { key: "fog_filter", store: Store::Menu, values: OFF_ON, first: Some("DARNER_FOG_FILTER") },
+    // The pattern in fog and smoke evened out (`crate::render::smooth`): on by default, at once.
+    Start { key: "fog_filter", store: Store::Menu, values: ON_OFF, first: Some("DARNER_FOG_FILTER") },
     // DLSS Ray Reconstruction (`DARNER_RR=1`): off by default, at the next start.
     Start { key: "ray_reconstruction", store: Store::Menu, values: OFF_ON, first: Some("DARNER_RR") },
     // Its model (`DARNER_RR_PRESET`): NGX's own pick by default, shown as F (what it picks on a
@@ -819,6 +842,8 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("", "Auto (F)"), ("d", "D"), ("e", "E")],
         first: Some("DARNER_RR_PRESET"),
     },
+    // The indirect light's steady and hold rules (`render::renewed`): off by default, at the next start.
+    Start { key: "steady_light", store: Store::Menu, values: OFF_ON, first: None },
     // Its raw reflections (`DARNER_RR_RAW`): off by default, at the next start.
     Start { key: "rr_raw", store: Store::Menu, values: OFF_ON, first: Some("DARNER_RR_RAW") },
     // What water mirrors gathered from its rays (`crate::render::smooth`): off by default, at once.
@@ -1019,6 +1044,13 @@ pub(super) fn fixed(i: usize) -> bool {
     }
 }
 
+/// The startup variable stays unchanged when the player edits the saved choice.
+pub(super) fn fast_sim_pending(s: &State, i: usize) -> bool {
+    STARTS[i].key == "fast_sim"
+        && !fixed(i)
+        && (menu::value(s, "fast_sim").as_deref() == Some("1")) != (std::env::var("DARNER_FAST_SIM").as_deref() == Ok("1"))
+}
+
 /// The index of the value row `i` shows: while its variable fixes it
 /// ([`fixed`]), the variable's value when the row offers it, so that a
 /// launcher's `DARNER_RR=1` reads On whatever the menu's file keeps (it
@@ -1064,6 +1096,10 @@ fn token_of(o: &Start, value: &str) -> Option<String> {
     let var = o.first?;
     if NO_SWITCHES.contains(&var) {
         return Some(if value == "1" { "0" } else { "1" }.to_owned());
+    }
+    // The Native installer accepts only an exact 1, including when the menu kept On.
+    if var == "DARNER_FAST_SIM" {
+        return Some(if value == "1" { "1" } else { "0" }.to_owned());
     }
     let v = value.trim();
     match var {
@@ -1161,6 +1197,9 @@ pub(super) const LIVE_ROWS: &[&str] = &[
     "cutscene_gate",
     "view_notice",
     "view_key",
+    "mod_keys",
+    "f10_key",
+    "quiet_behind",
     "building_notice",
     "pace",
     "screenshot_folder",
@@ -1381,6 +1420,18 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         crate::settings::let_f7(value == "1");
         return;
     }
+    if o.key == "mod_keys" {
+        crate::panels::let_panel_keys(value == "1");
+        return;
+    }
+    if o.key == "f10_key" {
+        crate::panels::let_f10(value == "1");
+        return;
+    }
+    if o.key == "quiet_behind" {
+        super::look::quiet_behind(value == "1");
+        return;
+    }
     if o.key == "cutscene_gate" {
         crate::render::generate::rest_in_cutscenes(value == "1");
         return;
@@ -1568,7 +1619,15 @@ pub(super) fn heap() -> Option<Option<u32>> {
 }
 
 /// The sizes `darner nv-profile` sets.
-pub(super) const HEAPS: [u32; 2] = [1024, 2048];
+pub(super) use crate::panels::HEAP_SIZES as HEAPS;
+
+/// The row's next size, or the one before; the ends stay. (512 is what the driver has where nothing is set; a size of the player's own that is not in
+/// the row gives way to the nearest one in that direction.)
+pub(super) fn next_heap(now: Option<u32>, back: bool) -> u32 {
+    let now = now.unwrap_or(512);
+    let next = if back { HEAPS.iter().rev().find(|&&mb| mb < now) } else { HEAPS.iter().find(|&&mb| mb > now) };
+    *next.unwrap_or(if back { &HEAPS[0] } else { &HEAPS[HEAPS.len() - 1] })
+}
 
 /// The heap's size asked of `darner nv-profile` in this run, if any.
 static ASKED: Mutex<Option<u32>> = Mutex::new(None);
@@ -1602,6 +1661,7 @@ pub(super) fn set_heap(mb: u32) -> bool {
     let started = r > 32;
     if started {
         *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(mb);
+        crate::render::heap_chosen(mb);
     }
     tracing::info!("settings       menu: shader heap {mb} MiB {}", if started { "asked as Administrator" } else { "not asked (refused)" });
     started

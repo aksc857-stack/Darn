@@ -135,6 +135,11 @@ pub(super) fn edits(hash: u64) -> &'static [(usize, Edit)] {
     PROGRAMS.iter().find(|program| program.hash == hash).map_or(&[], |program| program.edits)
 }
 
+pub(super) fn walks(hash: u64) -> &'static [(usize, Edit)] {
+    let edits = edits(hash);
+    if matches!(edits.first(), Some((_, Edit::Begun(_)))) { edits } else { &[] }
+}
+
 enum With<W> {
     Word(W),
     Number(u32),
@@ -471,6 +476,16 @@ mod tests {
             }
         }
         assert!(edits(1).is_empty());
+    }
+
+    #[test]
+    fn the_programs_that_walk_through_their_numbers_are_two() {
+        let walking: Vec<_> = PROGRAMS.iter().filter(|program| !walks(program.hash).is_empty()).map(|program| program.hash).collect();
+        assert_eq!(walking, [0x39f0_e9ae_b156_a61c, 0xb538_852f_58c9_9307]);
+        for hash in walking {
+            assert!(walks(hash)[1..].iter().all(|edit| matches!(edit.1, Edit::Walked(..))), "{hash:016x}");
+        }
+        assert!(walks(1).is_empty());
     }
 
     #[test]

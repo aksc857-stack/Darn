@@ -151,6 +151,12 @@ const MARGIN: f32 = 2.2;
 const BUTTON: [[f32; 2]; 2] = [[MARGIN, 12.2], [8.6, 2.5]];
 const CLOSE: [[f32; 2]; 2] = [[SIZE_OF[0] - 3.4, 0.6], [2.8, 2.2]];
 
+/// Which Darner this is: what a player is asked for first when something goes wrong here.
+const VERSION: &str = match option_env!("DARNER_BUILD_ID") {
+    Some(id) => id,
+    None => "dev",
+};
+
 /// The height of its text on a screen that shows everything as large as it is.
 const EM: f32 = 16.0;
 
@@ -161,6 +167,7 @@ fn page(now: &Now, over: Spot) -> Page {
     // (A window of its own, over whatever there is.)
     page.covers = 1.0;
     page.words([MARGIN, 1.0], [ROOM / 2.0, 1.4], "DARNER", How::of(ACCENT).em(0.8).bold());
+    page.words([MARGIN + ROOM / 2.0, 1.0], [ROOM / 2.0 - 2.0, 1.4], VERSION, How::of(QUIET).em(0.8).at(Side::Right));
     let mark = How::of(if over == Spot::Close { TEXT } else { QUIET }).em(1.4).at(Side::Middle);
     page.words(CLOSE[0], CLOSE[1], "\u{d7}", mark);
     page.words([MARGIN, 2.7], [ROOM, 2.4], "Preparing graphics programs", How::of(TEXT).em(1.6).bold());
@@ -365,6 +372,10 @@ mod tests {
         let text = page(&Now { begins: true, ..is }, Spot::None).text().join("|");
         assert!(text.contains("is starting") && !text.contains("Play now") && !text.contains('%'), "{text}");
         assert!(page(&Now::default(), Spot::None).text().contains(&"0 %"));
+        // Whose window it is, and of which version, at any time.
+        for now in [Now::default(), Now { begins: true, ..is }] {
+            assert!(page(&now, Spot::None).text().contains(&VERSION));
+        }
     }
 
     #[test]

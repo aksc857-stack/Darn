@@ -138,7 +138,7 @@ pub(super) fn offered(there: Result<(), String>) {
 
 /// Whether it is to make the pictures.
 #[inline]
-pub(super) fn on() -> bool {
+pub(crate) fn on() -> bool {
     ASKED.load(Relaxed) && THERE.load(Relaxed) && !GIVEN_UP.load(Relaxed)
 }
 
@@ -303,6 +303,20 @@ impl View {
         let jitter = [projection[2][0], projection[2][1]];
         (projection[2][0], projection[2][1]) = (0.0, 0.0);
         Some(View { turned, back, eye: offset.map(|v| -v), jitter, projection })
+    }
+
+    /// Its axes in the world: right, up, and back from what it looks at.
+    pub(super) fn axes(&self) -> [[f32; 3]; 3] {
+        std::array::from_fn(|axis| std::array::from_fn(|i| self.turned[i][axis]))
+    }
+
+    pub(super) fn eye(&self) -> [f32; 3] {
+        self.eye
+    }
+
+    /// Its near plane, and half the picture's width and height at a distance of one.
+    pub(super) fn reach(&self) -> [f32; 3] {
+        [self.projection[3][2], self.projection[0][0].recip(), self.projection[1][1].recip()]
     }
 
     /// From the world to the camera, with where it is.
@@ -520,6 +534,24 @@ impl Found {
     }
 
     #[cfg(feature = "vipt")]
+    pub(super) fn history_vectors(&self, size: [u32; 2]) -> Option<(&ID3D12Resource, DXGI_FORMAT)> {
+        let v = &self.vectors;
+        if !self.exact || [v.title.width as u32, v.title.height] != size || v.title.samples > 1 {
+            return None;
+        }
+        let format = v.view_format(0, false, 0)?;
+        if !matches!(format, 16 | 34 | 37) {
+            return None;
+        }
+        Some((&v.resource, DXGI_FORMAT(format as i32)))
+    }
+
+    #[cfg(feature = "vipt")]
+    pub(super) fn history_projection(&self, old: &View) -> (Matrix, [f32; 2]) {
+        (motion::to_before(&self.view, old), old.jitter)
+    }
+
+    #[cfg(feature = "vipt")]
     pub(super) fn lighting_words(&self, size: [u32; 2], tick: u32, exposure: f32) -> [u32; 20] {
         let mut w = [0; 20];
         w[..18].copy_from_slice(&words(size, &self.view, false, false));
@@ -576,7 +608,7 @@ fn look(told: &Told, w: &Wanted, now: u64, used: bool) -> Result<Found, String> 
         return Err("how far mirrored light went is not found".into());
     }
     // (Neither costs the picture: it is made as if there was none.)
-    let glass = if mirrored.is_some() { glass::look(told, w.render, now).unwrap_or_else(|why| lacks("glass", &why)) } else { None };
+    let glass = if mirrored.is_some() && glass::wanted() { glass::look(told, w.render, now).unwrap_or_else(|why| lacks("glass", &why)) } else { None };
     let water = if mirrored.is_some() { water::look(told, w.render, now).unwrap_or_else(|why| lacks("water", &why)) } else { None };
     let exact = view.moved(w.jitter, w.render);
     Ok(Found { view, surfaces: textures, mirrored, glass, water, depth: w.depth.clone(), vectors: w.vectors.clone(), exact, hits: 0, raw: false })

@@ -27,6 +27,7 @@ use windows::core::Interface;
 use super::ends::Ends;
 use super::engine::{self, Engine, Pipe, Roots, at, block};
 use super::fast::{Map, Rows};
+use super::groups as asked_groups;
 use super::kept::Kept;
 use super::clock;
 use super::crash;
@@ -188,6 +189,8 @@ pub(crate) struct Renderer {
     probe: Option<Box<vipt::Probe>>,
     #[cfg(feature = "vipt")]
     pub(super) lighting: Option<Box<lighting::Lighting>>,
+    #[cfg(feature = "vipt")]
+    dither: Option<sdr_dither::Mode>,
     pub(crate) counts: Counts,
     whys: Mutex<HashMap<String, u64>>,
 }
@@ -314,6 +317,8 @@ impl Renderer {
             probe: vipt::Probe::enabled(),
             #[cfg(feature = "vipt")]
             lighting: lighting::Lighting::enabled(),
+            #[cfg(feature = "vipt")]
+            dither: sdr_dither::Mode::requested(),
             uploads: Uploads::new(device),
             queries: Queries::default(),
             device: device.clone(),
@@ -437,6 +442,7 @@ impl Renderer {
         self.pieces.frame();
         self.kept.frame();
         self.uploads.frame();
+        asked_groups::frame(self.space.frames());
         self.space.frame();
         self.textures.frame();
         self.views.frame();
@@ -684,6 +690,8 @@ pub(crate) struct Recorder {
     beside: Map<(u64, u32), (u64, u64)>,
     /// Queries that have begun in this list.
     asking: Vec<Asking>,
+    /// Mesh draws of this list that may be under way ([`super::drain`]).
+    meshes: u32,
     /// Our piece of the tables' buffer and our block of the ring, and what is used of them.
     piece: (u64, u64),
     ring: (u64, u32),
@@ -724,6 +732,9 @@ pub(crate) mod estimate;
 #[cfg(feature = "vipt-probe")]
 #[path = "vipt.rs"]
 pub(crate) mod vipt;
+#[cfg(feature = "vipt")]
+#[path = "sdr_dither.rs"]
+mod sdr_dither;
 #[cfg(feature = "vipt")]
 #[path = "vipt_lighting.rs"]
 pub(crate) mod lighting;
@@ -769,6 +780,7 @@ impl Recorder {
             frame: 0,
             beside: Map::default(),
             asking: Vec::new(),
+            meshes: super::drain::UNKNOWN,
             piece: (0, PIECE),
             ring: (0, BLOCK),
             bench: None,
@@ -880,6 +892,7 @@ impl Recorder {
                 unsafe { open.list.SetDescriptorHeaps(&r.views.heaps()) };
                 work::begins(&open);
                 self.open = Some(open);
+                self.meshes = super::drain::UNKNOWN;
             }
             Err(why) => {
                 r.why(&why);
@@ -959,7 +972,7 @@ impl Recorder {
         self.tell();
     }
 
-    /// Records something of our own in a list by itself, with textures of ours at home for it. `false`: there is no list to be had.
+    /// Records something of our own in a list by itself, with textures of ours in `COMMON` for it. `false`: there is no list to be had.
     ///
     /// # Safety
     /// See [`Self::begin`].
@@ -975,7 +988,7 @@ impl Recorder {
         if !unsafe { self.begin() } {
             return false;
         }
-        textures.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
+        textures.iter().for_each(|t| self.tracker.open(t));
         self.mark(clock::ASIDE, || "lists of our own".into());
         let list = self.list();
         self.tracker.emit(&list);
@@ -1165,10 +1178,20 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
-            if waits_for_windows(self.hashes()[2], work) {
+            let pixel = self.hashes()[2];
+            #[cfg(feature = "vipt")]
+            let restore = match (r.dither, pixel) {
+                (Some(mode), Some(hash)) => self.sdr_dither(&list, &made.plan, hash, mode),
+                _ => None,
+            };
+            if waits_for_windows(pixel, work) {
                 self.tracker.memory();
             }
             self.tracker.emit(&list);
+            if matches!(work, Work::Groups { .. } | Work::Indirect { kind: 3, .. }) {
+                let hashes = self.hashes();
+                super::drain::before(&list, &mut self.meshes, hashes);
+            }
             let counted = if listing::on() { listing::count(&list) } else { None };
             let mut drawn = true;
             let began = slow::begins();
@@ -1177,6 +1200,10 @@ impl Recorder {
                 Work::Indices { count, instances, first, base } => list.DrawIndexedInstanced(count, instances, first, base, 0),
                 Work::Groups { count } => list.DispatchMesh(count, 1, 1),
                 Work::Indirect { kind, address } => drawn = self.indirect(&list, kind, address),
+            }
+            #[cfg(feature = "vipt")]
+            if let Some((param, address)) = restore {
+                self.set(&list, 0, param, Kind::Constants, address);
             }
             slow::is_over(began, || format!("to draw with {} ({work:?})", made.past()));
             if let Some(n) = counted {
@@ -1334,6 +1361,14 @@ impl Recorder {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (no rays)", None, None, None);
                 return;
+            }
+            if let Some(program) = self.hashes()[0].filter(|p| asked_groups::counts(*p)) {
+                let frame = r.space.frames();
+                match indirect.map(|a| r.space.place(r.space.title_address(a))) {
+                    None => asked_groups::told(frame, program, groups),
+                    Some(Some((from, at))) => asked_groups::asks(&list, frame, program, from, at),
+                    Some(None) => {}
+                }
             }
             let began = slow::begins();
             match indirect {
@@ -2489,6 +2524,7 @@ impl Recorder {
                     Source::QuadMask => quad,
                     Source::RawShifts => shifts,
                     Source::Frames => r.space.frames() as u32,
+                    Source::Strands => super::hair::strands(),
                     Source::Other(what) => {
                         r.why(&format!("a program wants a word of kind {what:#x}"));
                         0

@@ -138,7 +138,7 @@ fn game(at: &Folders) -> Result<Game, String> {
 /// `nv-profile --mb <MiB>`: the menu's row for the driver's store of programs starts the program so, as administrator.
 fn asks_for_room(mut arguments: impl Iterator<Item = String>) -> Option<u32> {
     let asked = arguments.next()? == "nv-profile" && arguments.next()? == "--mb";
-    arguments.next().filter(|_| asked)?.parse().ok().filter(|mib| [1024, 2048].contains(mib))
+    arguments.next().filter(|_| asked)?.parse().ok().filter(|mib| crate::panels::HEAP_SIZES.contains(mib))
 }
 
 /// Where the game begins; nothing: this process is not for playing.
@@ -174,7 +174,10 @@ fn set_up() -> Result<Option<usize>, String> {
         tracing::warn!("the game runs already, with what is in {}: it is in front now", at.data.display());
         return Ok(None);
     }
-    tracing::info!("the PC: {}", panels::pc());
+    // SAFETY: a plain question.
+    let up = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    tracing::info!("the PC: {}; Windows started {} ago", panels::pc(), days(up));
+    system::faults::begins();
     at.own = player::begins(&at.data, &at.game);
     render::begins_again(&places);
     render::streamline::remembers_in(&places.pipelines);
@@ -197,10 +200,11 @@ fn set_up() -> Result<Option<usize>, String> {
     crashes(&at, base);
     let game = game(&at)?;
     session::begins(&game, &at.data);
-    let host = darner_input::Host { image: image.clone(), game: at.game.clone(), frame: render::frames::now, world_drawn: render::frames::world_drawn, held_out: panels::open, first_look: achievements::pause::first_look, ask: panels::asked, tell: panels::brief, controls_ready: trainer::controls_ready, hold: trainer::hold_controls };
+    let host = darner_input::Host { image: image.clone(), game: at.game.clone(), frame: render::frames::now, world_drawn: render::frames::world_drawn, held_out: panels::open, first_look: scene::menu::first_look, ask: panels::asked, tell: panels::brief, controls_ready: trainer::controls_ready, hold: trainer::hold_controls };
     // SAFETY: the program of this build, by the hash of the file it was made from; nothing of it has run, and this is its first thread.
     unsafe {
         engine::threads::recording_threads(base);
+        render::wine::tells_vkd3d();
         render::card()?;
         scale::install(base)?;
         let hooks = darner_game::hooks::hooks(title::BUILD).ok_or("the engine: there is no table for this build")?;
@@ -226,6 +230,8 @@ fn set_up() -> Result<Option<usize>, String> {
         scripthook::install(title::BUILD, base);
         trainer::install(base);
         impulse::install();
+        #[cfg(feature = "bench-remote")]
+        crate::bench_remote::scripts_hooked();
     }
     let libraries = system::libraries();
     let programs: Vec<_> = std::iter::once((title::PROGRAM, &image)).chain(libraries.iter().map(|(name, library)| (&**name, library))).collect();
@@ -276,9 +282,25 @@ fn crashes(at: &Folders, base: usize) {
     unsafe { signal(ABORT, aborted) };
 }
 
+/// So many milliseconds in days, hours and minutes. (Some lags end with a restart of Windows; "shut down" is none where Windows starts fast.)
+fn days(milliseconds: u64) -> String {
+    let minutes = milliseconds / 60_000;
+    match (minutes / 1440, minutes / 60 % 24, minutes % 60) {
+        (0, 0, m) => format!("{m} min"),
+        (0, h, m) => format!("{h} h {m} min"),
+        (d, h, _) => format!("{d} d {h} h"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn how_long_windows_runs_is_said_in_days() {
+        let of = |d: u64, h: u64, m: u64| days(((d * 24 + h) * 60 + m) * 60_000 + 59_999);
+        assert_eq!([of(0, 0, 0), of(0, 0, 59), of(0, 1, 0), of(0, 23, 5), of(1, 0, 7), of(49, 17, 3)], ["0 min", "59 min", "1 h 0 min", "23 h 5 min", "1 d 0 h", "49 d 17 h"]);
+    }
 
     #[test]
     fn an_error_is_said_with_its_causes() {

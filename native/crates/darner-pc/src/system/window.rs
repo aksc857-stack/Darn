@@ -258,6 +258,31 @@ fn cover(window: HWND, more: SET_WINDOW_POS_FLAGS) {
     move_to(window, &RECT { left, top, right, bottom }, more);
 }
 
+/// The highest rate the screen called `name` (as Windows gives it) has at `[w, h]`, 0 if it names none.
+fn most_hertz(name: &[u16; 32], [w, h]: [u32; 2]) -> u32 {
+    // SAFETY: plain questions about a name that ends in a zero, one mode after another until there is none.
+    let modes = (0..).map_while(|at| unsafe {
+        let mut mode: DEVMODEW = std::mem::zeroed();
+        mode.dmSize = size_of::<DEVMODEW>() as u16;
+        (EnumDisplaySettingsW(name.as_ptr(), at, &mut mode) != 0).then_some(mode)
+    });
+    modes.filter(|m| [m.dmPelsWidth, m.dmPelsHeight] == [w, h]).map(|m| m.dmDisplayFrequency).max().unwrap_or(0)
+}
+
+/// What the log says of a screen that runs slower than it can. (59 and 60 are one rate to Windows. A screen left at 120 Hz, and at 60 after a while, held
+/// all pictures at half of that, generated ones too; at its own 165 it was gone, and nothing in our menu had changed it.)
+fn below_its_rate(now: u32, most: u32) -> Option<String> {
+    (now > 1 && most > now + 1).then(|| format!("window: this screen runs at {now} Hz and has {most} Hz at this size: Windows' settings, System, Display, Advanced display"))
+}
+
+/// The screen the window is on, as Windows calls it; empty before there is one.
+static SCREEN_NAME: Mutex<String> = Mutex::new(String::new());
+
+/// [`SCREEN_NAME`].
+pub(crate) fn screen_name() -> String {
+    lock(&SCREEN_NAME).clone()
+}
+
 /// Says in the log which screen the window is on and how that runs, if it is not as was said last.
 fn says_screen(window: HWND) {
     static SAID: Mutex<String> = Mutex::new(String::new());
@@ -278,6 +303,7 @@ fn says_screen(window: HWND) {
     /// (Windows' own name for it.)
     const MAIN: u32 = 1;
     let name = String::from_utf16_lossy(&info.szDevice).trim_end_matches('\0').to_owned();
+    lock(&SCREEN_NAME).clone_from(&name);
     let ([w, h], r) = (size(&at), info.monitorInfo.rcMonitor);
     let line = format!(
         "window: {w}x{h} at {},{} on the screen {name}{}: {}x{} at {},{}, {} Hz, {} bits; screens: {screens}",
@@ -288,6 +314,9 @@ fn says_screen(window: HWND) {
     let mut said = lock(&SAID);
     if *said != line {
         tracing::info!("{line}");
+        if let Some(slow) = below_its_rate(mode.dmDisplayFrequency, most_hertz(&info.szDevice, [mode.dmPelsWidth, mode.dmPelsHeight])) {
+            tracing::warn!("{slow}");
+        }
         *said = line;
     }
 }
@@ -554,6 +583,16 @@ mod tests {
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn a_screen_below_its_own_rate_is_named() {
+        assert!(below_its_rate(60, 165).is_some_and(|t| t.contains("runs at 60 Hz and has 165 Hz")));
+        // At its rate, 59.94 beside 60, a rate Windows does not know (0 and 1: "the hardware's own"), and a screen that names no modes.
+        for (now, most) in [(165, 165), (59, 60), (0, 165), (1, 165), (60, 0)] {
+            assert_eq!(below_its_rate(now, most), None, "{now} of {most}");
+        }
+        assert_eq!(most_hertz(&[0; 32], [1, 1]), 0, "no screen has one point");
     }
 
     #[test]

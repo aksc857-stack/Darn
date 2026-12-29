@@ -109,7 +109,7 @@ Our HLSL has no content of the game in it, so its compiled form may be handed ou
 ## How it is made
 
 `crates/darner-pack`, called by the first start (`apps/darner/src/native/programs.rs`) or by itself:
-`make-pack <the game's folder> <render.pack> [--check] [--against <a pack>] [--before <a pack>]`. With `--raw` it makes `render.raw.pack` alone: the raw forms of five programs
+`make-pack <the game's folder> <render.pack> [--check] [--against <a pack>] [--before <a pack>]`. With `--raw` it makes `render.raw.pack` alone: the raw forms of four programs
 of the reflections and twenty-one of the light for Ray Reconstruction (PC_RENDER.md), in a file of the same kind and under the same hashes.
 
 Programs that are in none of the game's files, because a mod brings them, come one start later: the renderer writes down each it was asked for and does
@@ -139,7 +139,9 @@ for AMD's cards (`emit::set_radeon`, all of it Vodka's, see `NOTICE.md`), which 
 * a pixel program reads a place that is the same for all its lanes of the first one, and bounds it after that (`views_of_the_first_lane`). It is the
   last thing done to a program, because the clean-up before it takes such reads away as needless;
 * no lane asks its quad whether it goes on past a kill: on RX 6000 cards killed lanes leave there, on later ones all go on, and what the killed ones
-  write is thrown away;
+  write is thrown away. On RX 6000 cards the neighbours of a killed lane so read textures at a wrong level: thin stepped lines above trees (issue 1303).
+  `DARNER_KILLS_GO_ON=1` has all lanes go on there too, in a pack of its own word, `amd-64-rdna2-going-on`; on trial, since a wrong form of these
+  programs costs AMD's driver the card;
 * what the threads of a group hand each other through a view behind a barrier is coherent for the whole card;
 * `3e28ebd6128bd351` says of its places that they differ between lanes, on RX 6000 cards.
 
@@ -187,6 +189,16 @@ card was reported to stop in this loop, on Linux; that the count was 0 there, or
 lights reach glass and other see-through things. The outline of a light was placed by the picture's true size, and a tile's edges by the count of whole
 tiles, so the two were apart by up to a tile toward the right and lower edge: at 1704 by 960 (2560 by 1440 with DLSS Quality) by three quarters of one
 in width. A light missing from a tile it reaches is a dark triangle there. The edges go by the true size now (`by_hash/code.rs`, "Light grid").
+
+**A lamp's shadow, written by one lane and read by all (version 7 for NVIDIA, 6 for the others).** The program that lights by the lamps
+(`5cf00dc39042edaf`) has one lane write the place of a lamp's shadow into the group's memory, and all lanes read it there. Its group is one wave of a
+PC's card, so no meeting stood between, and nothing else said that the lanes see what was written. A fence of the group's memory stands before the read
+now (`emit::with_fenced_lds`), without a wait for the group: not every lane has to come by. That it went wrong on a card was never seen.
+
+**The depth is tested first where only the loops' limit discards (the same version).** The converter ends a loop that goes on for too long, and a pixel
+program then discards. That one discard kept the word from 674 programs that nothing but their colours comes of them, and with it the early test of the
+depth. Now it does not count (`lean_writes_outputs_alone`). `stops.rs` of `darner-pack` names them, for those who have a pack already. What it gains is
+not measured.
 
 **What a new version costs.** `make` takes the pack of the version before (`--before`), and only what has changed is converted. Version 4 of the last
 release was for NVIDIA's cards alone; the next one (5 there, 4 elsewhere) changes some sixty programs for everybody.

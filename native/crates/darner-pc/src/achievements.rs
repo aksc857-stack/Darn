@@ -29,10 +29,13 @@ const NUMBER: u64 = 0x10;
 const PERCENT: u64 = 0x14;
 
 /// How many there are, by number from 1 on, and what each is worth.
-const WORTH: [u32; 54] = [
+const WORTH: [u32; 55] = [
     5, 20, 20, 20, 20, 50, 10, 25, 15, 15, 25, 25, 100, 40, 20, 40, 15, 20, 10, 10, 15, 15, 15, 30, 20, 15, 10, 15, 30, 30, 5, 20, 20, 20, 10, 10, 10,
-    10, 40, 10, 20, 20, 5, 5, 5, 5, 5, 5, 5, 5, 20, 15, 15, 15,
+    10, 40, 10, 20, 20, 5, 5, 5, 5, 5, 5, 5, 5, 20, 15, 15, 15, 0,
 ];
+/// Place of the last, which the console's own service gives for all others together: the game says nothing of it, so it is worked out here and is not
+/// in the file.
+const ALL: usize = WORTH.len() - 1;
 /// Of these the game does not say how they are come by.
 const SECRET: std::ops::RangeInclusive<usize> = 46..=49;
 
@@ -71,18 +74,27 @@ impl Default for Progress {
 impl Progress {
     /// The game says that `number` is at `percent`. Whether it is got by that. (It never goes back.)
     fn apply(&mut self, number: u32, percent: u32, now: u64) -> bool {
-        let Some(entry) = (number as usize).checked_sub(1).and_then(|i| self.0.get_mut(i)).filter(|_| percent <= 100) else { return false };
+        let Some(entry) = (number as usize).checked_sub(1).and_then(|i| self.0[..ALL].get_mut(i)).filter(|_| percent <= 100) else { return false };
         entry.percent = entry.percent.max(percent as u8);
         let first = percent == 100 && entry.got == 0;
         if first {
             entry.got = now.max(1);
         }
+        self.sum();
         first
+    }
+
+    /// Brings the one for all others to where they are: got with the last of them.
+    fn sum(&mut self) {
+        let (others, all) = self.0.split_at_mut(ALL);
+        let got = others.iter().filter(|e| e.got > 0).count();
+        all[0].percent = (got * 100 / ALL) as u8;
+        all[0].got = if got == ALL { others.iter().map(|e| e.got).max().unwrap_or(0) } else { 0 };
     }
 
     fn text(&self) -> String {
         let mut text = String::from("# id percent unlocked_unix\n");
-        for (i, e) in self.0.iter().enumerate().filter(|(_, e)| **e != Entry::default()) {
+        for (i, e) in self.0[..ALL].iter().enumerate().filter(|(_, e)| **e != Entry::default()) {
             let _ = writeln!(text, "{} {} {}", i + 1, e.percent, e.got);
         }
         text
@@ -94,10 +106,11 @@ impl Progress {
         for line in text.lines() {
             let numbers: Option<Vec<u64>> = line.split_ascii_whitespace().map(|n| n.parse().ok()).collect();
             let Some([number, percent, got]) = numbers.as_deref() else { continue };
-            let Some(e) = usize::try_from(*number).ok().and_then(|n| all.0.get_mut(n.checked_sub(1)?)) else { continue };
+            let Some(e) = usize::try_from(*number).ok().and_then(|n| all.0[..ALL].get_mut(n.checked_sub(1)?)) else { continue };
             e.percent = e.percent.max((*percent).min(100) as u8);
             e.got = if e.got == 0 || *got == 0 { e.got.max(*got) } else { e.got.min(*got) };
         }
+        all.sum();
         all
     }
 
@@ -146,19 +159,9 @@ fn text_in(all: &str, key: &str) -> Option<String> {
     Some(text)
 }
 
-/// The texts in the player's language: the one named, else that of Windows.
+/// The texts in the language of Darner's others: F1's row "Interface language", else what `DARNER_LANGUAGE` names, else Windows'.
 fn texts() -> &'static str {
-    static TEXT: OnceLock<&str> = OnceLock::new();
-    TEXT.get_or_init(|| {
-        let named = std::env::var("DARNER_LANGUAGE").ok().filter(|tag| !matches!(tag.trim(), "" | "auto" | "system"));
-        let tag = named.unwrap_or_else(|| {
-            let mut name = [0; 85];
-            // SAFETY: room for a name as long as they get.
-            let n = unsafe { windows_sys::Win32::Globalization::GetUserDefaultLocaleName(name.as_mut_ptr(), name.len() as i32) };
-            String::from_utf16_lossy(&name[..(n.max(1) - 1) as usize])
-        });
-        language(&tag)
-    })
+    language(darner_core::i18n::language())
 }
 
 fn language(tag: &str) -> &'static str {
@@ -166,7 +169,7 @@ fn language(tag: &str) -> &'static str {
     TEXTS.iter().find(|(name, _)| Some(*name) == known).unwrap_or(&TEXTS[0]).1
 }
 
-fn text(key: &str) -> String {
+pub(crate) fn text(key: &str) -> String {
     text_in(texts(), key).or_else(|| text_in(TEXTS[0].1, key)).unwrap_or_else(|| key.to_owned())
 }
 
@@ -237,6 +240,7 @@ fn heard(file: &Path, number: u32, percent: u32) {
     let before = progress.clone();
     let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let got = progress.apply(number, percent, seconds);
+    let all = progress.0[ALL].got > before.0[ALL].got;
     if *progress == before {
         return;
     }
@@ -246,7 +250,7 @@ fn heard(file: &Path, number: u32, percent: u32) {
     }
     drop(now);
     panels::page_changed();
-    if got {
+    for number in [got.then_some(number), all.then_some(ALL as u32 + 1)].into_iter().flatten() {
         let name = text(&format!("achievements.{number:02}.name"));
         let line = text("achievements.unlocked.line").replace("{0}", &name).replace("{1}", &WORTH[number as usize - 1].to_string());
         panels::notice(text("achievements.unlocked"), line);
@@ -297,6 +301,23 @@ mod tests {
         assert!(![0, 55, u32::MAX].iter().any(|&n| p.apply(n, 100, 1)) && !p.apply(2, 101, 1));
         assert_eq!(Progress::of("x\n0 100 5\n55 100 5\n2 100\n3 50 0 9\n"), Progress::default());
         assert_eq!(Progress::of("5 40 0\n5 100 900\n5 90 300\n").0[4], Entry { percent: 100, got: 300 });
+    }
+
+    /// The last is there once all others are, and comes back by itself: an older version neither knows it nor keeps it.
+    #[test]
+    fn the_last_is_got_with_all_others() {
+        let mut p = Progress::default();
+        assert!(!p.apply(ALL as u32 + 1, 100, 5) && p == Progress::default(), "nobody says it but the others");
+        for n in 1..ALL as u32 {
+            p.apply(n, 100, 1000 + u64::from(n));
+        }
+        assert_eq!(p.0[ALL], Entry { percent: 98, got: 0 });
+        p.apply(ALL as u32, 99, 5000);
+        assert_eq!(p.0[ALL].got, 0);
+        p.apply(ALL as u32, 100, 6000);
+        assert_eq!(p.0[ALL], Entry { percent: 100, got: 6000 });
+        assert!(!p.text().contains("\n55 "));
+        assert_eq!(Progress::of(&p.text()), p);
     }
 
     #[test]

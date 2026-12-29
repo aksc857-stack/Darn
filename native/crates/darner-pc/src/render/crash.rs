@@ -147,16 +147,22 @@ impl Sizes {
     }
 }
 
+/// Those of the markers' commands, and those [`super::groups`] asks for: a crowded frame's draws would come round to the places of the others before they are read.
+static SIZED: [OnceLock<Option<Sizes>>; 2] = [const { OnceLock::new() }; 2];
+
 fn sizes(list: Option<&ID3D12GraphicsCommandList7>) -> Option<&'static Sizes> {
-    static ALL: OnceLock<Option<Sizes>> = OnceLock::new();
-    let Some(list) = list else { return ALL.get()?.as_ref() };
+    sizes_in(&SIZED[0], list)
+}
+
+fn sizes_in(all: &'static OnceLock<Option<Sizes>>, list: Option<&ID3D12GraphicsCommandList7>) -> Option<&'static Sizes> {
+    let Some(list) = list else { return all.get()?.as_ref() };
     let new = || {
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: a plain query.
         unsafe { list.GetDevice(&mut device) }.ok()?;
         Sizes::new(&device?).inspect_err(|why| tracing::warn!("PC renderer: the sizes of the card's draws are not kept: {why}")).ok()
     };
-    ALL.get_or_init(new).as_ref()
+    all.get_or_init(new).as_ref()
 }
 
 /// The command of the last marker takes its numbers from the card's memory, there.
@@ -168,6 +174,22 @@ pub(super) unsafe fn sized(open: &mut Open, kind: usize, from: &ID3D12Resource, 
         // SAFETY: the caller's.
         crumb.size = Some((unsafe { sizes.take(&open.list, kind, from, offset) }, kind));
     }
+}
+
+/// The three numbers of a dispatch at `offset` of `from` are written down by the card, whether or not anything else is kept: where ([`super::groups`]).
+///
+/// # Safety
+/// As [`Sizes::take`].
+pub(super) unsafe fn note_groups(list: &ID3D12GraphicsCommandList7, from: &ID3D12Resource, offset: u64) -> Option<u32> {
+    // SAFETY: the caller's. (2: a dispatch.)
+    sizes_in(&SIZED[1], Some(list)).map(|sizes| unsafe { sizes.take(list, 2, from, offset) })
+}
+
+/// What the card wrote there. `None`: nothing so far.
+pub(super) fn noted_groups(n: u32) -> Option<[u32; 3]> {
+    // SAFETY: a place inside our memory.
+    let [x, y, z, ..] = unsafe { sizes_in(&SIZED[1], None)?.at.add(n as usize).read_volatile() };
+    (x != UNWRITTEN).then_some([x, y, z])
 }
 
 impl Crumb {
@@ -221,6 +243,7 @@ pub(crate) fn told(device: &ID3D12Device) -> String {
     let Err(why) = (unsafe { device.GetDeviceRemovedReason() }) else { return known(device) };
     SAID.get_or_init(|| {
         crate::settings::watch_next_start();
+        super::groups::lost();
         let known = known(device);
         let options = to_blame(&known);
         if !options.is_empty() {
@@ -267,6 +290,11 @@ fn known(device: &ID3D12Device) -> String {
 
 const COULD_NOT_READ: &str = "; it could not read ";
 
+/// An address as the device gives it. Intel's begin above bit 47, which is repeated above there, and the one its card could not read comes without that.
+fn whole(at: u64) -> u64 {
+    if at >> 47 == 1 { at | 0xffff << 48 } else { at }
+}
+
 /// The address the card could not read, what is there now, and what was there and went lately.
 fn fault(device: &ID3D12Device) -> String {
     let Ok(kept) = device.cast::<ID3D12DeviceRemovedExtendedData>() else { return "; the runtime keeps nothing".into() };
@@ -278,7 +306,7 @@ fn fault(device: &ID3D12Device) -> String {
             Err(e) => return format!("; nothing of an address it could not read ({e})"),
         };
         let mut text = format!("{COULD_NOT_READ}{:#x}", found.PageFaultVA);
-        if let Some(what) = WHERE.get().and_then(|says| says(found.PageFaultVA)) {
+        if let Some(what) = WHERE.get().and_then(|says| says(found.PageFaultVA).or_else(|| says(whole(found.PageFaultVA)))) {
             let _ = write!(text, ": {what}");
         }
         for (what, mut node) in [("there now", found.pHeadExistingAllocationNode), ("gone lately", found.pHeadRecentFreedAllocationNode)] {
@@ -366,6 +394,14 @@ fn at(history: &[D3D12_AUTO_BREADCRUMB_OP], names: &[String], done: usize) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_without_its_upper_bits_is_made_whole() {
+        assert_eq!(super::whole(0xb803_06e2_5000), 0xffff_b803_06e2_5000);
+        for as_it_is in [0, 0x12_3456_7890, 0x7fff_ffff_ffff, 0xffff_8004_0403_0000] {
+            assert_eq!(super::whole(as_it_is), as_it_is);
+        }
+    }
 
     #[test]
     fn the_record_is_on_when_asked_for_and_after_a_loss() {

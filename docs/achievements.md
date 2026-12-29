@@ -81,7 +81,7 @@ entry stays). What was kept before stays in the progress file.
 
 Each achievement shows its picture, greyed while locked. The pictures are not in
 this repository (it holds no binary files): `NOTICE.md` (Achievements) links to
-where to get them, `1.png` to `54.png`. Darner finds them:
+where to get them, `1.png` to `55.png`. Darner finds them:
 
 - **Built into the program:** put the files in a folder and name it in
   `DARNER_EMBED_ACH_ICONS_DIR` when building, or put them in
@@ -89,7 +89,7 @@ where to get them, `1.png` to `54.png`. Darner finds them:
   `target\CompatInputs\achievement-icons`). The same names as `.jpg` work too and
   make a smaller exe. Release builds carry them this way.
 - **Beside the progress:** a program built without them reads
-  `%LOCALAPPDATA%\darner\Achievements\icons\1.png` to `54.png`.
+  `%LOCALAPPDATA%\darner\Achievements\icons\1.png` to `55.png`.
 
 A missing picture is drawn as a simple mark.
 

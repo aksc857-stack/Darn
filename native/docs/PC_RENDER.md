@@ -92,7 +92,11 @@ rate is what Windows says of the one the window is on, asked again when that cha
 
 `refresh.rs` counts by the screen instead: `sync_interval` has every present wait for so many of its refreshes, and `pace` keeps each frame of the world
 for the same number of them. Its `auto` begins near 30 frames a second and goes down by a refresh every 48 frames while nearly all of them have the time
-for it; after the first one that does not hold it tries only now and then. The wait lies in the present, so the figures (F3) show it as PRESENT with a
+for it; after the first one that does not hold it tries only now and then. Where the screen has a variable rate its next refresh comes only with the
+frame that waits for it, or after 20 ms and more (a laptop stood at 21.5 frames a second that way, its card half idle): after a few such waits the
+clock says when a frame is due. `even` (`by_clock.rs`, after the frame pacer in Vodka) goes by the clock alone: once the middle one of thirty frames takes 6 %
+longer than the limit, each is shown the mean of them and 3 % after the one before, so a slow frame has what a quick one left. Late ones make that time
+longer, room to spare shorter; below 20 a second nothing is held. Neither does anything while frames are generated. The wait lies in the present, so the figures (F3) show it as PRESENT with a
 card that has little to do. Menus are not paced: frames of fewer than 200 draws, if thirty in a row are, as the open map has about that many. `idle.rs`: with `pause_idle`, a game that is paused and untouched for that long makes five frames a second until somebody
 touches something. That is a longer wait in our own clock; the card's clocks and power are not touched.
 
@@ -127,7 +131,11 @@ six frames after the last one went (frames that count, see below). It is card me
   for the caches are small. We say it at the call (`draw_described`). `DARNER_PC_RENDER_CACHED_CHECK=1` finds such things: it keeps what was said, and
   at each turn of the frame heaps looks whether what was written by the turn before has been said since, by whom how much, and now and then
   at all of the memory. What is left there are the links between the free pieces of the transforms' pools, which are the processor's own.
-  Of the lasting data hardly anything changes from one frame to the next (a contributor counted 0.3% on the street). With `DARNER_CACHED_LASTING_DIFF=1` the
+  Of the lasting data hardly anything changes from one frame to the next (a contributor counted 0.3% on the street). When the ordinary half comes from
+  Windows right behind the card's (`ordinary_at`), it is asked for with `MEM_WRITE_WATCH` so Windows notes which 4 KiB pages the processor wrote, and
+  `written_back_lasting` resets and copies only those pages (still block by block against concurrent `written_back`, with a full sync on the first call).
+  Under Wine, without resizable BAR, or if Windows refuses `MEM_WRITE_WATCH` or the address is busy, it falls back to copying whole without error; one
+  line at startup says which path runs. `DARNER_CACHED_LASTING_WATCH=0` turns it off. With `DARNER_CACHED_LASTING_DIFF=1` the
   processor keeps what the card was given last and sends the lines that are others now. A block of 64 KiB that somebody was done with a piece of since then goes whole: his bytes went
   to the card without the processor's note of them. That is off: it sent 73% less, but to
   look for the changes took 0.3 ms a frame longer than to send all of it (the contributor's measurement, 0, 1, 1, 0 in one build). `=2` sends all and counts.
@@ -153,6 +161,8 @@ six frames after the last one went (frames that count, see below). It is card me
   driver or Windows says tells such a PC apart, and why it is so is not known. So where the frames looked at (`clock.rs`) take the card 180 ms or more, and it is not more than a tenth over its memory, a
   note goes into `card-by-copies.txt` beside the settings, the player is asked to restart, and the next starts go by copies. If the card crawls by copies
   too, the note says so and they are not tried again. It counts for this card, driver and Windows; `DARNER_PC_RENDER_GPU_UPLOAD` goes before it.
+  A card that went well for minutes first (30 looks) is a full one, and nothing is written down. NVIDIA's cards under Wine never go by copies for a note's
+  sake: the frames' data would be ordinary memory, and one PC lost the card at both starts that did so.
 * **Under Wine** Direct3D 12 is somebody else's, and tiles of a reserved buffer go another way through the driver than buffers of their own. Whether the
   card reads there what the processor wrote is looked at (`alike.rs`): once as the first frame is over, with memory that nobody else has, by each of a
   tile's 16 pages, through a window and as a buffer of its own ("at the start the card ..."); and later now and then in the memory in use. The log
@@ -179,7 +189,7 @@ six frames after the last one went (frames that count, see below). It is card me
 * Until 12-23 the whole piece stayed shown for good: after a few changes of the lighting's settings its work buffers lay behind the bus, or partly nowhere,
   and the picture was blurred, dark, and took up to five times as long. The log's `space:` line counts what is named and which buffers lie with
   others; `DARNER_PC_RENDER_SPACE=1` writes down each (`vtest\named_memory.py` reads that).
-* **Memory goes back.** Granules are dealt out of 1 MiB heaps, the first heaps first. Up to 48 MiB of empty heaps stay for reuse. The rest
+* **Memory goes back.** Granules are dealt out of 1 MiB heaps (4 MiB under Wine and on cards that are not NVIDIA's), the first heaps first. Up to 48 MiB of empty heaps stay for reuse. The rest
   go back to the card after 300 empty frames or five seconds, or at once when the card's memory is short. Places in the windows still show a
   heap's tiles after their buffers went, so before a heap goes those are pointed at
   nothing: they read as noughts, and no stray read finds memory that is somebody else's or nobody's. The field that structures for rays lie in
@@ -298,6 +308,12 @@ One of them, `0aa7934094794dbf` (animation graphs, worked out in rounds), does s
 `ROUNDS_ON_RADV`; `card.rs` says which card it is). It is in no pack: a pack knows the card, but not Wine.
 `renewed/rounds.rs` runs it on this PC's card and on WARP against the same sums done by the processor.
 
+Another, `ab5455fc6abb804f` (the sun's shadow in the tiles that have casters which let light through in a colour), does so on NVIDIA's cards on Windows
+alone (`SUN_ON_NVIDIA`). It does what the translated program does in a third of the card's time: 0.18 ms where that took 0.56, on an RTX 3060 Ti in a frame
+of the title's at 1704x960 with 1,731 such tiles. NVIDIA's drivers 616 to 620 are said to make it wrong for Blackwell cards (by Tequila, where the program is
+from): `sun_holds` leaves the pack's there. Packs for other cards bind their views otherwise, and keep theirs too. `renewed/sun.rs` runs it on this PC's card
+with a made-up shadow map, and, given a player's pack, beside the title's own program: 16 random pictures come out the same.
+
 The sun's ray traced shadows (`RTShadowTrace32*`, twenty programs of `shaders/replace`) cut leaves out of their cards: `sun_uv_alpha.hlsli` tests the
 leaf's texture at a hit, as the lamps' pass does. They come with the pack, not from here: the lists of lighting tiles they read have another word since
 then, and a copy with the old one would undo that. `renewed/leaves.rs` runs the test itself on this PC's card.
@@ -315,14 +331,18 @@ Ours (`shaders/replace/light_nearby.hlsli`; after a description of what another 
 * where none of the four fits, leaves take the light of the frame before from a texel or two further on, by the same tests, counting for 8 frames at most (4 where the point
   mirrors: its reflections go by the same number and have no light from nearby). For leaves a direction up to a right angle off will do;
 * all else, and leaves for which that finds nothing either, take the mean of this frame's light round the point, of its kind and at its depth.
+  What is not leaves does so while its light is of six frames or fewer, less and less in the last two, and takes only what lies in its plane and faces
+  as it does: twenty-five points in the first two frames, then nine. A road a moving car uncovers showed the grain of this frame's few rays
+  beside the car for that long (issue 1270). An unsteady light that never gets older than that is evened out all the time.
 
 In v2026.12.26.01 the second was for every point. Ground that comes out from behind a wheel finds light within two texels only along the wheel's edge as
 it was, so a thin ring stood there. pixzl found the same cause, and saw in the game that
 the ring is gone with the light from nearby for leaves alone and the mean for all else.
 
-`renewed/nearby.rs` runs it on this PC's card with a made-up picture, and, given a player's pack, beside the title's own program: where a light is found and it is not
+`renewed/nearby.rs` runs it on this PC's card with a made-up picture, and, given a player's pack, beside the title's own program: where a light is of more than six frames and it is not
 on leaves, all eleven things written are the same. At 2560x1440 a run took 0.77 ms where the translated program took 0.85; with a fifth of the points without a
-light 1.16, with none at all 1.21, against 0.85 for both. NVIDIA's cards had the translated program in their pack until version 5; it has a form with its views
+light 1.16, with none at all 1.21, against 0.85 for both. Evening out young light that is not on leaves came later: on a 4070 SUPER a fast turn, a sixth of
+the picture new each frame, takes 1.7 ms where it took 1.1, and a picture that is all new 2.0 where it took 1.2 (`what_new_light_takes_of_the_card`). NVIDIA's cards had the translated program in their pack until version 5; it has a form with its views
 at registers now (`.compute.tabled`). Nobody has yet looked at leaves with it in the game.
 
 ### Textures nobody writes
@@ -336,8 +356,32 @@ Some starts keep a second set of the frame's pictures that was drawn into in one
 Baphomet's agent, six short starts; at 3840x2160 the three starts that had it were the slow ones).
 
 What is surely over with counts least for Windows (`SetResidencyPriority`), so it leaves a full card before the files' textures do; a picture of the frame's
-size after 1,200 frames, others after 3,600. (Sizes are compared rounded up to 32: the second set is 3840x2176 beside a frame of 3840x2160.) It counts as before as soon as something is done with it. With room on the card nothing changes. What it gives in
-the game is not measured.
+size after 1,200 frames, others after 3,600. (Sizes are compared rounded up to 32: the second set is 3840x2176 beside a frame of 3840x2160.) It counts as before as soon as something is done with it. With room on the card nothing changes. On an
+RTX 3060 Ti it made no difference that could be measured: Windows leaves what lies on the card there, whatever it counts, and what is made last lies outside.
+
+So a full card gets its room another way (`Recorder::move_pictures`). Every 30 frames, when less than 256 MiB is left of what Windows gives us, the largest
+textures nobody wrote for 3,600 frames are copied into the PC's own memory, 32 MiB at a time, and the card's is given up. The engine's object, its views and
+their slots show the new one from then on, so whoever still reads it finds the same picture, only more slowly. Once something is written into it, or copied out
+of it, it lies on the card again at that frame's end, and it stays there twice as long each time. The log's line of the textures says how many lie beside the
+card, how many went and came back, and how many were written too late: by a list that still had the one before, whose bytes are lost. That was never seen.
+
+### Steady indirect light
+
+One of the renewed programs the player can turn on: `steady_light` (F1 > Lighting, "Steady indirect light", off by default, at the next start; on NVIDIA's cards under Windows alone). It is the temporal
+resolve of the indirect light (`34fb51b8a0312e82`) with the rules of `shaders/replace/gi_steady.hlsli`, after Beer: at least eight frames of history
+where the reprojection holds, a fill from like neighbours where there is next to none, and where the view rests a long memory of 96 frames that is
+given up when the light changes. While the view moves over a surface at rest, the matte light alone keeps up to 64 frames. A change
+counts only if the like pixels up to 48 away share it, and the history is then brought to the new brightness, not started again: beside a lamp single patches change by chance.
+A pixel without a whole history in a moving view starts from a light within 1.3 times that of the like pixels further off. Where the like
+pixels of a 5 x 5 differ much, their mean is taken for the pixel's own light, but on leaves: beside a lamp each
+pixel's is chance. Leaves have the rules of "Leaves at night" here too; what is not leaves does not take light from nearby, for a road just uncovered by a car
+would take the shade beside it. Off, the pack's own program runs. Two forms of it are kept, as of the others: with its views at registers for NVIDIA's cards, and
+from the lists alone. The history's four bits of length now also hold the hold's run of
+failing frames; within `shaders/replace` only the resolve itself reads them.
+The glossy light of rough surfaces has rules of its own there: the title takes it for each pixel from one probe by chance and keeps few frames of it, which
+left dots on far ceilings beside lit windows and made them change as a whole while the view moved. The mean of like neighbours stands in where they
+differ, and a whole history is blended over 32 frames, at rest or not, whatever the new light does: beside a lamp a jump is chance. For the same reason the
+matte light of a surface too small to ask 48 pixels away does not start over. The price: a real change takes about a second there.
 
 ## The files' textures
 
@@ -397,10 +441,29 @@ fits its working set does not copy cold evictions caused only by the reserve. Ca
 bounded in bytes; failed copies never publish a texture or enter the cache. F1 > Memory > `host_cache` picks `auto` (default, a quarter of the PC's memory at the most, from free RAM and
 commit headroom up to 16 GiB), off or a fixed size; F3 shows `RAM CACHE`, `CACHE SAVED` and `CACHE KEPT`.
 
-Memory comes in heaps of 64 MiB, dealt out in steps of 64 KiB; textures whose finest level has at most 64 KiB come from heaps of 4 MiB in steps of 4 KiB. The
+Memory comes in heaps of 32 MiB, dealt out in steps of 64 KiB; textures whose finest level has at most 64 KiB come from heaps of 4 MiB in steps of 4 KiB. The
 first heap with room is taken, so that the last ones run empty and go. When the card is short of memory, and when many heaps have holes, the textures that are
 left in the emptiest move together: each is copied into a new place, its slots change over, and the old one goes when the last list that read it
 is done. (A trip into the rain went 824 MB over the card's memory before, 52 MB with it.)
+
+On a full card one heap that became empty stays for five seconds, for the next texture that needs one: given back at once it had to be made again a
+moment later. A heap is only chosen for that when the others have a stretch for each of its textures, and what moves together never gets a heap made for it. (That much
+is free in all of them together was enough before. Where one texture of 5 MiB lay alone in a heap and the others had holes of one or two, it went into a
+new heap, which was the emptiest then and the next to go: in the log of a PC with 8 GB up to four times a second, 22,961 heaps and 137 GiB of copies in
+one session.) A heap that has to stay is looked at again after 20 seconds. The line of the files' textures counts those ("left as they are for want of room
+elsewhere"), and has how many heaps were made and how long that took.
+
+Windows looks for one piece of the card's memory for each heap. Where it finds none that is long enough, the heap lies in the PC's memory, though hundreds
+of MiB may be free in all, and the card reads its textures over the bus in every frame. On an RTX 2070 Super (8 GB) that began at 6,272 to 6,432 MiB with
+heaps of 32 MiB, at 6,720 with 16 and at 6,952 with 8 (`what_a_full_card_puts_away_and_what_comes_back`). `DARNER_PC_RENDER_TEXTURE_HEAP=8` makes them that
+small; as many as make up 32 MiB become empty at a time then. A larger texture has a heap of its own. In the game
+small ones were worse: on that card, full, with heaps of 8 MiB in turns with 32, two flights each, 23.7 and 23.4 frames a second against 24.5 and 24.0, and
+172 and 303 frames over 50 ms against 55 and 80 (Jesper and Scully). So they stay at 32.
+
+A new heap has no memory at first (`D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT`): Windows is asked for it with `EnqueueMakeResident` and a fence, and the files'
+queue waits for that fence before the first list that writes into the heap. On a card that is nearly full Windows puts something away first, and
+`CreateHeap` took up to 90 ms for that, with the lock on the heaps held. Now nobody holds that lock meanwhile, and who finds no room either waits for the
+heap that is being made. A heap does not go back before its memory was there. Where Windows will not do that, a heap is made as before.
 
 **Nobody hands a slot what it is to show.** A slot hears "look again" and looks itself, under its own lock (`Shows::arrived`, `awaited`: they get a
 function to ask, not an answer). Two threads that each carry an answer of their own time to a slot may arrive in the wrong order: the older one stood
@@ -416,23 +479,59 @@ again. The card reads it there over the bus. `QueryVideoMemoryInfo` goes on coun
 Task Manager shows, grows by it (`strayed.rs`). In a player's session of two and a half hours (12 GB card, 1920x1080 with DLAA) nothing was outside for the
 first 45 minutes. Later up to 860 MiB were, with about 2 GB free on the card, and the surfaces of the same place took 12 ms of the card instead of 3.
 
-Windows does not say what it took. So when 192 MiB or more are outside, and 384 MiB of the budget have been free for ten seconds, all textures of the
+Windows brings it back by itself once there is more room. In another session of that player (v2026.12.27.01) 64 to 380 MiB were outside for a quarter of an
+hour with 10.3 of 11.2 GB in use, up to 2.2 GB of that by textures nobody showed just then; each time the card had 9.5 to 10 GB in use it was gone. So while
+64 MiB or more are outside and three quarters of the card are in use, textures nobody shows leave 256 MiB more free every twelve seconds, 1 GiB more at most
+(an eighth of a smaller card), and take one such step back after ten minutes without any. The log says so each time. Textures that are shown stay as they
+are. `DARNER_MAKE_ROOM=0` turns it off. Seen in logs only so far, not measured in the game.
+
+Which memory is outside counts for more than how much. A player's card of 4 GB was some 430 MiB over what Windows gives in fast runs and in slow ones. A card of
+16 GB ran at a steady 30 frames a second for 23 minutes with up to 2.1 GB outside; in the next session 320 to 608 MiB outside took it from 36 to 23 for 12 minutes, until
+the player went to another place. In both players' slow times the same kinds of programs took five times as long and more: the clouds' (`a64f464c`: 0.3 ms, then 1.2 to 2.3), some that gather light
+(`776d835d`: 0.3 ms, then 3.5 to 10.3), and with the larger card also draws into a depth buffer alone (0.4 ms, then 2.3 to 6.8), which read little but the buffers.
+
+Windows ranks what is drawn into by its size, so small pictures are the first of them to go. `DARNER_KEEP_ON_CARD=1` puts those of up to 16 MiB before all the rest, `2` those of up to 64 MiB
+and the memory of the engine's buffers, which then gets its rank before it gets its place: heaps of 1 MiB are given back and made anew by the thousand, and one made while the
+card is full may land beside it. On trial, not measured in the game. That the buffers were outside is likely: two players' cards of 16 GB, slow with 256 MiB and more outside, took 2 to 5
+times as long for draws and 2 to 6 times for those into a depth buffer alone, while Ray Reconstruction and the programs that only read pictures hardly changed, and the card
+used a third less power at 98 % busy. The line of the engine's memory says how many heaps were made with the card all but full.
+
+Graphics inside a processor has no memory but the PC's, and all of it would pass for moved out: nothing of this runs there.
+
+Windows does not say what it took. With `DARNER_FETCH_BACK=1`, when 192 MiB or more are outside, and 384 MiB of what Windows gives us have been free for ten seconds (whatever
+limit the player set: what is outside counts as the card's all along), all textures of the
 files move into new heaps, one heap of each kind at a time (`Card::fetch_back`). What is outside after that is something else, and only more than that
-starts it again. The log says when it begins and what is left; the line of the files' textures and those
+starts it again, five minutes later at the soonest and after the card was nearly full once more (less than 384 MiB left). The first time takes such a moment too: while a player's game started, 400
+to 656 MiB counted as outside with a quarter of the card in use, and hardly any of it came back. The log says when it begins and what is left; the line of the files' textures and those
 about the card's memory say how much is outside now, and the F3 panel shows it as MOVED OUT from 64 MiB on. Not under Wine, which has no
-such counter. That new heaps bring it back is not yet measured in the game.
+such counter.
+
+It is off by itself. The logs of 12 players with v2026.12.27.01, which did it always, have 37 such moves that came to an end. About a third of those in play brought most
+of it back, but the frames afterwards were no shorter (many of those players had a limit of 30 fps, where a gain would not show), and some moves came with a pause of half a second or more. One
+player's frames went from 33 to 65 to 75 ms within a second of a move's beginning, and stayed long for 45 seconds. Four of 62 runs lost an NVIDIA card, two of them in the middle of a move,
+which is about 6 % of the time played. That is no proof that the moves did it, and no fault in them was found.
 
 ## A limit for the card's memory
 
-By itself the renderer goes by what Windows gives the game of the card's memory, and keeps a part of that free (`SHORT`, `RESERVE`). `limit.rs` takes
+By itself the renderer goes by what Windows gives the game of the card's memory, and keeps a part of that free (`SHORT` in `limit.rs`, `RESERVE` in `files.rs`; `DARNER_CARD_RESERVE_MB` moves both). `limit.rs` takes
 less than that as the whole: `DARNER_CARD_BUDGET_MB`, or the menu's "Video memory limit" while the game runs. Everything that asks how much there is goes
 by it: whether a card counts as a small one (at the start only), when textures of the files are taken away, the figures, the log.
+
+Windows usually gives nine tenths of the card. Where it is under six tenths, other programs hold the rest (one that ran a language model kept 9 of a
+12 GB card), and the game is slow whatever its settings are: `others.rs` says so once, in the log and over the picture.
 
 `DARNER_RRB=1` (the menu's "Reverse ReBAR") is for a card that is too small for the textures of the files: when there is no more room, further heaps for
 them are made in the PC's memory, where the card reads them over the bus, instead of taking textures away. Only these textures go there: the card
 only samples them, and they are far more than anything else. As soon as there is room on the card for a heap, and 512 MiB beside it, one of those outside
 gives its textures back and they come again into the card. 2 GiB of the PC's memory stay free. The log's line of the files' textures ends with
-"N MiB of heaps beside the card". What it costs in frames is not measured.
+"N MiB of heaps beside the card".
+
+It can cost more than it saves. On an RTX 3060 Ti (8 GB, 7.1 of them for the game; 32 GB in the PC; 2560x1440, DLSS Quality, frame generation 2x) a car drove itself
+through the city for 14 minutes, four times, off, on, on, off: 24.4 and 24.9 frames a second without it, 18.3 and 18.1 with it, and 12 and 14 frames of 100 ms or more
+against 55 and 66. With it 1.1 to 1.4 GiB of the textures lay in the PC's memory and the card was never over what Windows gives; without it, about a fifth of the time.
+
+A player's log from an RTX 3050 Laptop (4 GB, 3.3 of them for the game) shows the same: within a minute all 812 MiB of heaps on the card went outside, and 30 frames a
+second became 23. Turned off while the game runs, it brings nothing back by force: the textures come as there is room, which on a full card is never. To compare, start anew.
 
 F3 names what nobody shows any more and only stays while there is room "KEPT FOR LATER", beside the files' textures. It fills a card up to 1 GiB below what
 Windows gives (one of 24 GB up to 3.3 GiB below), and goes first when anything needs the room; so it does not count where F3 decides whether to write the card's memory in red.
@@ -484,11 +583,22 @@ whatever the scratch place held last: the sky's light came out orange.)
 
 ## Barriers
 
-`layouts.rs`. Every texture is in the layout `COMMON` at both ends of every list of ours. In a list, three things leave it: what shaders write
+`layouts.rs`. Every texture is at home at both ends of every list of ours: in the layout `COMMON`, or in the one below. In a list, three things leave it: what shaders write
 (the engine says so by its barriers and by first uses), targets while they are bound, and depth. A barrier of memory waits for everything before it.
 A texture's change of layout names exactly what is done in the layout it is written in (`Layout::uses`): with "anything by anybody" on both
 sides such a change costs the card 2.6 us, with the use named 0.5 us, whatever else is in the call (`barriers_cost.rs` measures it). With 2,000 to
 3,000 changes a frame that was 1 to 1.6 ms.
+
+**Where targets and depth rest.** AMD's cards keep them packed, and unpack the whole of one on its way to `COMMON`, which is a layout for every queue.
+On an RX 6600, a target of 2560x1440 that is drawn into and goes home costs 47 us that way, and depth 51 us; by way of `DIRECT_QUEUE_COMMON`, which allows
+the same on the graphics queue alone, 1 to 4 us each. So with AMD's cards, where all the title does runs on the graphics queue, that is home for targets and depth (`Tex::near`). (On an NVIDIA card
+`barriers_cost.rs` shows no difference, so there it is not done by itself.)
+It does with the added recording threads, which switch async compute off (`engine::threads::one_queue`); with the title's own five threads
+(`DARNER_SUBRENDER_WORKERS=5`) home is `COMMON` for all. What only shaders write, the twins of depth and the files' textures rest in `COMMON` always. Lists
+of ours that say their own barriers (`Recorder::aside`: the upscalers, Ray Reconstruction, the filters of fog and water) get their textures in
+`COMMON`, the one layout the older barriers of AMD's and NVIDIA's libraries can begin with, and give them back in it. Neural rendering and Frame Warp
+are given the title's finished picture in the window's list, which has no tracker: `layouts::lay_open` does it there. Streamline and XeSS are given copies of
+ours, which rest in `COMMON`. `DARNER_PC_RENDER_NEAR=0` leaves everything in `COMMON`, `=1` does it with any maker's card, to compare the two.
 
 ## The recorder
 
@@ -543,17 +653,21 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   | started again without Windows' folder | 27.3 s | 158 s |
   | started again without blobs | 118.5 s | 1.3 s |
 * **`ahead.rs`: what was drawn with** is written down in `drawn.bin` when a draw first wants it, and every two minutes which of them were drawn with
-  since. The next start makes them, three quarters of what may stay (below), behind what draws wait for: what was drawn with last first, because that is
+  since. The next start makes them, three quarters of what may stay (below), 15 of 16 on a PC with 32 GB or more, behind what draws wait for: what was drawn with last first, because that is
   where the player goes on.
   (The lists of the last minutes begin so that a version that does not know them passes over them. When there is too much of them, a start writes the
   file anew in the order they say.)
+  What is drawn with for the first time where a player comes into a shop stands together in that list, too. So a draw that has to wait for one of its
+  pipelines has the 64 or 128 beside it made as well (`Beside`, at most once a minute for each piece of the list, and only what is on disk). A draw asks
+  for its pipeline when it needs it, so without this they come one behind the other: 64 of them from disk took 76 ms in the middle of twelve groups and
+  134 at the longest, asked for together 23 and 48 (12-28, the test `what_draws_wait_for_pipelines_that_are_wanted_together`).
 * **`usual.rs`: what runs usually draw with.** What a run draws with for the first time comes from disk in the middle of play, and may stand at the lock
   of Windows' file: up to 976 ms for one in a run of 12-24. But other runs were there before. So a build can carry the names of what those drew with whose
   lists were there (`DARNER_NATIVE_USUAL`, sixteen bytes each; the test `the_names_for_a_build` makes the file, what most runs have first), and a
   start makes these, too, behind what this PC drew with and within the same room, as far as they are on disk. Of the last 700 that run met, the
   lists of eight others had 656. To find 5,047 names in the lists takes 0.2 s.
 * **Not all stay.** The driver has 0.3 to 0.5 MB of ordinary memory for a state, none of the card's. The engine's 84,000 are out of the question, and all
-  that was ever drawn with grows with every hour of play. So 4,096 stay at the most, 8,192 on a PC with 32 GB and 16,384 on one with more
+  that was ever drawn with grows with every hour of play. So 4,096 stay at the most, 8,192 on a PC with 32 GB or with 16 GB of which 10 are free as the game starts, and 16,384 on one with more
   (`DARNER_PC_RENDER_PIPELINES=<n>`): once a second
   (`Pipelines::turn`, the thread `pc-pipelines`) those nobody wanted for longest go, but none that a draw wanted within the last minute. When a
   draw wants one again it is made from disk, in two thousandths of a second. The driver does not give the memory back to Windows, but takes it for the
@@ -603,7 +717,8 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
     some three and a half minutes. In a first session up to the world (12-23) they were 85 % of what was drawn with. What draws has a state besides its
     programs, which only the engine says: that is still compiled when it is first drawn with. Such a step never says that nothing is missing.
   * With less than a minute of one thread's work missing there is no window, unless it takes longer than six seconds. What this PC's own list has (below)
-    is compiled beside the game, a few after each run.
+    is compiled beside the game, a few after each run. What no list had when the engine creates it is made at once, behind what draws wait for, the first 256 of
+    a run (`met.rs`): in a session one of those held a frame up for 442 ms, compiled only when it was drawn with.
   * The window stays until the game's own is in front: otherwise Windows gives the foreground to another program, and the game begins behind that one.
   * `DARNER_PC_RENDER_COMPILE=<threads>` (1: all of the processor's but two) starts a process that only does this and ends, by hand as well.
     `DARNER_PC_RENDER_PREPARE=0`: the start does not look. `later: <why>` is darner.exe's: it looked just before, so this start and those the menu
@@ -704,10 +819,11 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
 * **Lists of instances are cleaned** all the same, as a guard: a card's builder may never come back from an instance whose address is no structure.
   The build takes a copy of the list, in which `instances` of `rays.hlsl` has struck out (address 0) every instance whose structure is not a
   built one of ours or that lies nowhere. The list of places tells: `all ones` is "no structure here", one less is "a structure without
-  corners". It is marked when the memory of a structure that was given back goes, six frames later: the engine gives one back a frame or two after
-  its last use, and the card may not have built that frame's list yet. (Until 12-24 it was marked at once: what the structure belonged to could be
-  missing from that frame's reflections.) With the crash record on (`DARNER_D3D12_DRED=1`) each such instance is counted with its reason:
-  there should be none.
+  corners". A structure of instances counts as none: one may lie where a structure was given back whose address an instance still has, and with it
+  the card's builder made a structure no ray hit anything in. The entry is marked when the memory of a structure that was given back goes, six
+  frames later: the engine gives one back a frame or two after its last use, and the card may not have built that frame's list yet. (Until 12-24 it
+  was marked at once: what the structure belonged to could be missing from that frame's reflections.) With the crash record on
+  (`DARNER_D3D12_DRED=1`) each such instance is counted with its reason: there should be none.
 * **Addresses as numbers.** The 13 programs that trace also read their structure's address (they compare it to tell what a hit is in). The word
   comes out of the same view (`Source::Address`).
 
@@ -746,8 +862,22 @@ passes of ours follow right behind them in the same list; with rays on none of t
 | the same | writes one grey light everywhere instead | `neutral_probe` (off) |
 | lights the air, and the layer one sees through | no brighter than a multiple of the light around | `fog_cap` (1; for the second always 1) |
 | gives reflections without a hit the sky | the sky is left out; with the setting, the gathered light along the reflected ray | `reflection_estimate` (off) |
+| gives the rays of its probes the sky's light | what was seen where each goes; then nothing is put over the light of surfaces | `light_estimate` (0.8) |
 | measures light at places (a phone's screen has its light from there) | no less than three times the light around | |
 | makes a mirror's mask, then draws the sky into the mirror's view | the light around on the colours of what the mirror shows | `mirror_light` (1) |
+
+The light of surfaces is the engine's own work: its probes on the screen send out rays, and all it does with what those find (into the probes, over the
+picture and the frames, into cloth and what is thin) runs without rays too, where every ray finds the sky. So the pass of ours goes behind the program that
+gives those rays the sky's light, and gives each the light of what is where it goes. That is known from 32x32 directions of the world around the
+camera, which keep the light that was seen there and how far off it was: a ray goes on until it is behind that. Past all of it is the sky, which stays as
+the engine has it. Where nobody has looked yet it is as beside that, but half as bright and no brighter than the light around, as a guess with a window in
+it lights a whole room. What stands alone before the camera, as the player does, is left out for what is beside it. When the camera has gone 0.2 metres all
+of it is looked at anew from its new place, or the road seen from below would stand before the sky for a camera that went up. A ray that goes behind
+something, as behind the wall beside a door, does not end there but gets the light of the room it goes into. Reflections find in the same directions what is
+where they go. The camera for this is in the constants of the engine's programs.
+
+Where that program did not run, or something it reads is not what we know, the light is put over the picture instead, as before. `probe_light` (on) at off
+does that everywhere, to compare the two.
 
 The settings count from the next frame on; their variables are `DARNER_AMBIENT`, `DARNER_PROBE_NEUTRAL`, `DARNER_AMBIENT_AIR`, `DARNER_AMBIENT_SPECULAR` and
 `DARNER_MIRROR_AMBIENT`, with any number. Water keeps the sky it reflects. The log says once for each program
@@ -759,14 +889,21 @@ of the line of counts and the engine's light stays.
 
 `smooth.rs`, after PengVIn's filters. Two of the engine's steps make a picture of a few rays a frame and lean on the frames before for the rest. Ours run
 right behind them, over what they wrote, in a list by itself (`Recorder::aside`). Whatever is not as it has to be (a texture that is not found, another
-size or format, a camera that is none) leaves the engine's picture as it is, and the log says once why. Both are off until the player asks (F1) and count
-at once.
+size or format, a camera that is none) leaves the engine's picture as it is, and the log says once why. Fog and smoke is on by default (F1 or
+`DARNER_FOG_FILTER=0` turns it off); what water mirrors is off until the player asks (F1). Both count at once.
 
 * **Fog and smoke** (`smooth/fog.rs`, `fog_even.hlsl`). The engine traces one point in four of them in a frame. Where the light in them moves, new points
   and old ones differ in a pattern that comes again every four points. Five points in a row with the shares 1, 2, 2, 2, 1 of 8 have it no more, along rows
-  and then along columns; points far before or behind count for nothing. Only the picture the engine goes on with is changed, not the one it keeps for the
-  next frame. The program is found by its hash: `db967f7b25eba39a` and `e1a4af1d3785a7ab` for the whole picture, `982f3cccd5c04294` for tiles, which runs
-  behind `d9978c76c746d809` (the tiles where something hides part of the fog). For tiles all textures are one entry further in the table.
+  and then along columns; a neighbour whose depth is more than two hundredths of a point's apart counts for nothing, and less than that for less the
+  farther it is, so edges of what stands in the fog (or what hides part of a beam) stay and a beam does not spill onto a person in front of it. Two
+  rounds run: the second evens out what the first leaves in the beams of local lights, which one round left as blocks. Only the picture the engine goes
+  on with is changed, not the one it keeps for the next frame. The program is found by its hash: `db967f7b25eba39a` and `e1a4af1d3785a7ab` for the
+  whole picture, `982f3cccd5c04294` for tiles, which runs behind `d9978c76c746d809` (the tiles where something hides part of the fog). For tiles all
+  textures are one entry further in the table.
+  On cards of the RX 9000 series one point of each block of 8 by 4 that the engine traces comes out too bright and blue: a grid of dots over the fog,
+  the same place of the block on every such card seen. The cause is not known. There the first run holds each point to the least and the most of the
+  eight that lie three points around it, which takes such dots out and leaves beams. It hides the fault, it does not mend it, and has not been tried on
+  such a card yet (`DARNER_PC_RENDER_FOG_DOTS`).
 * **What water mirrors** (`smooth/water.rs`, `water_gather.hlsl`). The engine sends one ray for each four points of water and blends the frames before over
   them (`9a33a94e28209a2f`). Ours takes for each point the rays around it that fit the slope of its own wave, and its own light of the frames before from
   where that wave was, held to what the rays around it say. The camera of the frame before stands in the engine's constants (at 0x1a0). Two pictures of 8
@@ -774,7 +911,7 @@ at once.
   (`441c0b3940ddfa2d`); that one is left alone.
 
 What they take of the card at 2560x1440 (`what_the_filters_cost`, a measurement to run by name): 0.04 ms for fog, 0.05 ms for a picture without water, 1.1 ms
-where all of it is water. Neither has been looked at in the game yet.
+where all of it is water. Fog and smoke has been looked at in the game; what water mirrors has not yet.
 
 ## Copies
 
@@ -849,7 +986,10 @@ screen in HDR in nits, on another one with a gamma of 2.2; the interface and the
 red and blue of the same light, one up and one down, so that grey stays as bright as it was. `hud_scale` and `hud_placement` are for the radar: the
 lower left corner of the interface's picture (a fifth of its width, a quarter of its height) is laid down larger, smaller or further left than the rest.
 A menu may have something in that corner, so this is done only while the engine draws into the texture its radar has for itself. On a picture wider than
-the interface, that lies in the middle in its own shape. At 3840x2160 the interface has no picture of its own, and neither option does anything.
+the interface, that lies in the middle in its own shape. At 3840x2160 the interface has no picture of its own, and neither option does anything, unless Frame Warp
+was on at the start: then it gets one there too, for 64 MiB of the card's memory (`settings::load`), and Frame Warp does not move it. Only Frame Warp decides that. With it off, everything
+else that wants the interface apart from the scene still gets both in one picture at this size: frame generation by FSR and XeSS, DLSS 5, and `DARNER_HDR_PAPER_WHITE`,
+which then does not reach the interface.
 
 On an output wider than 16:9 the interface's picture is as wide as the output (`engine/budget.rs`: 7680x2160 for 5120x1440, 64 MiB more on the card), and
 `engine/wide_interface.rs` has the engine use all of it. Until then what stands beside something in the world was too close to the middle: the engine works
@@ -893,6 +1033,9 @@ start on. It is settled once, before the card is opened, because Streamline has 
 * An RTX 20 or 30 has it only with the row "MFG Unlocker" on and that mod's own file (`mods.rs`), which is loaded before Streamline.
 * Turned on in F1 after a start without it, frame generation is ours until the next start.
 
+When the engine makes its pictures anew (another resolution or quality of the upscaler, and many other settings, in the same size too), it goes off with all it
+has and comes when the world has been calm for three seconds, as at the start: NVIDIA wants it off meanwhile, and with it on some players lost the card then.
+
 The queue for graphics is then the one behind Streamline's, and the window has four buffers, made by its factory. Before each present it is told the frame's
 constants (camera, jitter, scale of the movements) and given depth, movements and the picture without interface and panels, if there are any over it. Reflex and its
 markers go through it, and Reflex is on while it generates, whatever the setting says. It rests while another window is in front, in menus, films and loads.
@@ -924,18 +1067,19 @@ the program has in it and writes beside itself. `DARNER_DLSS5_DIRECT=0` leaves t
 
 ### Panels
 
-`src/panels/`: how the game runs, in a corner of the picture (F9: how fast, all of it, off), what limits it and what helps (F2), and the player's settings (F1, or F10). Nothing of a panel is
-`src/panels/`: how the game runs, in a corner of the picture (F3: all of it or nothing; F9: one line, all of it, off), and the player's settings (F1, or F10). Nothing of a panel is
+`src/panels/`: how the game runs, in a corner of the picture (F9: how fast, what one looks at most, all of it, off), what limits it and what helps (F2), and the player's settings (F1, or F10). Nothing of a panel is
+`src/panels/`: how the game runs, in a corner of the picture (F3: all of it or nothing; F9: one line, what one looks at most, all of it, off), and the player's settings (F1, or F10). Nothing of a panel is
 drawn by the card but the panel itself: a thread of ours works out what it says (`page.rs`), Windows' own drawing makes a picture of it in ordinary
 memory (`paint.rs`), and the present lays that over the frame, texel for texel, from memory the card reads directly. A panel is painted anew when
 something on it changes, the figures twice a second at most. While none is open, that is a look at one number a frame, and the thread sleeps.
 
-The figures look as Darner's do (`panels/overlay/`). They come from the frames' times, from `render/figures.rs` (what the renderer counts, the card's
-memory by what it is for, what the picture is made with) and from Windows. The bar "HELD UP" is what `render/slow.rs` notes, for each frame and all threads
+Every size of the figures, and the frame rate at the top (F4), is drawn with the canvas, letters and colours of the menu (`panels/overlay/draw.rs` on
+`f1/overlay/dfont.rs`), on a ground one sees through. They come from the frames' times, from `render/figures.rs` (what the renderer counts, the card's
+memory by what it is for, what the picture is made with) and from Windows. The bar "Held up" is what `render/slow.rs` notes, for each frame and all threads
 together, so it is no part of the frame's time as Darner's bar of phases is. Not shown, since nothing here knows it: the milliseconds the card was busy,
 what a frame copied, the card's temperature. `DARNER_PANEL_CORNER` (`top-left`, `top-right`, `bottom-left`, `bottom-right`; else `panel_side`),
-`DARNER_PANEL_OPACITY` and `DARNER_PANEL_COLOR` (the one line's shade), `DARNER_PANEL_SMALL_DETAIL=0` (only how fast), `DARNER_PANEL_SEE` (percent one sees through
-the whole one's ground), `DARNER_UI_PCT` (its scale), and `DARNER_PANEL_<part>=0` for `FPS`, `GAME`, `PICTURE`, `GPU`, `MEMORY`, `CPU`, `SPECS`, `GRAPHS`
+`DARNER_PANEL_OPACITY` and `DARNER_PANEL_COLOR` (the ground), `DARNER_PANEL_SMALL_DETAIL=0` (only how fast), `DARNER_PANEL_SEE` (percent one sees through
+the whole one's ground, if not as much as through the others), `DARNER_UI_PCT` (its scale), and `DARNER_PANEL_<part>=0` for `FPS`, `GAME`, `PICTURE`, `GPU`, `MEMORY`, `CPU`, `SPECS`, `GRAPHS`
 (`COST=1`: what the panel costs) are Darner's options; `overlay::set` changes them while the game runs, by the names in Darner's menu.
 
 The keys come from the window (`panels::message`, before the input side sees them), pads are read by the thread while the menu is open, and the game
@@ -948,7 +1092,7 @@ memory given by its address alone has no length the card could hold them to: the
 
 A frame has two to three thousand dispatches. In a few places, most of all where many people stand together, it has ten to seventeen thousand, and then the
 card takes a third longer. After a frame with 6,000 and more the next one is looked at (`many.rs`), at most once in 1,800 frames and 40 times in a run: "very
-many dispatches: 16715 in a frame, of 212 programs: 8210x cs=<program> (4 groups each), ..." with the eight programs that have the most.
+many dispatches: 16715 in a frame, of 212 programs: 8210x cs=<program> (4 groups each), ..." with the forty programs that have the most.
 
 ## Long frames
 
@@ -960,10 +1104,11 @@ was of each kind. All threads count together, so it can be more than the frame t
 
 A frame of the world over 50 ms has a line at once, `long frame <n>`: the longest wait of each kind and how many there were, what is left unexplained
 when the usual time and the longest of all are taken away, the card's memory against its budget, and how much the driver's own threads work (they compile
-again what it learnt: `DARNER_PC_RENDER_LEARN=0`). Then what the PC did meanwhile: the longest of the engine's last ticks and how much of it its thread was
+again what it learnt). Then what the PC did meanwhile: the longest of the engine's last ticks and how much of it its thread was
 at work (`tick.rs`), and (`meanwhile.rs`) how many processors this program and all others had, the pages Windows put in place for it and what it read. Many
 pages at once mean memory that was taken away or is new; a tick mostly not at work waited for somebody. `compiling programs`: a pipeline that was not on disk; `programs from disk that stood still`: Windows'
-lock; `lines for the log`: the many lines every 300 frames.
+lock; `lines for the log`: the many lines every 300 frames; `waiting for the textures' books`: a thread had to wait for another one that had them, for
+example while textures nobody shows were let go (`files.rs`, `trim`).
 
 If next to nothing is there, the engine itself was slow. `DARNER_PC_RENDER_LOOKS=1` shows with what (`render/looks.rs`): a thread waits for the next picture,
 and when that is late it looks at the stacks of all threads, every eight milliseconds until the picture is there. Each is stopped for some microseconds
@@ -977,7 +1122,22 @@ compiled behind our back while the game ran.)
 Nothing slow happens under a lock that every draw needs: textures of the engine's are made outside the book's lock and only entered under it (two threads
 may make the same one at once; the first in stays), and each of the engine's shared tables has a lock of its own while it is written (`engine/tables.rs`).
 
+### Too many groups
+
+Direct3D promises 65,535 groups an axis for one dispatch. The program that prepares the particles of a view (`186de5778eb555c8`) has numbers nobody read a bound for, and
+in another port two cards were lost in it during explosions; whether the numbers were at fault there is a guess. The seven that trace the sorted rays of reflections
+can come to more at large sizes. With `DARNER_PC_RENDER_GROUPS=1` the numbers of all their dispatches are read back (`groups.rs`). One of more than 65,535 groups on an
+axis, or of more than 2^20 together, is a line of its own, "too many groups", with the three numbers (the first 64 of a program), and the regular lines say how
+many there were and which was the largest. The picture and the numbers stay as they are. The card copies the numbers in front of the dispatch, and what it wrote is read too when it
+was lost, so the log can still name them then.
+
 ## Looking at it
+
+* A bug bundle (Ctrl+F12, `bundle.rs`) takes one frame without waiting for the card. The next call of DLSS or FSR copies colour, depth and motion vectors before
+  it and the output behind it, into memory the processor reads, in the same list. The first present after that list has gone to the card copies the engine's
+  picture before the panels are drawn on it (with generated pictures: the picture the generator is given). After 8 presents it goes without the upscaler. The
+  bundle's thread polls the fences, then maps and converts. A list that never goes to the card, or a lost device, is a note in the bundle. With nothing asked
+  for, a present and a submission each read one flag.
 
 * Every `DARNER_PC_RENDER_EVERY` frames (300) each part writes a line of counts. What was refused, and why, is in the first and the last line.
 * F2, F9 and the menu say how busy the card is: the driver's word, or how much of a usual frame the graphics queue worked on our lists (`work.rs`),
@@ -988,6 +1148,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
   3,600th never came.
   `=0`: never.
 * "the card worked 28.3 ms for a frame" in the regular lines (`work.rs`): with a limit of the frame rate, a card that needs longer and longer shows in nothing else.
+* "between lists it stood 5.1 ms (38.2 at once) ..." behind that: how long the graphics queue stood for a frame, and the longest at once. "with no list there": it was given its work late. "behind a word of the engine's", "behind memory": it had to wait for the processor's word, or for memory and what was written there. "with a list there and nothing of ours to wait for": something else had the card (generated pictures, the driver, Windows, other programs).
 * `shot` also writes `<shot>-list.txt`: each draw and dispatch with its programs and what was bound, the order the lists ran in (`RAN`) and what was
   left out (`LEFT OUT`). `t2.5=` is entry 5 of the table in slot 2; `n2.5=` one a program takes by its number alone.
 * `DARNER_PC_RENDER_LOOK=<hash>+<hash>` with a `shot`: `<shot>-look.txt` says from where in the engine such a program was called (`called from`), and has
@@ -1000,7 +1161,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
 * `DARNER_D3D12_DRED=1` (by itself in the one start after a lost card, where a frame takes the card about a fifth longer, without the slow look at ray lists, not under Wine, where the record stays empty and each draw takes four times as long; `0`: never): when the card is lost, the host's failure line says which command of which of our lists it was at, by name (an indirect one with the size the card read for it), and what other list (the window's, Streamline's) it stopped in (`crash.rs`:
   a marker in front of every draw, dispatch and build), and the address it could not read, if it kept one, with what lies there and what went
   lately. (Windows' system log has the driver's own record beside it, source `nvlddmkm`: the same `ESR` address in two losses is the same
-  instruction.) With it the lists of instances are also gone through on the processor, slowly, and the first bad instance of each kind is
+  instruction. Each start writes what is there of the last three days into the log, "Windows' list of events: ...", so the start after a lost card
+  has it. The times are UTC.) With it the lists of instances are also gone through on the processor, slowly, and the first bad instance of each kind is
   written down.
 * The scene runner's `shot` also asks for a contact sheet (`sheet.rs`): `<shot>-targets1.bmp` and on, every texture we draw into in a tile of 320 x
   180 with its number, and `<shot>-targets.txt` with size, format, least, greatest and mean value and texels that are no numbers. The first
@@ -1021,27 +1183,38 @@ may make the same one at once; the first in stays), and each of the engine's sha
 |---|---|
 | `DARNER_PC_RENDER_PACK=<file>` | the finished programs, with the list of the engine's pipelines beside them (`.pipelines`); without it `render.pack` beside the program |
 | `DARNER_PC_RENDER_COMPILE=<threads>` | compiles every pipeline that is not kept yet, and ends; the title does not run |
+| `DARNER_PC_RENDER_START_MOST=0` | a start makes three quarters of the pipelines that may stay on a PC with 32 GB or more too, not 15 of 16 |
+| `DARNER_PC_RENDER_MET_AHEAD=0` | a pipeline that no list has is compiled when a draw wants it, not when the engine creates it |
 | `DARNER_PC_RENDER_PREPARE=0` | the start does not look whether pipelines are missing, and compiles none before play |
 | `DARNER_PC_RENDER_KEEP=0` | compiled pipelines are neither kept nor used from disk |
 | `DARNER_PC_RENDER_PIPELINES=<n>` | so many pipeline states stay at the most, whatever memory the PC has (few of them: a test of taking away and making again) |
-| `DARNER_CARD_BUDGET_MB=<n>` | the game takes no more of the card's memory than this (4096, 6144, 8192, 10240, 12288) |
+| `DARNER_CARD_RESERVE_MB=<n>` | so much of what Windows gives the game of the card stays free before its memory counts as short (768 to 4096; without it 768), and textures nobody shows leave as much more |
+| `DARNER_CARD_BUDGET_MB=<n>` | the game takes no more of the card's memory than this (4096 to 22528; F1 has a step about 1 GB below what a card of 6, 8, 10, 12, 16, 20 or 24 GB has) |
 | `DARNER_RRB=1` | textures of the files that the card has no room for lie in the PC's memory |
 | `DARNER_PIPELINE_RELEASE=0` | no pipeline state is taken away while the game runs, however many there are |
-| `DARNER_FOG_FILTER=1` | the pattern in fog and smoke is evened out (`smooth/fog.rs`) |
+| `DARNER_FOG_FILTER=0` | the pattern in fog and smoke is left as the engine makes it (`smooth/fog.rs`; on by default) |
 | `DARNER_WATER_FILTER=1` | what water mirrors is gathered from its rays (`smooth/water.rs`) |
 | `DARNER_WHAT_LIMITS_FPS=1` | the panel that says what limits the frames (F2) is there from the start |
-| `DARNER_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
+| `DARNER_PC_RENDER_DRAIN=<programs>[:n]` | mesh draws of these programs (16 digits each, commas between them, or `all`) go one after another, or `n` at once: for a card that hangs in a long run of them (`drain.rs`) |
+| `DARNER_PC_RENDER_FOG_DOTS=1`, `=0` | with the fog and smoke filter on: lone dots in the fog are taken out on every card, or on none. Without it: on cards of the RX 9000 series only |
+| `DARNER_PC_RENDER_RAW_KEEPS=screen,earlier,bright` | with raw reflections: which of these stay as the engine has them, one or more, to find where a fault comes from: rays of screen space, earlier frames, and samples as they are, without our work on how bright they are (`rr/filters.rs`, `rr/energy.rs`) |
+| `DARNER_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more. It does not stop the driver's own threads: on an RTX 2070 Super they worked as much as before (`driver.rs`) |
 | `DARNER_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |
+| `DARNER_PC_RENDER_GROUPS=1` | the log says how many groups the particles and the sorted rays of reflections ask for ("Too many groups") |
 | `DARNER_PC_RENDER_GPU_UPLOAD=0` | Windows is taken not to have heaps of the card's that the processor writes, to try those of NVIDIA's driver (`DARNER_CVV=1`), or copies in their place |
+| `DARNER_PC_RENDER_GPU_UPLOAD=buffers` | only buffers are written into the card's memory in place, the frames' data lies beside it: tells which of the two a wrong picture comes from |
 | `DARNER_VSYNC=1` | every present waits for the screen's refresh (as `sync_interval`) |
 | `DARNER_NO_TEARING=1` | presents are left to the desktop, which shows them with the refresh; pictures of Streamline's frame generation wait for the refresh, where it says that they can |
 | `DARNER_PERF_OVERLAY=simple`, `=full` | the figures (F3, F9) are there from the start |
-| `DARNER_ANISO=<0 to 16>`, `DARNER_ANISO_ALL=0` | samples for surfaces seen at a slant (16); only where the engine's sampler asks for several itself |
+| `DARNER_ANISO=<0 to 16>`, `DARNER_ANISO_ALL=0` | samples for surfaces seen at a slant (16); only where the engine's sampler asks for several itself. The paint of cars with a pattern never takes more than the engine asks for (`samplers.rs`, `DESCRIBED`) |
 | `DARNER_PC_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 5 s |
 | `DARNER_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
+| `DARNER_PC_RENDER_HAIR=game` | strands of hair two drawn pixels wide at least and blurred, as the title has them, with DLSS too. Without it: one pixel where DLSS makes the picture, and no blur close by (`render/hair.rs`) |
+| `DARNER_PC_RENDER_NEAR=0`, `=1` | targets and depth rest in `COMMON` also with AMD's cards, or in the graphics queue's own layout with any card ("Where targets and depth rest"), to compare |
 | `DARNER_PC_RENDER_TIMES=1`, `=2`, `=0` | the card's clock for all frames, or for none (else a few of every 3,600) |
 | `DARNER_PC_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
 | `DARNER_PC_RENDER_TOP_BUILD=1` | a trial: structures of instances are built as the engine asks (fast to build), not to be traced fast |
+| `DARNER_CACHED_LASTING_WATCH=0` | the lasting data is copied whole every frame instead of sending only the 4 KiB pages Windows' `MEM_WRITE_WATCH` saw written |
 | `DARNER_CACHED_LASTING_DIFF=1` | the lasting data is sent to the card only where it changed, not whole every frame (to compare) |
 | `DARNER_PC_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
 | `DARNER_PC_RENDER_LOOK=<hash>+<hash>+rays` | with a `shot`: what these programs were given, word by word, what they wrote, and all that rays can hit |
@@ -1052,6 +1225,9 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `DARNER_PC_RENDER_LATE_FILES=<ms>` | every texture of the files comes so much later (to find work that does not wait for one) |
 | `DARNER_PC_RENDER_LATE_FRAMES=<ms>` | the data of every frame is copied so much later (to find work that does not wait for it) |
 | `DARNER_PC_RENDER_LOOKS=1` | while a long frame goes on, the log gets the stacks of all threads ("Long frames") |
+| `DARNER_PC_RENDER_BUFFER_HEAP=4` (or `1`) | the buffers' memory comes in heaps of that many MiB, not 1 (4 under Wine and on cards that are not NVIDIA's). For a card that is slow with many small ones |
+| `DARNER_PC_RENDER_WINE_LIMIT=1` | under Wine, vkd3d-proton keeps its limit for the card's memory the processor writes to (a sixteenth of all); without it Darner adds `no_upload_hvv` to `VKD3D_CONFIG` before the first device (`wine.rs`) |
+| `DARNER_PC_RENDER_TEXTURE_HEAP=8` (or `16`) | the files' larger textures lie in heaps of that many MiB, not 32 ("The files' textures") |
 | `DARNER_PC_RENDER_WATCH=<width>x<height>x<format>` | logs every call, in every frame, that writes a texture of this size and format of the card's |
 
 ## Its neighbours
@@ -1069,7 +1245,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `pictures.rs` | pictures of the window for whoever asks |
 | `libraries.rs` | what the game asks of the console's graphics libraries: the device, sizes of structures, the few that have a meaning here |
 | `driver_profile.rs` | NVIDIA's profile for the program: room for all of its shaders; how busy the card is |
-| `driver_room.rs` | the start's question for that room, as only an administrator may change it: once (`nv-heap-declined` in Darner's folder; again if nobody answered), and the game begins again after a yes; `DARNER_NV_HEAP_OFFER=0`: never |
+| `driver_room.rs` | the start's question for that room, as only an administrator may change it: once (`nv-heap-declined` in Darner's folder; again if nobody answered), and the game begins again after a yes; `DARNER_NV_HEAP_OFFER=0`: never. A smaller size the player chose in F1 (`nv-heap-chosen`) is left alone |
 | `src/panels/` | what of ours lies over a picture |
 
 ## Upscalers
@@ -1080,10 +1256,10 @@ list of ours where they stand.
 | Setting | Environment | What it does |
 |---|---|---|
 | `upscaler` | `DARNER_UPSCALER` | `dlss`, `fsr`, or `off` for the engine's own (then `DARNER_PC_SCALE` says how large it draws). Not set: DLSS where the card has it, else FSR where its library is there, else the engine's own. `DARNER_UPSCALER=off` loads nothing of NVIDIA's or AMD's at all |
-| `upscaler_mode` | `DARNER_UPSCALER_SCALE` | how much of the output's width and height is drawn: `quality` (two thirds) if not set |
+| `upscaler_mode` | `DARNER_UPSCALER_SCALE` | how much of the output's width and height is drawn: if not set `native` (all of it, DLAA) with DLSS and `quality` (two thirds) with FSR |
 | `ray_reconstruction` | `DARNER_RR` | DLSS takes the noise out of traced light too (`rr.rs`): `off` if not set |
 | `rr_preset` | `DARNER_RR_PRESET` | the model for that, a letter: the library's own choice if not set |
-| `rr_raw` | `DARNER_RR_RAW` | from the next start, with that: the five programs behind the reflections in their raw forms (`render.raw.pack`: random numbers of its own for every pixel and frame, no ray left out), and the picture cleaned for the library (`rr/light.rs`): `off` if not set |
+| `rr_raw` | `DARNER_RR_RAW` | from the next start, with that: the four programs behind the reflections in their raw forms (`render.raw.pack`: random numbers of its own for every pixel and frame, no ray left out), and the picture cleaned for the library (`rr/light.rs`): `off` if not set |
 | `dlss_preset` | `DARNER_DLSS_PRESET` | DLSS's model, a letter: M if not set, and K at the full size |
 | `fsr4_int8` | `DARNER_FSR4_INT8` | from the next start: FSR with the player's `amd_fidelityfx_upscaler_dx12.dll` in `fsr4-int8` in the Darner folder (`DARNER_HOME`, else `%LOCALAPPDATA%\darner`), in a copy of AMD's folder, whichever of those below that is |
 | `upscaler_sharpening` | `DARNER_SHARPENING` | how much the picture is sharpened after it (`sharpen.rs`), 0 to 1: 0.2 if not set. Nothing with the engine's own |
@@ -1123,7 +1299,10 @@ What the model gets besides, each found by a program of the engine's and each by
   model sees it. Right behind them each point with a ray gets its own sample. Only with the engine's filters off. The log: `glass and water mirror by each
   point's own ray`, or `stays blurred` and why.
 * **Glass** (`rr/glass.rs`, `rr_glass.hlsl`): where the engine lays glass over the picture, the guides say how the glass mirrors, how it is turned, how rough it
-  is and how far its mirrored light went, in place of what lies behind it. The log: `knows of glass`.
+  is and how far its mirrored light went, in place of what lies behind it. The log: `knows of glass`. `DARNER_RR_GLASS_GUIDES=0` leaves them out.
+  Open: ribbed glass flickers at the edges of its ribs with Ray Reconstruction. In a player's clip with the camera still 2.3 % of a door's panes change by more
+  than two steps of 255 a picture, against 0.02 % without it; raw reflections make no difference. That these guides do it, as the way ribs face changes from
+  point to point, is a guess: the switch is there to find out.
 * **How far mirrored light went** (`guides.hlsl`): with a ray for each pixel, one that left the scene counts as far away, and a point the engine left out for its
   budget takes the distance of a neighbour on the same surface. Without that both would move as the mirror itself does, and be smeared as the camera turns.
 * **How mirrored light moves** (`rr/motion.rs`, `rr_motion.hlsl`): where the mirrored thing was in the picture before, from how far the light went and both
@@ -1134,10 +1313,10 @@ What the model gets besides, each found by a program of the engine's and each by
 * **Light under skin** (`rr/skin.rs`, `rr_skin.hlsl`): the engine lays its scattering over the lit picture in draws of their own. How bright the picture is
   is measured before the first and behind the last of them, and the difference goes to DLSS. `DARNER_RR_SSS_GUIDE=0` leaves it out. The log: `knows of skin`.
   Nobody has yet seen the game run with it.
-* **Raw reflections** (`rr_raw`, "Beer RR", off by default; from larp-more-better and VODKA). Five programs run in another form while the engine's filters are off
+* **Raw reflections** (`rr_raw`, "Beer RR", off by default; from larp-more-better and VODKA). Four programs run in another form while the engine's filters are off
   (`rr::raw`): the three that begin rays take their two random numbers from a hash of the pixel and the frame in place of a table of 128 by 128 that repeats
-  (`darner-shader`, `emit/lower/raw_rays.rs`), the one that leaves rays out for the budget keeps all of them, and the one that says which points get a ray takes
-  those that are certain in place of a moving pattern (`darner-pack`, `build.rs`). They bind what the usual ones bind. `darner.exe` makes them into
+  (`darner-shader`, `emit/lower/raw_rays.rs`), and the one that leaves rays out for the budget keeps all of them. The one that says which points take the light probes in place of a ray (`f0c91b4d2578f5bf`)
+  stays as it is: its moving pattern keeps worn wood, leather and metal from breaking into flakes with a hard edge. The four bind what the usual ones bind. `darner.exe` makes them into
   `render.raw.pack` at the first start with both rows on, within seconds; `render.pack` stays. With them go twenty-one programs of the light
   (`emit/lower/raw_light.rs`). The engine's filters average its random places over many frames; without them the darkest corners and small shadows move by themselves,
   because a pixel draws from the same few places again and again. In the raw form the light's probes look at the 64 places of their tile one after another, sixteen
@@ -1145,7 +1324,8 @@ What the model gets besides, each found by a program of the engine's and each by
   the frames for that (`Source::Frames`), beside what the usual ones bind. For the same reason a corner is shaded by four cones a quarter of a turn apart where the
   engine traces one, and glossy light comes from the four probes around the pixel by their weights where it draws one of them. Without that file, or until the
   card's driver has made them, the usual
-  ones run. The picture goes to DLSS without values no light has, and with a mask of lone bright points, or the engine's own mask, whose earlier frames count for
+  ones run. Two of the twenty-one take their places in order in `render.pack` too, for the picture without Ray Reconstruction: those that choose the point a probe of
+  the light stands for and the rays it sends (`b538852f58c99307`, `39f0e9aeb156a61c`). They trace no ray more for it and bind nothing more. The picture goes to DLSS without values no light has, and with a mask of lone bright points, or the engine's own mask, whose earlier frames count for
   little (`rr/light.rs`, `rr_light.hlsl`). The log: `knows of a clean picture`. More rays cost time; how much, and how it looks, is not measured here.
 
 Not here, though Classic has it: the smudges of glass, and how many rays a point gets by how far away or rough it is.
@@ -1208,11 +1388,13 @@ then. The player's own `nvngx_latewarp.dll`, version 310, does it; it is looked 
 * `frame_warp_reach` (`DARNER_FRAME_WARP_MAX_DEG`) is the most a picture is turned, 1.9 degrees if not set: from 2 on NVIDIA's library works another way, which can
   leave holes.
 * `warp_edges.hlsl` lays 96 mirrored pixels around the picture, so that the strip a turn brings into view shows something.
-* The interface and the panels are laid over it afterwards and stay where they are. At 3840x2160 the engine draws its interface into the picture: there it turns too.
+* The interface and the panels are laid over it afterwards and stay where they are. At 3840x2160 the engine draws its interface into the picture, unless Frame Warp was on at the
+  start; turned on while the game runs, it turns the interface too until the next start, and its row in F1 says that a restart is due.
 * With DLSS frame generation the engine's picture is turned before the others are made from it, only about the eye, and `warp_field.hlsl` writes for DLSS where
   everything went. If DLSS refuses that, pictures of that size are not turned any more. Streamline is told the same. With FSR's nothing is turned.
+  On an RTX 20 or 30 an add-on makes DLSS's pictures: it is not told (with one of them the pictures were full of squares), and with Streamline nothing is turned there.
 
-`DARNER_FRAME_WARP_...`, for trying: `WITH_FG=0` (not with generated pictures), `FG_FIELD=0` (DLSS is not told), `EDGE_PAD=<0 to 256>`, `ORBIT` and `PITCH` (the
+`DARNER_FRAME_WARP_...`, for trying: `WITH_FG=0` (not with generated pictures), `FG_FIELD=0` (DLSS is not told; `1`: on an RTX 20 or 30 too), `EDGE_PAD=<0 to 256>`, `ORBIT` and `PITCH` (the
 camera behind a person moves as it turns), `INPUT_DELAY_MS`, `TRACE=1` (every turn in the log). The log says `Frame Warp: turns the pictures now` at the
 first one, and with the figures how many there were and how it stands. Nobody has yet seen the game run with it.
 

@@ -127,7 +127,9 @@ fn kind_of(maker: u32, number: u32, device: &ID3D12Device, rays: bool) -> darner
     // SAFETY: a structure of the size the query writes. Where the device does not know it, it stays at nought.
     let known = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut waves).cast(), size_of_val(&waves) as u32) }.is_ok();
     let amd = maker == 0x1002;
-    darner_pack::Card { nvidia: maker == 0x10de, amd, rdna2: amd && darner_pack::is_rdna2(number), lanes: if known { waves.WaveLaneCountMax } else { 32 }, rays }
+    let rdna2 = amd && darner_pack::is_rdna2(number);
+    let going_on = rdna2 && std::env::var("DARNER_KILLS_GO_ON").is_ok_and(|on| on.trim() == "1");
+    darner_pack::Card { nvidia: maker == 0x10de, amd, rdna2, going_on, lanes: if known { waves.WaveLaneCountMax } else { 32 }, rays }
 }
 
 fn read(said: &str) -> Option<Result<String>> {
@@ -147,8 +149,25 @@ const OFTEN_REPLACED: [&str; 12] = [
 /// another program's beside `darner.exe` would be taken for it, and go while a thread of its own still runs in it, or change what the card says. This
 /// process has no use for those; the game's gets them as before. (Behind `agility::choose`: `d3d12.dll` reads the version it says when it is loaded.)
 pub(super) fn windows_own_libraries() {
+    take_windows_own(|_| true);
+}
+
+/// The same for the start itself, which asks for the card's name, plays the sounds of the choice of players and lets a driver load what it wants: one
+/// with a mod's `winmm.dll` beside `darner.exe` ended without a word, where the question about the card, which has Windows' own, went well.
+/// (`d3d12.dll` is left out: nothing here makes a device, and it must not be there before `agility::choose`.)
+pub(super) fn windows_own_libraries_for_the_start() {
+    take_windows_own(|name| name != "d3d12.dll");
+}
+
+/// What of [`OFTEN_REPLACED`] lies in `folder`, with its size: a mod's, or another program's. For the log, which said nothing of them where a start failed.
+pub(super) fn of_others(folder: &std::path::Path) -> Option<String> {
+    let there: Vec<String> = OFTEN_REPLACED.iter().filter_map(|name| Some(format!("{name} ({} bytes)", std::fs::metadata(folder.join(name)).ok().filter(|m| m.is_file())?.len()))).collect();
+    (!there.is_empty()).then(|| there.join(", "))
+}
+
+fn take_windows_own(which: impl Fn(&str) -> bool) {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
-    for name in OFTEN_REPLACED {
+    for name in OFTEN_REPLACED.into_iter().filter(|name| which(name)) {
         let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
         // SAFETY: a name that ends in nought; Windows' own libraries, which stay until the process ends. (One that is not there: nothing happens.)
         unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
@@ -338,6 +357,59 @@ mod tests {
         });
         // (NVIDIA's is not on every PC.)
         assert!(there.count() + 1 >= OFTEN_REPLACED.len());
+    }
+
+    #[test]
+    fn what_mods_put_beside_the_program_is_named() {
+        let folder = std::env::temp_dir().join(format!("darner-others-test-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("msvcp140.dll"), b"the game's").unwrap();
+        let none = of_others(&folder);
+        std::fs::write(folder.join("WINMM.dll"), b"12345").unwrap();
+        let one = of_others(&folder);
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!((none, one.as_deref()), (None, Some("winmm.dll (5 bytes)")));
+    }
+
+    /// A process of its own in a folder with another's library under a name of Windows'.
+    #[test]
+    fn a_library_beside_the_program_does_not_get_into_the_start() {
+        let folder = std::env::temp_dir().join(format!("darner-beside-test-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let program = folder.join("start.exe");
+        let own = std::env::current_exe().unwrap();
+        std::fs::hard_link(&own, &program).or_else(|_| std::fs::copy(&own, &program).map(drop)).unwrap();
+        // (Any library will do for a mod's. `dinput8.dll`, as this test program itself needs `winmm.dll` before it runs.)
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        std::fs::copy(system.join("version.dll"), folder.join("dinput8.dll")).unwrap();
+        let from = |guarded: &str| {
+            let said = Command::new(&program)
+                .args(["--exact", "native::card::tests::stands_in_for_a_start_that_loads_by_name", "--nocapture"])
+                .env("DARNER_TEST_LOADS", guarded)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&said.stdout).to_ascii_lowercase();
+            text.lines().find_map(|line| line.split_once("loaded: ")).unwrap_or_else(|| panic!("{text}")).1.trim().to_owned()
+        };
+        let (without, with) = (from("0"), from("1"));
+        // (The other process has ended; Windows may hold its file a little longer.)
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(without.ends_with(r"\dinput8.dll") && !without.contains(r"\system32\"), "{without}");
+        assert!(with.ends_with(r"\system32\dinput8.dll"), "{with}");
+    }
+
+    #[test]
+    fn stands_in_for_a_start_that_loads_by_name() {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, LoadLibraryW};
+        let Ok(guarded) = std::env::var("DARNER_TEST_LOADS") else { return };
+        if guarded == "1" {
+            windows_own_libraries_for_the_start();
+        }
+        let name: Vec<u16> = "dinput8.dll".encode_utf16().chain([0]).collect();
+        let mut path = [0u16; 512];
+        // SAFETY: a name that ends in nought; the library stays, and the buffer has as many units as is said.
+        let len = unsafe { GetModuleFileNameW(LoadLibraryW(name.as_ptr()), path.as_mut_ptr(), path.len() as u32) };
+        println!("loaded: {}", String::from_utf16_lossy(&path[..len as usize]));
     }
 
     #[test]
