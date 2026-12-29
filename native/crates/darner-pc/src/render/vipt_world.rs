@@ -63,7 +63,19 @@ impl Entry {
     }
 }
 
+#[derive(Debug)]
+enum Miss {
+    Empty,
+    Collision,
+    Surface,
+    Plane,
+    Visibility,
+    Lamp,
+}
+
 pub(super) struct Cache {
+    // Includes non-overlapping same-frame checks against another point.
+    pub(super) stats: [usize; 10],
     data: Box<[Option<Entry>]>,
     last: Option<(u64, [f32; 3])>,
 }
@@ -71,6 +83,7 @@ pub(super) struct Cache {
 impl Default for Cache {
     fn default() -> Self {
         Self {
+            stats: [0; 10],
             data: vec![None; SLOTS].into_boxed_slice(),
             last: None,
         }
@@ -78,21 +91,38 @@ impl Default for Cache {
 }
 
 impl Cache {
-    fn lookup(&self, sample: &Entry) -> Option<[f32; 3]> {
-        let old = self.data[sample.index()]?;
+    fn lookup(&self, sample: &Entry) -> Result<[f32; 3], Miss> {
+        let old = self.data[sample.index()].ok_or(Miss::Empty)?;
+        if old.cell() != sample.cell() {
+            return Err(Miss::Collision);
+        }
+        if old.surface != sample.surface {
+            return Err(Miss::Surface);
+        }
         let d = difference(sample.point, old.point);
-        // Same primitive and material, close on the tangent plane and
-        // within 5 mm of that plane. Recheck even for hash collisions.
-        (old.cell() == sample.cell()
-            && old.surface == sample.surface
-            && old.light == sample.light
-            && dot(old.normal, sample.normal) > 0.995
-            && dot(d, d) < 0.04
-            && dot(old.normal, d).abs() < 0.005)
-            .then_some(old.radiance)
+        if dot(old.normal, sample.normal) <= 0.995
+            || dot(d, d) >= 0.04
+            || dot(old.normal, d).abs() >= 0.005
+        {
+            return Err(Miss::Plane);
+        }
+        if old.light[3] != sample.light[3] {
+            return Err(Miss::Visibility);
+        }
+        if old.light != sample.light {
+            return Err(Miss::Lamp);
+        }
+        Ok(old.radiance)
+    }
+
+    fn agrees(cached: [f32; 3], sample: &Entry) -> bool {
+        let delta = difference(cached, sample.radiance);
+        let scale = dot(sample.radiance, sample.radiance).max(1e-8);
+        dot(delta, delta) <= scale * 0.01
     }
 
     pub(super) fn observe(&mut self, frame: u64, eye: [f32; 3], records: &[Record]) -> [usize; 4] {
+        self.stats = [0; 10];
         let mut counts = [0; 4];
         if !eye.iter().all(|x| x.is_finite()) || records.is_empty() {
             self.data.fill(None);
@@ -105,14 +135,16 @@ impl Cache {
         });
         for sample in records.iter().filter_map(Entry::from_record) {
             counts[0] += 1;
-            if adjacent && let Some(cached) = self.lookup(&sample) {
-                counts[1] += 1;
-                // Validate *after* lookup. Keep disagreement measurable.
-                let delta = difference(cached, sample.radiance);
-                let scale = dot(sample.radiance, sample.radiance).max(1e-8);
-                if dot(delta, delta) <= scale * 0.01 {
-                    counts[2] += 1;
+            if !adjacent {
+                self.stats[0] += 1;
+                continue;
+            }
+            match self.lookup(&sample) {
+                Ok(cached) => {
+                    counts[1] += 1;
+                    counts[2] += usize::from(Self::agrees(cached, &sample));
                 }
+                Err(reason) => self.stats[1 + reason as usize] += 1,
             }
         }
         self.data.fill(None);
@@ -121,6 +153,14 @@ impl Cache {
             if self.data[i].is_none() {
                 self.data[i] = Some(sample);
                 counts[3] += 1;
+            } else {
+                // A separate spatial holdout. Never report these as reuse
+                // across frames or compare a record with its own value.
+                self.stats[7] += 1;
+                if let Ok(cached) = self.lookup(&sample) {
+                    self.stats[8] += 1;
+                    self.stats[9] += usize::from(Self::agrees(cached, &sample));
+                }
             }
         }
         self.last = Some((frame, eye));
@@ -143,6 +183,7 @@ mod tests {
         let mut c = Cache::default();
         let eye = [0.; 3];
         assert_eq!(c.observe(60, eye, &[x, x]), [2, 0, 0, 1]);
+        assert_eq!(c.stats, [2, 0, 0, 0, 0, 0, 0, 1, 1, 1]);
         let mut y = x;
         y[0] = 0.12f32.to_bits();
         assert_eq!(c.observe(120, [0.25, 0., 0.], &[y]), [1, 1, 1, 1]);
@@ -164,10 +205,15 @@ mod tests {
         ] {
             let mut other = y;
             other[index] = value;
-            assert!(c.lookup(&Entry::from_record(&other).unwrap()).is_none());
+            assert!(c.lookup(&Entry::from_record(&other).unwrap()).is_err());
         }
-        assert_eq!(c.observe(300, eye, &[y])[1], 0);
-        assert_eq!(c.observe(360, [50., 0., 0.], &[y])[1], 0);
+        let mut changed = y;
+        changed[12] ^= 1;
+        assert_eq!(c.observe(240, eye, &[changed])[1], 0);
+        assert_eq!(c.stats[6], 1);
+        assert_eq!(c.observe(360, eye, &[y])[1], 0);
+        assert_eq!(c.stats[0], 1);
+        assert_eq!(c.observe(420, [50., 0., 0.], &[y])[1], 0);
         assert_eq!(c.observe(120, [50., 0., 0.], &[y])[1], 0);
         c.observe(180, eye, &[]);
         assert_eq!(c.observe(240, eye, &[x])[1], 0);

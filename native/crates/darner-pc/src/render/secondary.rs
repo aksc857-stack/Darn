@@ -628,12 +628,12 @@ impl Hold {
             if let Some(cache) = &m.witness.world {
                 let at = 3 * SEGMENT_WORDS + 41;
                 let eye = [paths[at], paths[at + 1], paths[at + 2]].map(f32::from_bits);
-                let totals = cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .observe(self.frame, eye, &samples);
+                let (totals, stats) = {
+                    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    (cache.observe(self.frame, eye, &samples), cache.stats)
+                };
                 tracing::info!(
-                    "VIPT world frame={} samples/reused/within_10pct/stored={totals:?}",
+                    "VIPT world frame={} samples/reused/within_10pct/stored={totals:?} reset/empty/collision/surface/plane/visibility/lamp/spatial/hits/within_10pct={stats:?}",
                     self.frame
                 );
             }
