@@ -2110,8 +2110,11 @@ extern "system" fn bvh_scene_collect_detour(scene: *mut u8) {
                     }
 
                     static COLLECT_COUNT: AtomicU64 = AtomicU64::new(0);
+                    static LAST_INTERIOR_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
                     let n = COLLECT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n == 1 || n == 120 {
+                    let cur_int = u8::from(in_interior);
+                    let transitioned = LAST_INTERIOR_STATE.swap(cur_int, Ordering::Relaxed) != cur_int;
+                    if n == 1 || n == 120 || n == 400 || transitioned {
                         tracing::info!(
                             collect_n = n,
                             in_interior,

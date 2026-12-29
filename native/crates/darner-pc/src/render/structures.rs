@@ -269,12 +269,17 @@ impl Recorder {
         let geometries = unsafe { job.of.geometries() };
         let sum = job.of.sum(&geometries);
         let again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0 && all.may_be_updated(top, b.flags, job.of.wanted()));
-        // (Asked now: what the engine was told once may have been for fewer instances.)
-        let sizes = all.sizes(&job.of, &geometries);
-        if !again && sizes[0] > room {
-            return Err("a structure that takes more than its memory".into());
-        }
-        let notes = sizes[if again { 2 } else { 1 }].max(256).next_multiple_of(256);
+        // Skip `GetRaytracingAccelerationStructurePrebuildInfo` on identical `PERFORM_UPDATE` refits
+        // (`before.sum == sum` proves geometry count, formats, and counts are unchanged).
+        let (update_scratch, notes) = if again && let Some(b) = before && b.update_scratch != 0 {
+            (b.update_scratch, b.update_scratch.max(256).next_multiple_of(256))
+        } else {
+            let sizes = all.sizes(&job.of, &geometries);
+            if !again && sizes[0] > room {
+                return Err("a structure that takes more than its memory".into());
+            }
+            (sizes[2], sizes[if again { 2 } else { 1 }].max(256).next_multiple_of(256))
+        };
 
         // Where everything is, before anything is written down of it.
         let instances = if top { self.on_card(job.of.at, 64 * u64::from(job.of.count)) } else { 0 };
@@ -308,7 +313,12 @@ impl Recorder {
         let mut build = Build { to: job.to, of: job.of, again, instances, title_instances: if top { job.of.at } else { 0 }, place: 0, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
-        let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
+        let is = Built {
+            flags: job.of.wanted(),
+            sum,
+            small: again && before.is_some_and(|b| b.small),
+            update_scratch,
+        };
         let place = all.built(job.to, is, kept, top);
         build.place = place;
         if !top {
@@ -329,15 +339,27 @@ impl Recorder {
             }
         }
 
+        let use_ib_cache = !top && (is.flags & ALLOW_UPDATE) != 0;
+        if !top && (!again || !use_ib_cache) {
+            all.clear_cached_ibs(job.to);
+        }
         let mut first = 0;
         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
             let [numbers, corners] = g.unpacked();
             if numbers != 0 {
-                let to = self.bench(numbers);
-                let (from, at) = split(numbers_at);
-                let end = self.end_of(g.numbers_at(), at);
-                let words = vec![g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
-                batch.unpacking.push(Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, groups: g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD) });
+                let key = (g.numbers_at(), g.triangles(), g.counts().1, g.turned());
+                let cached = use_ib_cache.then(|| all.cached_ib(job.to, i, key, numbers, again)).flatten();
+                let (to, skip_unpack) = match cached {
+                    Some((va, true)) => (va, true),
+                    Some((va, false)) => (va, false),
+                    None => (self.bench(numbers), false),
+                };
+                if !skip_unpack {
+                    let (from, at) = split(numbers_at);
+                    let end = self.end_of(g.numbers_at(), at);
+                    let words = vec![g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
+                    batch.unpacking.push(Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, groups: g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD) });
+                }
                 numbers_at = to;
             } else if g.turned() {
                 r.why("a geometry whose triangles are turned and not packed");
@@ -570,7 +592,7 @@ impl Recorder {
             }
             if !batch.unpacking.is_empty() {
                 run(&batch.unpacking);
-                rays::barrier(&list);
+                rays::barrier_after_unpack(&list);
                 r.rays.counts.unpacked.fetch_add(batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64, Relaxed);
             }
             run(&batch.beside);

@@ -257,7 +257,14 @@ pub(super) struct Built {
     pub(super) sum: u64,
     /// Made smaller since.
     pub(super) small: bool,
+    /// Cached `UpdateScratchDataSizeInBytes` (`sizes[2]`) from initial build, avoiding per-frame
+    /// `GetRaytracingAccelerationStructurePrebuildInfo` driver calls on identical `PERFORM_UPDATE`s.
+    pub(super) update_scratch: u64,
 }
+
+/// Cached unpacked 16-bit index buffer for a dynamic (`ALLOW_UPDATE`) BLAS sub-geometry:
+/// `(title_numbers_va, triangles, verts, turned, offset_in_ib_cache, bytes)`.
+type CachedIb = (u64, u32, u32, bool, u64, u64);
 
 /// Memory of one structure.
 #[derive(Clone, Debug, Default)]
@@ -268,6 +275,8 @@ struct Taken {
     built: Option<Built>,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
+    /// Per-geometry cached unpacked 16-bit IBs in `Rays::ib_cache` (for `ALLOW_UPDATE` BLASes).
+    unpacked_ibs: Vec<Option<CachedIb>>,
     /// Per-geometry `(triangles, flags)` for static non-updatable BLASes (used by RTXPT v2 DXR 1.2 OMM baker).
     omm_geoms: Option<Arc<Vec<(u32, u32)>>>,
 }
@@ -490,6 +499,8 @@ pub(crate) struct Rays {
     structures: Field,
     /// Where the triangles of a structure's geometry are kept, and for one of instances where each instance's are.
     pool: Field,
+    /// Persistent unpacked 16-bit index buffers for `ALLOW_UPDATE` BLASes (topology is immutable across refits).
+    ib_cache: Field,
     /// For every [`ALIGN`] bytes of the structures' memory: where in the pool the triangles of the one that begins there are.
     places: Mapped,
     /// RTXPT v2 DXR 1.2 Hardware OMM BLAS override hash table (`8192 x 16B`).
@@ -525,6 +536,25 @@ pub(crate) struct Rays {
 unsafe impl Send for Rays {}
 // SAFETY: as above.
 unsafe impl Sync for Rays {}
+
+/// Narrow barrier after `Step::Triangles` / `Step::Corners` / `Step::Instances` compute unpacks:
+/// makes UAV writes visible to `BuildRaytracingAccelerationStructure` and `Step::Positions` SRVs
+/// without draining unrelated graphics/RT passes via `SYNC_ALL`.
+pub(super) fn barrier_after_unpack(list: &ID3D12GraphicsCommandList7) {
+    let unpack = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &unpack },
+    };
+    // SAFETY: a list of the caller's; the barrier lives for the call.
+    unsafe { list.Barrier(&[group]) };
+}
 
 /// What reads and writes structures, and what builds them, waits for what did before.
 pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
@@ -629,6 +659,7 @@ impl Rays {
         };
         let structures = Field::new(device, mapper, SPAN, builds)?;
         let pool = Field::new(device, mapper, POOL, false)?;
+        let ib_cache = Field::new(device, mapper, 128 << 20, false)?;
         let places = Mapped::new(device, SPAN / ALIGN * 4)?;
         // SAFETY: the whole mapping, which is ours.
         unsafe { std::ptr::write_bytes(places.cpu as *mut u8, 0xff, places.bytes as usize) };
@@ -651,6 +682,7 @@ impl Rays {
             radeon,
             structures,
             pool,
+            ib_cache,
             places,
             omm_table,
             taken: Mutex::default(),
@@ -914,6 +946,9 @@ impl Rays {
         if let Some((place, bytes)) = t.beside {
             self.pool.leave(place, bytes, now);
         }
+        for &(_, _, _, _, off, bytes) in t.unpacked_ibs.iter().flatten() {
+            self.ib_cache.leave(off, bytes, now);
+        }
         if t.dealt {
             self.structures.leave_memory(at, t.len, now);
         } else {
@@ -933,6 +968,57 @@ impl Rays {
         self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
     }
 
+    /// Returns `(gpu_va, hit)` for an unpacked 16-bit index buffer belonging to dynamic BLAS `address`
+    /// sub-geometry `geom_idx`. When `allow_hit` is true and `(title_va, tris, verts, turned)` matches,
+    /// returns `(va, true)` so `Step::Triangles` can be skipped cleanly on `PERFORM_UPDATE` refits.
+    pub(super) fn cached_ib(
+        &self,
+        address: u64,
+        geom_idx: usize,
+        key: (u64, u32, u32, bool),
+        bytes: u64,
+        allow_hit: bool,
+    ) -> Option<(u64, bool)> {
+        if !self.holds(address) || bytes == 0 {
+            return None;
+        }
+        let at = address - self.structures.va;
+        let now = self.frame.load(Relaxed);
+        let mut taken = self.taken();
+        let t = taken.get_mut(&at)?;
+        if t.unpacked_ibs.len() <= geom_idx {
+            t.unpacked_ibs.resize(geom_idx + 1, None);
+        }
+        if allow_hit
+            && let Some((k0, k1, k2, k3, off, len)) = t.unpacked_ibs[geom_idx]
+            && (k0, k1, k2, k3) == key
+            && len >= bytes
+        {
+            return Some((self.ib_cache.va + off, true));
+        }
+        if let Some((_, _, _, _, old_off, old_len)) = t.unpacked_ibs[geom_idx].take() {
+            self.ib_cache.leave(old_off, old_len, now);
+        }
+        let off = self.ib_cache.take(bytes).ok()?;
+        t.unpacked_ibs[geom_idx] = Some((key.0, key.1, key.2, key.3, off, bytes));
+        Some((self.ib_cache.va + off, false))
+    }
+
+    /// Releases any previously cached unpacked IBs for `address` (called before a full non-update rebuild).
+    pub(super) fn clear_cached_ibs(&self, address: u64) {
+        if !self.holds(address) {
+            return;
+        }
+        let at = address - self.structures.va;
+        let now = self.frame.load(Relaxed);
+        let mut taken = self.taken();
+        if let Some(t) = taken.get_mut(&at) {
+            for (_, _, _, _, off, bytes) in t.unpacked_ibs.drain(..).flatten() {
+                self.ib_cache.leave(off, bytes, now);
+            }
+        }
+    }
+
     /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it, `varies`: next time it may be some more.
     /// Where they go (the same place as before if it serves), or [`NOWHERE`].
     pub(super) fn built(&self, address: u64, built: Built, beside: u64, varies: bool) -> u32 {
@@ -950,8 +1036,12 @@ impl Rays {
             let bytes = if varies { beside + beside / 4 } else { beside };
             t.beside = self.pool.take(bytes).ok().map(|place| (place, bytes));
         }
+        let was_built = t.built.is_some();
         t.built = Some(built);
-        if !varies {
+        // Only bump `BOTTOMS_GEN` when a genuinely NEW static OMM-eligible BLAS is built!
+        // Bumping on every `PERFORM_UPDATE` (`was_built` / `ALLOW_UPDATE`) forced `omm_baker` to do a
+        // 512 KB CPU TLAS readback + 2x HashSet scan on every single frame forever!
+        if !varies && !was_built && (built.flags & ALLOW_UPDATE) == 0 {
             super::rtxpt_v2::bridge::tlas::bump_bottoms_for_mode_switch();
         }
         let place = t.beside.map(|(place, _)| place as u32);
@@ -970,6 +1060,7 @@ impl Rays {
         }
         if let Some(t) = taken.get_mut(&from) {
             t.beside = None;
+            t.unpacked_ibs.clear();
             t.omm_geoms = None;
         }
         let to_live_pool = if source.omm_geoms.is_some() {
@@ -978,12 +1069,17 @@ impl Rays {
             None
         };
         if let Some(t) = taken.get_mut(&to) {
+            let now = self.frame.load(Relaxed);
             if let Some((place, bytes)) = t.beside.take() {
-                self.pool.leave(place, bytes, self.frame.load(Relaxed));
+                self.pool.leave(place, bytes, now);
             }
-            (t.built, t.beside, t.omm_geoms) = (
+            for (_, _, _, _, off, bytes) in t.unpacked_ibs.drain(..).flatten() {
+                self.ib_cache.leave(off, bytes, now);
+            }
+            (t.built, t.beside, t.unpacked_ibs, t.omm_geoms) = (
                 source.built.map(|b| Built { small: true, ..b }),
                 source.beside,
+                source.unpacked_ibs,
                 source.omm_geoms,
             );
         }
@@ -1034,6 +1130,7 @@ impl Rays {
         }
         self.structures.frame(now);
         self.pool.frame(now);
+        self.ib_cache.frame(now);
         self.old.lock().unwrap_or_else(|e| e.into_inner()).retain(|(since, _)| since + super::field::FRAMES > now);
     }
 
