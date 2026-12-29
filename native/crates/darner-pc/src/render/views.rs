@@ -61,7 +61,7 @@ pub(crate) const ARENA_BYTES: u64 = 0x7fff_0000;
 const LISTED: u32 = 1 << 21;
 /// Samplers of the title's heap.
 pub(crate) const SAMPLERS: u32 = 128;
-const _: () = assert!(samplers::RAYS >= SAMPLERS && samplers::DESCRIBED >= samplers::RAYS + SAMPLERS && samplers::DESCRIBED + SAMPLERS <= SAMPLER_SLOTS);
+const _: () = assert!(samplers::RAYS >= SAMPLERS && samplers::DESCRIBED >= samplers::RAYS + SAMPLERS && samplers::BARE >= samplers::DESCRIBED + SAMPLERS && samplers::BARE + SAMPLERS <= SAMPLER_SLOTS);
 /// Samplers of ours: programs name them by number too, some with a number of up to eleven bits.
 const SAMPLER_SLOTS: u32 = 2048;
 /// Frames after which no list reads a view that was written over, or a place that was given back.
@@ -404,6 +404,8 @@ pub(crate) struct Views {
     pub(crate) tables: Arc<Mapped>,
     /// The shift of each slot in dwords, for the processor.
     shift_of: Box<[AtomicU8]>,
+    /// Whether what the slot shows is read through samplers without what an upscaler has added ([`samplers::BARE`]).
+    unsharpened: Box<[AtomicBool]>,
     /// The word that stands for the slot's constants by a short address (0: there is none).
     short_of: Box<[AtomicU32]>,
     /// The card's address of the first byte of a slot's buffer view or constants (0: it shows none).
@@ -467,6 +469,7 @@ impl Views {
             strides: Mapped::new(device, u64::from(LISTED) * 4)?,
             tables,
             shift_of: (0..SLOTS).map(|_| AtomicU8::new(0)).collect(),
+            unsharpened: (0..SLOTS).map(|_| AtomicBool::new(false)).collect(),
             short_of: (0..SLOTS).map(|_| AtomicU32::new(0)).collect(),
             va_of: (0..SLOTS).map(|_| AtomicU64::new(0)).collect(),
             told: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
@@ -856,7 +859,9 @@ impl Views {
                 }
             }
         }
-        self.says(slot, 0, 0, 0, 0);
+        // (Said where a raw view has its shift: a texture has none.)
+        let bare = !unordered && self.unsharpened[slot as usize].load(Relaxed);
+        self.says(slot, 0, 0, if bare { 4 } else { 0 }, 0);
     }
 
     /// Writes the title's sampler into its slot.
@@ -1068,6 +1073,7 @@ impl Views {
     }
 
     fn describe_with(&self, slot: u32, r: &Says, last: bool) {
+        self.unsharpened[slot as usize].store(r.is_bare(), Relaxed);
         match r {
             Says::Constant { address, size } => {
                 self.counts.constants.fetch_add(1, Relaxed);
@@ -1574,10 +1580,11 @@ impl Views {
         self.counts.samplers.fetch_add(1, Relaxed);
         // SAFETY: the caller's.
         match self.described.read(&unsafe { get::<samplers::Record>(record as usize) }) {
-            Some([seen, by_rays, described]) if slot < SAMPLERS => {
+            Some([seen, by_rays, described, bare]) if slot < SAMPLERS => {
                 self.sampler(slot, seen);
                 self.sampler(slot + samplers::RAYS, by_rays);
                 self.sampler(slot + samplers::DESCRIBED, described);
+                self.sampler(slot + samplers::BARE, bare);
             }
             _ => self.why("a sampler record that is none"),
         }

@@ -34,6 +34,10 @@ const PLACED_SHADER: u32 = 4;
 const PLACED_UNORDERED: u32 = 5;
 const DESCRIBED: u32 = 1 << 3;
 const RAW: u32 = 1 << 8;
+/// From this bit on, three of them: how many steps the view's `TexturePerfModulation` lies below the highest, which nearly all have ([`super::samplers::BARE`]).
+const BELOW: u32 = 9;
+/// The word of a placed view's description with that number, from -4 to 3.
+pub(crate) const MODULATION: usize = 15;
 
 /// View dimensions, the same number for shader and unordered views where both have it.
 const BUFFER: u32 = 1;
@@ -50,6 +54,13 @@ pub(crate) enum Says {
     Unordered { resource: Name, desc: Option<[u32; 10]> },
     /// Of memory without an object: `resource` describes what lies there; its address is in words 10 and 11 of `desc`.
     Placed { unordered: bool, resource: [u32; 14], desc: [u32; 16] },
+}
+
+impl Says {
+    /// Whether what is shown is a texture that has nothing of what an upscaler adds to the samplers' levels.
+    pub(crate) fn is_bare(&self) -> bool {
+        matches!(self, Says::Placed { unordered: false, resource, desc } if resource[0] != BUFFER && desc[MODULATION].cast_signed() == -4)
+    }
 }
 
 /// Descriptions that a record has no room for, by the numbers records name them with.
@@ -232,9 +243,10 @@ pub(crate) fn placed(shapes: &Shapes, unordered: bool, resource: &[u32; 14], des
     // (Of a buffer nothing but that it is one: the view says which bytes.)
     let shape = if resource[0] == BUFFER { 0 } else { shapes.number(&resource)? };
     let is_buffer = desc[1] == BUFFER;
+    let below = if unordered || is_buffer { 0 } else { (3 - desc[MODULATION].cast_signed().clamp(-4, 3)).cast_unsigned() << BELOW };
     ((resource[0] == BUFFER) == is_buffer).then_some([
         TAG,
-        head(if unordered { PLACED_UNORDERED } else { PLACED_SHADER }, origin) | says,
+        head(if unordered { PLACED_UNORDERED } else { PLACED_SHADER }, origin) | says | below,
         at as u32,
         (at >> 32) as u32 | u32::from(shape) << 16,
         a,
@@ -304,6 +316,9 @@ pub(crate) fn read(shapes: &Shapes, w: &Words) -> Option<Says> {
             desc[..10].copy_from_slice(&view);
             let at = unfold(at);
             (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+            if !unordered && view[1] != BUFFER {
+                desc[MODULATION] = (3 - (w[1] >> BELOW & 7).cast_signed()).cast_unsigned();
+            }
             Says::Placed { unordered, resource, desc }
         }
         _ => return None,
@@ -313,6 +328,24 @@ pub(crate) fn read(shapes: &Shapes, w: &Words) -> Option<Says> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The engine has 3 there for nearly all textures and -4 for those with a fine pattern that repeats. Both were lost.
+    #[test]
+    fn a_record_keeps_how_sharp_the_engine_wants_the_texture_read() {
+        let shapes = Shapes::new(4);
+        let mut resource = [0; 14];
+        (resource[0], resource[8]) = (3, 71);
+        let mut desc = [0; 16];
+        (desc[0], desc[1], desc[2], desc[5], desc[10]) = (71, 4, ORDER, u32::MAX, 0x1000);
+        let kept = [3, 0, -4].map(|modulation: i32| {
+            desc[MODULATION] = modulation.cast_unsigned();
+            let says = read(&shapes, &placed(&shapes, false, &resource, &desc, 5).unwrap()).unwrap();
+            assert_eq!(says, Says::Placed { unordered: false, resource, desc });
+            says.is_bare()
+        });
+        assert_eq!(kept, [false, false, true]);
+        assert!(!read(&shapes, &placed(&shapes, true, &resource, &{ desc[2] = 0; desc[5] = 0; desc }, 5).unwrap()).unwrap().is_bare(), "what shaders write has none");
+    }
 
     const ORDER: u32 = 0x1688;
     const LEAST: u32 = 0x3fa0_0000;

@@ -3012,6 +3012,10 @@ pub fn with_samplers_for_rays<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// The host's third set of the title's samplers lies so many places behind the first (`darner-pc` `render/samplers.rs`, `DESCRIBED`).
 pub const SAMPLERS_AS_DESCRIBED_FROM: u32 = 256;
 
+/// The host's fourth set of the title's samplers lies so many places behind the first (`darner-pc` `render/samplers.rs`, `BARE`): for textures that
+/// have nothing of what an upscaler has added to a sampler's level.
+pub const SAMPLERS_BARE_FROM: u32 = 384;
+
 /// Runs `f` with (`on`) the samplers of the title's heap taken from the host's third set, which takes no more texels at a slant than the title asks
 /// for. For programs that cut what they read off at a limit, where the mean of many texels loses a thin line. For the programs the caller names, as
 /// with [`with_samplers_for_rays`].
@@ -10946,6 +10950,43 @@ impl<'a> Lower<'a> {
         self.s.m.bin(self.cur, Bin::And, entry, slot)
     }
 
+    /// The handle of the heap's sampler `ss` for the texture `src`: the usual one, or for a texture the title wants without what its upscaler adds
+    /// the one of the host's fourth set. The host says which where a raw view would have its shift, four bytes: behind the slot in the word of a
+    /// table's list ([`super::shader::LISTED_SHIFT`]), which is read for the texture anyway, and in [`super::shader::SLOT_SHIFTS`]. A texture has no
+    /// shift, so a program that does not ask is as it was. None for a sampler that is not of the heap, in a program with a set of its own, and
+    /// where one of the two is not found the same way for all it may name.
+    fn sampler_for(&mut self, src: &Source, ss: &Source, props: (u32, u32)) -> Result<Option<V>, Why> {
+        let of_heap = matches!(ss, Source::Loaded { load, .. } if self.scalar.get(load).and_then(|a| self.x.native.layout.get(a.param)).is_some_and(|p| p.root == RootType::SamplerHeap));
+        if self.registers.is_none() || SAMPLERS_FURTHER.get() != 0 || !of_heap {
+            return Ok(None);
+        }
+        let tabled = self.through_tables(src, true);
+        if !tabled && self.through_tables(src, false) {
+            return Ok(None);
+        }
+        let (word, per_lane) = match src {
+            Source::Loaded { load, first } => (self.heap_index(*load, *first, false)?, self.x.res.waterfall.loads.contains(load) || self.helper_address(*load)),
+            Source::Phi { block, args } => (self.descriptor_phi(*block, args, false, 8)?, self.split_join(src)?),
+            Source::Select { scc, args } => (self.select_index(*scc, args, false)?, self.split_join(src)?),
+            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => (self.lane_heap_index(src, false)?, true),
+            Source::Constant(_) | Source::Built { .. } => return Ok(None),
+        };
+        let Source::Loaded { load, first } = ss else { return Ok(None) };
+        let per_lane = per_lane || self.x.res.waterfall.loads.contains(load) || self.helper_address(*load);
+        let usual = self.heap_index(*load, *first, true)?;
+        let c = self.cur;
+        let (shift, places) = if tabled {
+            let by = self.s.m.i32(super::shader::LISTED_SHIFT);
+            (self.s.m.bin(c, Bin::LShr, word, by), SAMPLERS_BARE_FROM)
+        } else {
+            (self.shift_at(word), SAMPLERS_BARE_FROM / 4)
+        };
+        let places = self.s.m.i32(places);
+        let further = self.s.m.bin(c, Bin::Mul, shift, places);
+        let index = self.s.m.bin(c, Bin::Add, usual, further);
+        Ok(Some(self.s.heap_handle(c, index, true, per_lane, props)))
+    }
+
     /// A table list's word `entry` read either way, in the current block:
     /// whether its top bit says the bytes lie in the heap view
     /// ([`super::shader::CONSTANTS_IN_HEAP`],
@@ -15263,7 +15304,15 @@ impl<'a> Lower<'a> {
                     chosen = Some(edge);
                     handles
                 }
-                None => vec![self.handle(site, ss, true, sprops)?],
+                None => {
+                    // (Where a level is worked out or named, and the host's samplers add to it.)
+                    let levels = kind == 2 && matches!(op, 60 | 61 | 63) || kind == 2 && name == "image_sample_l";
+                    let own = if levels { self.sampler_for(src, ss, sprops)? } else { None };
+                    vec![match own {
+                        Some(own) => own,
+                        None => self.handle(site, ss, true, sprops)?,
+                    }]
+                }
             };
             let sh = shs[0];
             // Texel offsets (`_o`) come first: x in bits 0-5, y in 8-13,
