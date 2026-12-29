@@ -579,7 +579,11 @@ void V2BuildLocalLightsCS(uint s : SV_DispatchThreadID)
     uint r40 = t_LiveLightRecs.Load(base + 0x40u);
     float emitterShift = (kind == 1u) ? ((float)((r40 >> 24u) & 0xFFu) * (1.0f / 255.0f)) : 0.0f;
 
-    float3 posRel = posUnshifted + ((kind == 1u && emitterShift > 1e-4f) ? (dir * emitterShift) : 0.0f.xxx);
+    // BUG-53: Keep `SphereLight.position = posUnshifted` for `kind == 1` Spot lights (car headlights!)
+    // so upstream `LightShaping.hlsli` evaluates the spot cone from the EXACT same apex as retail
+    // `RageEvalLightClipAtten` (shifting `posRel` forward by `dir * emitterShift` up to 1.0 m broke
+    // the beam cone on bumpers & road ahead by 2x-5x!).
+    float3 posRel = posUnshifted;
     float3 worldPos = posRel + eyeWorld;
 
     uint w44 = t_LiveLightRecs.Load(base + 0x44u);
@@ -665,23 +669,28 @@ void V2BuildLocalLightsCS(uint s : SV_DispatchThreadID)
     bool hasStableOwner = (ownerKey52 != 0u) || ((ownerKey53 & 0x7FFFFFFFu) != 0x001FFFFFu);
     bool camIsMoving = (g_Flags & 8u) != 0u;
 
-    float rDefault = clamp(radius, 0.015f, 0.85f);
-    float rRaw = (rawRadius > 1e-4f) ? rawRadius : rDefault;
-    float rProxy = rDefault;
-    if (!hasRtShadow && kind == 2u)
+    // BUG-62: Separate retail `specEmitRadius` (`+0x48` hi16 = actual physical bulb size `0.00-0.05 m`)
+    // from `shadowLo` (`+0x80` = RT penumbra up to `0.85 m`) and `hsLo` (`+0x2C` = diffuse falloff up to
+    // `1.5 m`, already applied analytically in `RageEvalLightClipAtten`)! Previously building `SphereLight`
+    // with `rProxy = 0.25-0.85 m` divided glossy specular peak radiance by 25x-1,800x on vinyl boots,
+    // oiled skin, club stage floors, and hair!
+    float rRaw = (rawRadius > 1e-4f) ? rawRadius : clamp(radius, 0.015f, 0.85f);
+    float rProxy;
+    if (kind == 2u)
     {
-        float rMinNoClamp = sqrt(max((maxCol * w58 * rRaw * rRaw * preExp) / (kPi * 40000.0f), 0.0f));
-        rProxy = isfinite(rMinNoClamp) ? clamp(rMinNoClamp, 0.015f, 0.035f) : 0.015f;
+        rProxy = clamp(hsLo, 0.015f, 0.08f);
     }
-    else if (!hasRtShadow && kind != 3u)
+    else if (kind == 3u)
     {
-        float rMinNoClamp = sqrt(max((maxCol * w58 * rRaw * rRaw * preExp) / (kPi * 40000.0f), 0.0f));
-        float minSafe = isfinite(rMinNoClamp) ? clamp(rMinNoClamp, 0.035f, 0.05f) : 0.035f;
-        float hsSoft = (hsLo > 0.0f) ? (hsLo * 0.35f) : 0.0f;
-        float rSoft = clamp(max(rDefault, hsSoft), 0.05f, 0.25f);
-        if (rasterZNear > 1e-4f && rasterZNear < 0.06f)
-            rSoft = min(rSoft, max(rasterZNear * 0.90f, minSafe));
-        rProxy = rSoft;
+        rProxy = clamp(radius, 0.015f, 0.85f);
+    }
+    else
+    {
+        float rSpec = (specEmitRadius > 1e-4f) ? clamp(specEmitRadius, 0.015f, 0.12f) : 0.025f;
+        // Tight fixture-owned `!hasRtShadow` bulbs (terrarium hood / lamp socket) stay <= `rasterZNear`.
+        if (!hasRtShadow && rasterZNear > 1e-4f && rasterZNear < 0.04f)
+            rSpec = min(rSpec, max(rasterZNear * 0.90f, 0.015f));
+        rProxy = rSpec;
     }
 
     float rectHw = (kind == 3u && hsLo > 0.01f && hsHi > 0.01f) ? clamp(hsLo, 0.01f, 50.0f) : 0.0f;
@@ -697,11 +706,14 @@ void V2BuildLocalLightsCS(uint s : SV_DispatchThreadID)
     bool isMoving = false;
 
     uint numSubs = 1u;
+    bool isPromotedTvRect = false;
     if (kind == 3u && hsLo > 0.01f && hsHi > 0.01f)
     {
         numSubs = 2u;
         float scale = (w58 / kPi) * preExp;
-        float3 rad = clamp(colorInt * scale, 0.0f.xxx, 50000.0f.xxx);
+        // BUG-53: `PackPolymorphicColorAndRadiance` supports log2 radiance up to 2^40 (1.1e12);
+        // never clamp at 50,000 (which capped bright small-bulb car headlights 5x-100x too dark!).
+        float3 rad = clamp(colorInt * scale, 0.0f.xxx, 1e9f.xxx);
         [unroll]
         for (uint sub = 0u; sub < 2u; ++sub)
         {
@@ -727,7 +739,7 @@ void V2BuildLocalLightsCS(uint s : SV_DispatchThreadID)
             }
         }
     }
-    else if (kind == 1u && areaTexSrvIdx != 0u && (hsLo >= 0.20f || specEmitRadius >= 0.25f))
+    else if (kind == 1u && areaTexSrvIdx != 0u && outerCos <= 0.10f && (hsLo >= 0.20f || specEmitRadius >= 0.25f))
     {
         // BUG-42: Wide textured area Spot lights (`+0x4C` `areaTexSrvIdx != 0` with physical
         // half-extent >= 20 cm, e.g. live Bink widescreen TV `li=3`) are physical flat emissive
@@ -736,10 +748,11 @@ void V2BuildLocalLightsCS(uint s : SV_DispatchThreadID)
         // (leaving small `< 20 cm` terrarium/accent spotlights as exact spheres so they never poke
         // outside their fixture hoods!).
         numSubs = 2u;
+        isPromotedTvRect = true;
         float tvHalfWidthC = clamp(max(hsLo, specEmitRadius), 0.25f, 1.50f);
         float tvHalfHeightA = (hsHi > 0.05f) ? clamp(hsHi, 0.15f, 1.25f) : clamp(tvHalfWidthC * 0.5625f, 0.18f, 0.90f);
         float scale = ((w58 * rRaw * rRaw) / max(4.0f * tvHalfHeightA * tvHalfWidthC, 1e-4f)) * preExp;
-        float3 rad = clamp(colorInt * scale, 0.0f.xxx, 50000.0f.xxx);
+        float3 rad = clamp(colorInt * scale, 0.0f.xxx, 1e9f.xxx);
         [unroll]
         for (uint sub = 0u; sub < 2u; ++sub)
         {
@@ -768,7 +781,9 @@ void V2BuildLocalLightsCS(uint s : SV_DispatchThreadID)
     else if (kind == 1u)
     {
         float scale = ((w58 * rRaw * rRaw) / (kPi * rProxy * rProxy)) * preExp;
-        float3 rad = clamp(colorInt * scale, 0.0f.xxx, 50000.0f.xxx);
+        // BUG-53: Raise clamp from 50,000 -> 1e9 so narrow-bulb car headlights (rProxy = 0.035 m,
+        // 260x area division!) keep full retail candela instead of being capped at 192 cd!
+        float3 rad = clamp(colorInt * scale, 0.0f.xxx, 1e9f.xxx);
         bool hasSpot = (outerCos > -0.95f && outerCos < 0.995f);
         WriteSphereSubLight(lightBase, posRel, rProxy, rad, hasSpot, dir, outerCos, innerCos, clipIdxPlusOne);
         uint2 h = ComputeLocalLightHash(hasStableOwner, isInteriorLight, ownerKey52, ownerKey53, kind, 0u, worldPos);
@@ -797,7 +812,7 @@ void V2BuildLocalLightsCS(uint s : SV_DispatchThreadID)
         uint segs = clamp((uint)ceil(len / (2.0f * rSeg)), 2u, 4u);
         numSubs = segs;
         float scale = ((w58 * rRaw * rRaw) / (kPi * rSeg * rSeg * (float)segs)) * preExp;
-        float3 rad = clamp(colorInt * scale, 0.0f.xxx, 50000.0f.xxx);
+        float3 rad = clamp(colorInt * scale, 0.0f.xxx, 1e9f.xxx);
         [loop]
         for (uint k = 0u; k < segs; ++k)
         {
@@ -828,7 +843,7 @@ void V2BuildLocalLightsCS(uint s : SV_DispatchThreadID)
     else
     {
         float scale = ((w58 * rRaw * rRaw) / (kPi * rProxy * rProxy)) * preExp;
-        float3 rad = clamp(colorInt * scale, 0.0f.xxx, 50000.0f.xxx);
+        float3 rad = clamp(colorInt * scale, 0.0f.xxx, 1e9f.xxx);
         WriteSphereSubLight(lightBase, posRel, rProxy, rad, false, dir, -2.0f, -1.5f, clipIdxPlusOne);
         uint2 h = ComputeLocalLightHash(hasStableOwner, isInteriorLight, ownerKey52, ownerKey53, kind, 0u, worldPos);
         InsertCurrHash(h, lightBase, s, worldPos);
@@ -886,6 +901,9 @@ void V2BuildLocalLightsCS(uint s : SV_DispatchThreadID)
         ? PackHalf2(clamp(fadeSlope, -65000.0f, 65000.0f), clamp(fadeBias, -65000.0f, 65000.0f))
         : asuint(hsLo * hsLo);
 
+    // BUG-56: Bit 3 (`8u`) in `cd.meta.w` tags promoted wide textured TV `kTriangle` rect lights
+    // so `RageEvalLightClipAtten` samples `area2d` at exact `samplePos` (`mip = 0`) and
+    // `RageSetHairNeeParams` skips `g_DarnerNeeTrueRadius` Karis `aWide` (preserving tile grime!).
     cd.meta = uint4(
         clipCount | (clipInvert << 4u) | ((goboMaxMip & 0xFu) << 8u),
         rectFadePacked,
@@ -893,6 +911,7 @@ void V2BuildLocalLightsCS(uint s : SV_DispatchThreadID)
         (hasBarn ? 1u : 0u)
             | (hasSpotBeam ? 2u : 0u)
             | (hasCapsuleSeg ? 4u : 0u)
+            | (isPromotedTvRect ? 8u : 0u)
             | ((f32tof16(rectHairScale) & 0xFFFFu) << 16u));
 
     cd.axisAHw = float4(tangentA, (kind == 3u) ? rectHw : fadeSlope);
@@ -906,15 +925,21 @@ void V2BuildLocalLightsCS(uint s : SV_DispatchThreadID)
     else
         cd.barnDoors = float4(0.0f, 0.0f, 0.0f, 0.0f);
 
+    // BUG-63 (exact retail `d45b2b89:@002DF8`): Primary deferred lighting checks ONLY `shadowIdx`
+    // (`0x1FF` = unshadowed). Do NOT force `effShadowStr = 255` from `rasterShadowIdx`, which hard-shadowed
+    // unshadowed nightclub stage spotlights & recessed pink under-stage neon strips! (Cross-room
+    // exterior/adjacent-room streetlight leaks are now blocked cleanly by `0x0A` MLO walls + `EXTERIOR_ONLY`!)
     uint effShadowStr = (shadowIdx == 0x1FFu) ? 0u : shadowStrength;
     // BUG-40 + BUG-41: Enable owner-fixture self-shadow skip whenever GTA VI tags `ownerKey53` bit 31,
     // including textured area lights (TV bezel/stand) and `!hasRtShadow` fixture lights (terrarium hood /
-    // bamboo floor lamp), while excluding ultra-tight `< 2 cm` non-area bedside lamp collars (`li=13`,
+    // bamboo floor lamp), while excluding ultra-tight `< 8 mm` non-area bedside lamp collars (`li=13`,
     // `rasterZNear = 4 mm`, BUG-04)!
-    bool isTightCollarLamp = (!hasRtShadow && areaTexSrvIdx == 0u && rasterZNear > 1e-4f && rasterZNear < 0.02f);
+    bool isTightCollarLamp = (!hasRtShadow && areaTexSrvIdx == 0u && rasterZNear > 1e-4f && rasterZNear < 0.008f);
     bool hasOwnerSkip = ((ownerKey53 & 0x80000000u) != 0u) && hasStableOwner && (hasRtShadow || !isTightCollarLamp);
-    float effRasterNear = (!hasRtShadow && rasterZNear > 0.0f && rasterZNear < 0.5f) ? rasterZNear : 0.0f;
-    float effNearBias = min(max(shadowNearBias, effRasterNear), 0.5f);
+    // BUG-53 + BUG-63: Clamp `rasterZNear` to `0.5 m` and allow `effNearBias` up to `1.0 m` when
+    // `emitterShift > 0` so recessed club stage cans (`emitterShift` up to 1.0 m) never clip their housing!
+    float effRasterNear = (!hasRtShadow && rasterZNear > 0.0f) ? min(rasterZNear, 0.5f) : 0.0f;
+    float effNearBias = min(max(shadowNearBias, effRasterNear), (emitterShift > 1e-4f) ? 1.0f : 0.5f);
     uint ownerFlagsPacked = (hasOwnerSkip ? 1u : 0u)
         | (effShadowStr << 8u)
         | (1u << 16u)

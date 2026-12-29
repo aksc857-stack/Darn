@@ -636,6 +636,8 @@ pub(crate) struct Recorder {
     bench: Option<structures::Bench>,
     /// The picture the engine lays the light under skin over right now ([`rr`]).
     pub(super) skin: Option<Arc<Tex>>,
+    /// The picture the engine composites depth of field over right now ([`rr`]).
+    pub(super) dof: Option<Arc<Tex>>,
     /// A draw's own buffer view decoded by [`Self::look_up`], for [`Self::slot_of`] to write without decoding the record again.
     last_view: Option<(u64, BufferView)>,
     /// Words gathered for a table before they are copied into the tables' buffer.
@@ -706,6 +708,7 @@ impl Recorder {
             ring: (0, BLOCK),
             bench: None,
             skin: None,
+            dof: None,
             last_view: None,
             word_scratch: Vec::new(),
         })
@@ -938,6 +941,7 @@ impl Recorder {
         // (Between two segments a recorder keeps no texture alive.)
         self.bound.clear();
         self.skin = None;
+        self.dof = None;
         self.program = None;
         self.object = 0;
     }
@@ -1074,7 +1078,9 @@ impl Recorder {
                 return;
             }
             let (mut made, mut quad) = made;
-            if !super::rtxpt_v2::is_enabled() && (self.skin.is_some() || rr::on()) && self.skin_turns() {
+            if (!super::rtxpt_v2::is_enabled() && (self.skin.is_some() || rr::on()) && self.skin_turns())
+                || (super::rtxpt_v2::is_enabled() && (self.dof.is_some() || rr::on()) && self.dof_turns())
+            {
                 // (Ours went between: this draw begins a list of its own, which knows nothing yet.)
                 let again = if self.begin() { self.graphics_program(bits) } else { None };
                 let bound = again.is_some() && self.bind_targets(&self.list()).is_ok();
@@ -1236,6 +1242,14 @@ impl Recorder {
         }
     }
 
+    /// Before a draw whose program and targets are known: does DoF composite begin or end with it?
+    unsafe fn dof_turns(&mut self) -> bool {
+        // SAFETY: the caller's.
+        unsafe {
+            if self.dof.is_some() && !rr::blurs_dof(self.hashes()[2]) { self.dof_is_over() } else { self.dof_begins() }
+        }
+    }
+
     /// The depth texture that is bound.
     pub(super) fn bound_depth(&self) -> Option<Arc<Tex>> {
         self.bound.iter().map(|b| &b.tex).find(|t| t.depth()).cloned()
@@ -1255,6 +1269,9 @@ impl Recorder {
         unsafe {
             if self.skin.is_some() {
                 self.skin_is_over();
+            }
+            if self.dof.is_some() {
+                self.dof_is_over();
             }
             if !self.begin() {
                 return;

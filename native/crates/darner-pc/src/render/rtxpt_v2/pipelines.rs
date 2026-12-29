@@ -327,17 +327,56 @@ impl Pipelines {
         let ref_accum_rs = root_sig::create_ref_accum_root_signature(device)?;
         let ref_accum = create_compute_pso(device, &ref_accum_rs, &ref_acc_dxil, "ref_accum")?;
 
+        let (
+            reference,
+            build_layers,
+            fill,
+            fill_3q,
+            fill_half,
+            fill_quarter,
+            sharc_train,
+            water_refl,
+            glass_refl,
+            stage3_opaque_out,
+            finalize_rr_guides,
+        ) = std::thread::scope(|s| {
+            let h_ref = s.spawn(|| create_rt_pipeline(device, &global_rs, &ref_rgs, &ref_chs, dxr12_active, "reference"));
+            let h_bld = s.spawn(|| create_rt_pipeline(device, &global_rs, &bld_rgs, &bld_chs, dxr12_active, "build_layers"));
+            let h_fil = s.spawn(|| create_rt_pipeline(device, &global_rs, &fil_rgs, &fil_chs, dxr12_active, "fill"));
+            let h_f3q = s.spawn(|| create_rt_pipeline(device, &global_rs, &fil_3q_rgs, &fil_chs, dxr12_active, "fill_3q"));
+            let h_fhl = s.spawn(|| create_rt_pipeline(device, &global_rs, &fil_half_rgs, &fil_chs, dxr12_active, "fill_half"));
+            let h_fqt = s.spawn(|| create_rt_pipeline(device, &global_rs, &fil_qtr_rgs, &fil_chs, dxr12_active, "fill_quarter"));
+            let h_sht = s.spawn(|| create_rt_pipeline(device, &global_rs, &sht_rgs, &sht_chs, dxr12_active, "sharc_train"));
+            let h_wrf = s.spawn(|| create_compute_pso(device, &global_rs, &water_rf, "water_refl"));
+            let h_grf = s.spawn(|| create_compute_pso(device, &global_rs, &glass_rf, "glass_refl"));
+            let h_s3o = s.spawn(|| create_compute_pso(device, &global_rs, &s3_out_dxil, "stage3_opaque_out"));
+            let h_frr = s.spawn(|| create_compute_pso(device, &global_rs, &fin_rr_dxil, "finalize_rr_guides"));
+            (
+                h_ref.join().unwrap_or_else(|_| Err("reference thread panicked".into())),
+                h_bld.join().unwrap_or_else(|_| Err("build_layers thread panicked".into())),
+                h_fil.join().unwrap_or_else(|_| Err("fill thread panicked".into())),
+                h_f3q.join().unwrap_or_else(|_| Err("fill_3q thread panicked".into())),
+                h_fhl.join().unwrap_or_else(|_| Err("fill_half thread panicked".into())),
+                h_fqt.join().unwrap_or_else(|_| Err("fill_quarter thread panicked".into())),
+                h_sht.join().unwrap_or_else(|_| Err("sharc_train thread panicked".into())),
+                h_wrf.join().unwrap_or_else(|_| Err("water_refl thread panicked".into())),
+                h_grf.join().unwrap_or_else(|_| Err("glass_refl thread panicked".into())),
+                h_s3o.join().unwrap_or_else(|_| Err("stage3_opaque_out thread panicked".into())),
+                h_frr.join().unwrap_or_else(|_| Err("finalize_rr_guides thread panicked".into())),
+            )
+        });
+
         let mut this = Self {
-            reference: create_rt_pipeline(device, &global_rs, &ref_rgs, &ref_chs, dxr12_active, "reference")?,
-            build_layers: create_rt_pipeline(device, &global_rs, &bld_rgs, &bld_chs, dxr12_active, "build_layers")?,
-            fill: create_rt_pipeline(device, &global_rs, &fil_rgs, &fil_chs, dxr12_active, "fill")?,
-            fill_3q: create_rt_pipeline(device, &global_rs, &fil_3q_rgs, &fil_chs, dxr12_active, "fill_3q")?,
-            fill_half: create_rt_pipeline(device, &global_rs, &fil_half_rgs, &fil_chs, dxr12_active, "fill_half")?,
-            fill_quarter: create_rt_pipeline(device, &global_rs, &fil_qtr_rgs, &fil_chs, dxr12_active, "fill_quarter")?,
+            reference: reference?,
+            build_layers: build_layers?,
+            fill: fill?,
+            fill_3q: fill_3q?,
+            fill_half: fill_half?,
+            fill_quarter: fill_quarter?,
             fill_restir_di: None,
             fill_restir_gi: None,
             fill_restir_digi: None,
-            sharc_train: create_rt_pipeline(device, &global_rs, &sht_rgs, &sht_chs, dxr12_active, "sharc_train")?,
+            sharc_train: sharc_train?,
             sharc_resolve: create_compute_pso(device, &global_rs, &sh_res, "sharc_resolve")?,
             subsampling_compact: create_compute_pso(device, &global_rs, &sub_cmp, "subsampling_compact")?,
             denoise_spechitt: create_compute_pso(device, &global_rs, &dn_hit, "denoise_spechitt")?,
@@ -346,12 +385,12 @@ impl Pipelines {
             skin_sss_prefilter: create_compute_pso(device, &global_rs, &sss_pre, "skin_sss_prefilter")?,
             skin_sss_resolve: create_compute_pso(device, &global_rs, &sss_res, "skin_sss_resolve")?,
             sync_hdr: create_compute_pso(device, &global_rs, &sync_hdr_dxil, "sync_hdr")?,
-            stage3_opaque_out: create_compute_pso(device, &global_rs, &s3_out_dxil, "stage3_opaque_out")?,
-            finalize_rr_guides: create_compute_pso(device, &global_rs, &fin_rr_dxil, "finalize_rr_guides")?,
-            water_refl: create_compute_pso(device, &global_rs, &water_rf, "water_refl")?,
+            stage3_opaque_out: stage3_opaque_out?,
+            finalize_rr_guides: finalize_rr_guides?,
+            water_refl: water_refl?,
             water_sun_shadow: create_compute_pso(device, &global_rs, &water_ss, "water_sun_shadow")?,
             cam_mlo_probe: create_compute_pso(device, &global_rs, &cam_mlo, "cam_mlo_probe")?,
-            glass_refl: create_compute_pso(device, &global_rs, &glass_rf, "glass_refl")?,
+            glass_refl: glass_refl?,
             glass_trans_rs,
             glass_trans_mip,
             glass_trans_blur,

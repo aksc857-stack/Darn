@@ -72,7 +72,7 @@ inline float4 KarisReduce2x2(float4 a, float4 b, float4 c, float4 d)
     float wd = (d.a > 0.5f) ? KarisWeight(d.rgb) : 0.0f;
     float wSum = wa + wb + wc + wd;
     if (wSum <= 0.0f)
-        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return float4(0.0f, 0.0f, 0.0f, 1.0f);
     float3 avg = (a.rgb * wa + b.rgb * wb + c.rgb * wc + d.rgb * wd) / wSum;
     return float4(avg, 1.0f);
 }
@@ -87,10 +87,16 @@ void V2GlassTransPrefilterMipCS(
     uint mip1W = max(g_W >> 1u, 1u);
     uint mip1H = max(g_H >> 1u, 1u);
 
-    // 1. Copy into Mip 0 so crystal-clear glass stays razor-sharp, while applying a lightweight
-    //    3x3 depth-matched outlier firefly clamp ONLY on behind-glass pixels (`od < gd`) so raw
-    //    1-spp Stage-3 cavity fireflies never strobe through smooth microwave/terrarium panes!
+    // 1. Copy into Mip 0 so crystal-clear glass stays razor-sharp, while:
+    //    - BUG-45: Reconstructing `[0,0,0]` subsampling holes (`UltraPerf`/`Balanced`) on behind-glass
+    //      pixels (`od0 < gd0`) from depth-matched non-zero 3x3 neighbors BEFORE firefly clamping so
+    //      car taillights never boil with checkerboard zeros on load or tiny camera moves!
+    //    - Applying a lightweight 3x3 depth-matched outlier firefly clamp ONLY on behind-glass pixels.
+    uint subScaleU = g_MvScaleYBits & 0xFFFFu;
+    float subScaleF = (subScaleU > 100u && subScaleU <= 400u) ? (float(subScaleU) * 0.01f) : 1.0f;
+    uint histAge = (g_MvScaleYBits >> 16u) & 0xFFFFu;
     int2 maxP0 = int2(max((int)g_W - 1, 0), max((int)g_H - 1, 0));
+    float2 invRes0 = float2(1.0f / max((float)g_W, 1.0f), 1.0f / max((float)g_H, 1.0f));
     [unroll]
     for (uint dy0 = 0u; dy0 < 2u; ++dy0)
     {
@@ -102,15 +108,21 @@ void V2GlassTransPrefilterMipCS(
             {
                 float3 rgb0 = SanitizeRgb(t_SrcColor.Load(int3(p0, 0)).rgb);
                 float od0 = abs(t_OpaqueDepth.Load(int3(p0, 0)));
-                float gd0 = abs(t_GlassDepth.Load(int3(p0, 0)));
+                // 3eaa18ef (Puddle Water Splashes): `t_GlassDepth` (`t243`) is a 1/16-res tile depth
+                // pyramid (`120x68`)! Retail `2da4beb3:000224` samples via normalized UV — `Load(int3(p0,0))`
+                // returned out-of-bounds `0.0` on 99.6% of the screen!
+                float gd0 = abs(t_GlassDepth.SampleLevel(s_LinClamp, (float2(p0) + 0.5f.xx) * invRes0, 0.0f));
                 if (isfinite(od0) && isfinite(gd0) && gd0 > 0.0f && od0 > 0.0f && od0 < gd0)
                 {
                     float lum0 = dot(rgb0, float3(0.2126f, 0.7152f, 0.0722f));
-                    if (lum0 > 0.25f)
+                    bool needHoleFill = (subScaleU > 100u) && (lum0 <= 1e-6f);
+                    if (needHoleFill || lum0 > 0.60f)
                     {
                         float3 nbRgbSum = float3(0.0f, 0.0f, 0.0f);
                         float nbSum = 0.0f;
                         float nbCnt = 0.0f;
+                        float3 nzSum = float3(0.0f, 0.0f, 0.0f);
+                        float nzCnt = 0.0f;
                         [unroll]
                         for (int ny = -1; ny <= 1; ++ny)
                         {
@@ -123,22 +135,35 @@ void V2GlassTransPrefilterMipCS(
                                 if (isfinite(odq) && abs(odq - od0) <= od0 * 0.05f)
                                 {
                                     float3 nrgb = SanitizeRgb(t_SrcColor.Load(int3(nq, 0)).rgb);
+                                    float nlum = dot(nrgb, float3(0.2126f, 0.7152f, 0.0722f));
                                     nbRgbSum += nrgb;
-                                    nbSum += dot(nrgb, float3(0.2126f, 0.7152f, 0.0722f));
+                                    nbSum += nlum;
                                     nbCnt += 1.0f;
+                                    if (nlum > 1e-5f)
+                                    {
+                                        nzSum += nrgb;
+                                        nzCnt += 1.0f;
+                                    }
                                 }
                             }
                         }
-                        if (nbCnt >= 3.0f)
+                        if (needHoleFill && nzCnt >= 1.0f)
                         {
-                            // BUG-25: Tame raw 1-spp curved-chrome car headlight/taillight reflector
-                            // spikes behind clear lenses (`od0 < gd0`) before Stage-6 refraction!
-                            float nbMean = nbSum / nbCnt;
-                            float capLum = max(nbMean * 2.5f + 0.20f, 0.8f);
+                            // Preserve unbiased energy when filling subsampled `[0,0,0]` holes:
+                            // active pixels carry `subScaleF` weight, so divide reconstructed mean by `subScaleF`.
+                            rgb0 = (nzSum / nzCnt) / subScaleF;
+                        }
+                        else if (!needHoleFill && nbCnt >= 3.0f)
+                        {
+                            // BUG-25 + BUG-45 + BUG-61: Clamp genuine 1-spp reflector fireflies behind
+                            // clear lenses (`od0 < gd0`) while preserving razor-sharp 1-px specular bevel
+                            // highlights behind clear storefront glass (`capLum = max(nbMean * 4.5 + 0.60, 1.5)`).
+                            float nbMean = (subScaleU > 100u && nzCnt >= 1.0f)
+                                ? (dot(nzSum / nzCnt, float3(0.2126f, 0.7152f, 0.0722f)))
+                                : (nbSum / nbCnt);
+                            float capLum = max(nbMean * 4.5f + 0.60f, 1.5f);
                             if (lum0 > capLum)
                                 rgb0 *= capLum / lum0;
-                            else if (lum0 > nbMean * 2.0f + 0.25f)
-                                rgb0 = lerp(rgb0, nbRgbSum / nbCnt, 0.25f);
                         }
                     }
                 }
@@ -163,13 +188,15 @@ void V2GlassTransPrefilterMipCS(
         [unroll]
         for (int cx = 0; cx <= 1; ++cx)
         {
-            float cgd = abs(t_GlassDepth.Load(int3(clamp(int2(p0Base) + int2(cx, cy), int2(0, 0), maxP0), 0)));
+            int2 cq = clamp(int2(p0Base) + int2(cx, cy), int2(0, 0), maxP0);
+            float cgd = abs(t_GlassDepth.SampleLevel(s_LinClamp, (float2(cq) + 0.5f.xx) * invRes0, 0.0f));
             if (isfinite(cgd) && cgd > 0.0f)
                 centerHasGlass = true;
         }
     }
     float3 sum1 = float3(0.0f, 0.0f, 0.0f);
     float cnt1 = 0.0f;
+    float nonZeroCnt = 0.0f;
     float odSum = 0.0f;
     float maxLum1 = 0.0f, maxLum2 = 0.0f;
     float3 maxRgb1 = float3(0.0f, 0.0f, 0.0f), maxRgb2 = float3(0.0f, 0.0f, 0.0f);
@@ -183,7 +210,7 @@ void V2GlassTransPrefilterMipCS(
         {
             int2 q = clamp(int2(p0Base) + int2(dx, dy), int2(0, 0), maxP0);
             float od = abs(t_OpaqueDepth.Load(int3(q, 0)));
-            float gd = abs(t_GlassDepth.Load(int3(q, 0)));
+            float gd = abs(t_GlassDepth.SampleLevel(s_LinClamp, (float2(q) + 0.5f.xx) * invRes0, 0.0f));
             if (!isfinite(od)) od = 0.0f;
             if (!isfinite(gd)) gd = 0.0f;
             bool includePx = centerHasGlass ? (gd > 0.0f && od <= gd * 1.0005f) : (gd <= 0.0f || od <= gd * 1.0005f);
@@ -191,6 +218,8 @@ void V2GlassTransPrefilterMipCS(
             {
                 float3 srgb = SanitizeRgb(t_SrcColor.Load(int3(q, 0)).rgb);
                 float sl = dot(srgb, float3(0.2126f, 0.7152f, 0.0722f));
+                if (sl > 1e-5f)
+                    nonZeroCnt += 1.0f;
                 if (sl > maxLum1)
                 {
                     maxLum2 = maxLum1; maxRgb2 = maxRgb1;
@@ -215,19 +244,25 @@ void V2GlassTransPrefilterMipCS(
             }
         }
     }
-    if (cnt1 >= 5.0f && maxLum1 > 0.5f)
+    // BUG-45: Skip trim-2-of-16 when subsampling leaves fewer than 8 non-zero samples in the 4x4 box
+    // (otherwise UltraPerf 1/4x trims the ONLY active taillight reflector pixels down to 0!).
+    if (cnt1 >= 5.0f && nonZeroCnt >= 8.0f && maxLum1 > 0.5f)
     {
         float3 restRgb = max(sum1 - maxRgb1 - maxRgb2, 0.0f.xxx);
         float restMeanLum = dot(restRgb, float3(0.2126f, 0.7152f, 0.0722f)) / (cnt1 - 2.0f);
-        float winCap = max(restMeanLum * 3.5f + 0.4f, 3.0f);
+        float winCap = max(restMeanLum * (3.5f * subScaleF) + 0.4f, 3.0f);
         float3 r1 = (maxLum1 > winCap) ? (maxRgb1 * (winCap / maxLum1)) : maxRgb1;
         float3 r2 = (maxLum2 > winCap) ? (maxRgb2 * (winCap / maxLum2)) : maxRgb2;
         sum1 = restRgb + r1 + r2;
     }
 
-    float4 v1 = (cnt1 > 0.0f) ? float4(sum1 / cnt1, 1.0f) : float4(0.0f, 0.0f, 0.0f, 0.0f);
+    // 3eaa18ef: Retail `2da4beb3` unconditionally writes `a = 1.0f` (`ptfx_PS_Transmission` uses
+    // `mrt1 = 1 - tex_11e0.a`!). Never write `a = 0.0f` on empty tiles!
+    float4 v1 = (cnt1 > 0.0f) ? float4(sum1 / cnt1, 1.0f) : float4(0.0f, 0.0f, 0.0f, 1.0f);
     float curOd = (cnt1 > 0.0f) ? max(odSum / cnt1, 1e-5f) : 0.0f;
-    // 2b. Motion-reprojected + depth-validated temporal EMA stabilization on Mip 1.
+    // 2b. Motion-reprojected + 2x2 nearest-texel depth-gated bilinear EMA stabilization on Mip 1.
+    // BUG-45: Reject individual depth-mismatched corners instead of dropping history via bilinear
+    // `prev.a` on 0.2 px camera moves, and apply progressive initial-load convergence ramp (`histAge`)!
     if (p1.x < mip1W && p1.y < mip1H)
     {
         if (g_HistValid != 0u && v1.a > 0.5f && curOd > 0.0f)
@@ -237,23 +272,57 @@ void V2GlassTransPrefilterMipCS(
                 : t_MotionVectors.Load(int3(min(p0Base, uint2(maxP0)), 0)).xy;
             if (!all(isfinite(mvPx)))
                 mvPx = float2(0.0f, 0.0f);
-            float2 prevUv = (float2(p1) + 0.5f.xx + mvPx * 0.5f) / float2((float)mip1W, (float)mip1H);
+            float2 prevPos = float2(p1) + 0.5f.xx + mvPx * 0.5f;
+            float2 prevUv = prevPos / float2((float)mip1W, (float)mip1H);
             if (all(prevUv > 0.001f.xx) && all(prevUv < 0.999f.xx))
             {
-                float4 prev = t_PrevMip1Hist.SampleLevel(s_LinClamp, prevUv, 0.0f);
-                if (prev.a > 0.0f && isfinite(prev.a) && all(isfinite(prev.rgb))
-                    && abs(prev.a - curOd) <= max(curOd * 0.08f, 1e-4f))
+                float2 fCoord = prevPos - 0.5f.xx;
+                int2 baseI = int2(floor(fCoord));
+                float2 fracC = saturate(fCoord - float2(baseI));
+                float w00 = (1.0f - fracC.x) * (1.0f - fracC.y);
+                float w10 = fracC.x * (1.0f - fracC.y);
+                float w01 = (1.0f - fracC.x) * fracC.y;
+                float w11 = fracC.x * fracC.y;
+                int2 maxP1 = int2(max((int)mip1W - 1, 0), max((int)mip1H - 1, 0));
+                float dTol = max(curOd * 0.08f, 1e-4f);
+                float3 histSum = float3(0.0f, 0.0f, 0.0f);
+                float histW = 0.0f;
+                [unroll]
+                for (int cy = 0; cy <= 1; ++cy)
+                {
+                    [unroll]
+                    for (int cx = 0; cx <= 1; ++cx)
+                    {
+                        int2 cp = clamp(baseI + int2(cx, cy), int2(0, 0), maxP1);
+                        float4 cPrev = t_PrevMip1Hist.Load(int3(cp, 0));
+                        if (cPrev.a > 0.0f && isfinite(cPrev.a) && all(isfinite(cPrev.rgb))
+                            && abs(cPrev.a - curOd) <= dTol)
+                        {
+                            float cw = (cy == 0) ? ((cx == 0) ? w00 : w10) : ((cx == 0) ? w01 : w11);
+                            histSum += max(cPrev.rgb, 0.0f.xxx) * cw;
+                            histW += cw;
+                        }
+                    }
+                }
+                if (histW > 0.05f)
                 {
                     float expRatio = asfloat(g_ExpRatioBits);
                     if (!isfinite(expRatio) || expRatio < 0.05f || expRatio > 20.0f)
                         expRatio = 1.0f;
-                    float3 prevRgb = max(prev.rgb * expRatio, 0.0f.xxx);
+                    float3 prevRgb = max((histSum / histW) * expRatio, 0.0f.xxx);
                     float prevLum = dot(prevRgb, float3(0.2126f, 0.7152f, 0.0722f));
                     float curLum = dot(v1.rgb, float3(0.2126f, 0.7152f, 0.0722f));
-                    float maxAllowed = max(prevLum * 3.5f + 0.3f, 4.0f);
-                    float3 curRgb = (curLum > maxAllowed) ? (v1.rgb * (maxAllowed / curLum)) : v1.rgb;
+                    float3 curRgb = v1.rgb;
+                    if (histAge >= 6u)
+                    {
+                        float maxAllowed = max(prevLum * 3.5f + 0.3f, 4.0f);
+                        if (curLum > maxAllowed)
+                            curRgb *= maxAllowed / curLum;
+                    }
                     float mvLen = length(mvPx);
-                    float alpha = (mvLen > 8.0f) ? 0.14f : 0.08f;
+                    float baseAlpha = (mvLen > 8.0f) ? 0.14f : 0.08f;
+                    float ageAlpha = rcp(float(min(histAge, 16u)) + 1.0f);
+                    float alpha = max(baseAlpha, ageAlpha);
                     v1.rgb = lerp(prevRgb, curRgb, alpha);
                 }
             }
@@ -370,7 +439,7 @@ void V2GlassTransBlurCS(uint3 dtid : SV_DispatchThreadID)
             wSum += w;
         }
     }
-    u_Mip0[px] = (wSum > 1e-5f) ? float4(sum / wSum, 1.0f) : float4(0.0f, 0.0f, 0.0f, 0.0f);
+    u_Mip0[px] = (wSum > 1e-5f) ? float4(sum / wSum, 1.0f) : float4(0.0f, 0.0f, 0.0f, 1.0f);
 }
 
 // Half-res (960x544, 8 MiB) single-pass 3x3 underwater seabed pre-filter right before retail

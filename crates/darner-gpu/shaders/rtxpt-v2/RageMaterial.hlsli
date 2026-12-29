@@ -89,10 +89,10 @@ inline float3 RageDecodeCoatNormalOct16TS(float2 ba, float3 N)
     float z = 1.0f - abs(x) - abs(y);
     float3 ts = normalize(float3(x, y, z));
     float sgn = (N.z >= 0.0f) ? 1.0f : -1.0f;
-    float a = -rcp(sgn + N.z);
+    float a = rcp(sgn + N.z);
     float b = N.x * N.y * a;
-    float3 b1 = float3(1.0f + sgn * N.x * N.x * a, sgn * b, -sgn * N.x);
-    float3 b2 = float3(b, sgn + N.y * N.y * a, -N.y);
+    float3 b1 = float3(sgn * N.x * N.x * a - 1.0f, sgn * b, sgn * N.x);
+    float3 b2 = float3(b, N.y * N.y * a - sgn, N.y);
     return normalize(ts.x * b1 + ts.y * b2 + ts.z * N);
 }
 
@@ -329,8 +329,9 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
     else if (m.matId != 0u && !isClearcoat && !isSkin && !isEye && !isHair && !isEmissive && !isHaze && !isBlurTrans
         && (m.matFlags & (RAGE_MAT_SPECIAL9 | RAGE_MAT_DUAL_LAYER)) == 0u && gbuf2.a > 0.004f)
     {
-        if (!isCloth || abs(n.z) < 0.65f)
-            trans = saturate(gbuf2.a);
+        // BUG-58: Retail `78a7a69c`/`1250dc06` has ZERO `abs(n.z) < 0.65` cloth gate — horizontal
+        // patio umbrella canopies (`|N.z| ~ 0.85..0.99`) require full `gbuf2.a` translucency!
+        trans = saturate(gbuf2.a);
     }
 
     // Exact GTA VI GBuffer5 wetness & standing rainwater puddles (`+0x0DA0`, `05a8a301c0003780.pixel.asm`):
@@ -342,18 +343,23 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
     //   by `(1 - F_water * wetCoat)` + smooth dielectric `F0 = 0.02` water coat (`DARNER_BSDF_CLASS_WETCOAT`).
     float wetCoat = 0.0f;
     float puddleFactor = 0.0f;
+    float rawWetVal = 0.0f;
     float3 nWet = n;
-    if (!isEye && !isHair && any(gbuf5.rgb > 1e-4f) && gbuf5.a < 0.996f)
+    if (!isEye && gbuf5.a < 0.996f && (isHair || any(gbuf5.rgb > 1e-4f)))
     {
-        wetCoat = saturate((1.0f - saturate(gbuf5.a)) * (255.0f / 128.5f));
-        nWet = RageDecodeOct24(gbuf5.rgb);
-        float nwDotV = dot(nWet, V);
-        if (nwDotV < -0.5f) { nWet = -nWet; nwDotV = -nwDotV; }
-        if (nwDotV < 0.04f) nWet = normalize(nWet - V * (nwDotV - 0.04f));
-        float nz2 = saturate(nWet.z) * saturate(nWet.z);
-        float nz4 = nz2 * nz2;
-        float nz10 = nz4 * nz4 * nz2;
-        puddleFactor = smoothstep(0.99f, 1.00f, nz10 * wetCoat);
+        rawWetVal = saturate(1.0f - saturate(gbuf5.a));
+        wetCoat = saturate(rawWetVal * (255.0f / 128.5f));
+        if (!isHair && any(gbuf5.rgb > 1e-4f))
+        {
+            nWet = RageDecodeOct24(gbuf5.rgb);
+            float nwDotV = dot(nWet, V);
+            if (nwDotV < -0.5f) { nWet = -nWet; nwDotV = -nwDotV; }
+            if (nwDotV < 0.04f) nWet = normalize(nWet - V * (nwDotV - 0.04f));
+            float nz2 = saturate(nWet.z) * saturate(nWet.z);
+            float nz4 = nz2 * nz2;
+            float nz10 = nz4 * nz4 * nz2;
+            puddleFactor = smoothstep(0.99f, 1.00f, nz10 * wetCoat);
+        }
     }
     // Exact retail `05a8a301c0003780` dual-normal wetness: NEVER overwrite `N_base` (`n`, GBuffer1)
     // with `nWet` (`GBuffer5`)! Submerged 3D POM storm drain grates & rough asphalt keep their full
@@ -375,7 +381,9 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
         uint g2a = (uint)round(saturate(gbuf2.a) * 255.0f);
         uint e4g = (uint)round(saturate(extra4.g) * 255.0f);
         bool packed44 = (m.matId == 15u || m.matId == 16u);
-        bool highCoatIor = packed44 ? ((e4g & 0x80u) != 0u) : ((g2a & 0x80u) != 0u);
+        bool highCoatIor = (m.matId == 15u)
+            ? (e4g != 0u)
+            : (packed44 ? ((e4g & 0x80u) != 0u) : ((g2a & 0x80u) != 0u));
         float coatF0 = highCoatIor ? 0.08f : 0.04f;
         float rawCoat = packed44
             ? ((float)(g2a & 0x0Fu) * (1.0f / 15.0f))
@@ -387,6 +395,9 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
                 : ((m.matId == 14u) ? saturate(extra4.a) : saturate(extra4.g)));
         if (coatW > 0.004f)
         {
+            // BUG-64: Keep `N_base` (`n`, flake/orange-peel) and `N_coat` (`nHeadOut`, smooth panel)
+            // 100% separate matching retail `b2b24814` & `d45b2b89` instead of blending `n` toward `cn`!
+            float3 coatN = n;
             if (m.matId == 1u)
             {
                 if (any(extra4.gba > 1e-4f))
@@ -396,7 +407,7 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
                     if (cnDotV < -0.5f) { cn = -cn; cnDotV = -cnDotV; }
                     if (cnDotV < 0.04f) cn = normalize(cn - V * (cnDotV - 0.04f));
                     if (all(isfinite(cn)) && dot(cn, n) > 0.25f)
-                        n = normalize(lerp(n, cn, coatW * 0.75f));
+                        coatN = cn;
                 }
             }
             else if (m.matId != 14u)
@@ -405,8 +416,9 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
                 float cnDotV = dot(cn, V);
                 if (cnDotV < 0.04f) cn = normalize(cn - V * (cnDotV - 0.04f));
                 if (all(isfinite(cn)) && dot(cn, n) > 0.25f)
-                    n = normalize(lerp(n, cn, coatW * 0.75f));
+                    coatN = cn;
             }
+            nHeadOut = coatN;
             // Exact `d45b2b89:0009e8..000be0`: rough coat blurs under-coat base (`max`, NEVER `min`),
             // and reduces under-coat `F0` across the two-interface air -> coat -> base boundary!
             effRough = lerp(effRough, max(effRough, coatRough), coatW);
@@ -417,8 +429,9 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
             effF0 = lerp(effF0, rUnder * rUnder, coatW);
             m.darnerMatClass = DARNER_BSDF_CLASS_CLEARCOAT;
             m.darnerAux = coatW;
-            // Pack 1-bit `highCoatIor` (0.08 vs 0.04) in bit 5 and 5-bit `coatRough` in bits 0..4.
-            uint r5 = min((uint)round(saturate(coatRough) * 31.0f), 31u);
+            // Pack 1-bit `highCoatIor` (0.08 vs 0.04) in bit 5 and non-linear 5-bit `sqrt(coatRough)` in bits 0..4
+            // (sub-0.005 precision across glossy car clearcoat `[0, 0.25]`, matching retail `alphaCoat >= 0.001`!).
+            uint r5 = min((uint)round(sqrt(saturate(coatRough)) * 31.0f), 31u);
             m.darnerParam6 = (float)((highCoatIor ? 32u : 0u) | r5) * (1.0f / 63.0f);
             // Exact retail `f7856b17a664eb79` (`matId 16` `CLEARCOAT_IRIDESCENCE`, pearlescent car paint):
             // `Extra4.r = thickness_unorm` (`D_um = 3*E4.r`), `Extra4.g[0..6]/127 = ior_unorm` (`eta2 = 1 + 2*ior`).
@@ -442,13 +455,16 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
         float roughHaze = clamp(rawRough, 0.0f, 0.2f);
         float hazeWeight = saturate((1.0f - saturate(extra3.g)) * saturate(gbuf2.a));
         // BUG-38: Preserve crisp mirror base lobe (`0.004f`) on metallic/high-F0 `matId 10` dusty
-        // mirrors while keeping the secondary dusty haze lobe intact!
-        effRough = (metal > 0.70f || f0Max > 0.60f) ? 0.004f : 0.045f;
-        if (hazeWeight > 0.004f && roughHaze > 0.001f)
+        // AND clean bathroom/vanity mirrors, and ALWAYS classify mirror-sharp `matId 10` as
+        // `DARNER_BSDF_CLASS_HAZE` (`bit 5 == 0`) even where `hazeWeight == 0` so 100% of the mirror
+        // enters upstream NVIDIA PSR cleanly instead of splitting clean vs dusty pixels!
+        bool isMirrorHaze = (metal > 0.70f || f0Max > 0.60f);
+        effRough = isMirrorHaze ? 0.004f : 0.045f;
+        if (isMirrorHaze || (hazeWeight > 0.004f && roughHaze > 0.001f))
         {
             uint r5 = min((uint)round(saturate(roughHaze * 5.0f) * 31.0f), 31u);
             m.darnerMatClass = DARNER_BSDF_CLASS_HAZE;
-            m.darnerAux = hazeWeight;
+            m.darnerAux = isMirrorHaze ? hazeWeight : hazeWeight;
             m.darnerParam6 = (float)r5 * (1.0f / 63.0f); // bit 5 == 0 -> HAZE
         }
     }
@@ -520,12 +536,16 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
         // - Keep `effRough >= 0.28` for DLSS-RR real skinned motion vectors (raw `rawRough` passed in `darnerParam6`).
         // - Pass exact retail `gbuf2.a` (per-pixel strand backlit/wrap mask `[0..1]`, `e5a6ec76 @2570`) via
         //   `trans` (`data.DiffuseTransmission()`), with `m.transmissionColor = baseAlb` so DLSS-RR albedo stays `baseAlb`.
+        // BUG-62 (`8be3f98f` `TL_PS_PBR_MATERIAL_HAIR_WETNESS`): On wet/oiled hair & dreadlocks
+        // (`wetCoat > 0.004f`), tighten specular roughness `rawRough * (1 - 0.4 * wetCoat)` and
+        // boost Fresnel specular cavity toward oiled sheen (`0.046 -> 0.068`).
+        float hairRoughWet = (wetCoat > 0.004f) ? clamp(rawRough * (1.0f - 0.4f * wetCoat), 0.045f, 1.0f) : rawRough;
         float specCavity = max(0.5f, saturate(21.5234489f * f0.r));
-        float f0Hair = specCavity * 0.0464609563f;
+        float f0Hair = specCavity * lerp(0.0464609563f, 0.068f, wetCoat);
 
         m.darnerMatClass = DARNER_BSDF_CLASS_HAIR;
         m.darnerAux = hairAO;
-        m.darnerParam6 = rawRough;
+        m.darnerParam6 = hairRoughWet;
         effRough = clamp(rawRough, 0.28f, 0.72f);
         effF0 = f0Hair.xxx;
         trans = saturate(gbuf2.a);
@@ -590,11 +610,16 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
             }
             else
             {
-                effF0 = lerp(f0Raw, f0Sheen, dryness);
+                // Pair A / BUG-60: Guard `matId == 18` with `smoothW` (matching `matId == 19`) so
+                // dark/zero-sheen coated/leather garments never crush `effF0` to `(0,0,0)`!
+                float maxSh = max(sheenColor.r, max(sheenColor.g, sheenColor.b));
+                float tW = saturate(33.333336f * maxSh);
+                float smoothW = tW * tW * (3.0f - 2.0f * tW);
+                effF0 = lerp(f0Raw, f0Sheen, smoothW * dryness);
                 float maxEffF0 = max(effF0.r, max(effF0.g, effF0.b));
                 float maxRawF0 = max(f0Raw.r, max(f0Raw.g, f0Raw.b));
                 baseAlb = saturate(baseAlb * saturate(1.0f - maxEffF0) / max(1.0f - maxRawF0, 1e-4f));
-                baseRoughDry = clothBaseRough;
+                baseRoughDry = lerp(rawRough, clothBaseRough, smoothW);
             }
         }
         else
@@ -657,13 +682,34 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
 
         baseAlb *= lerp(0.15f, 1.0f, skinAO);
         effF0 = f0 * pow(max(skinAO, 0.04f), 0.25f);
-
-        m.darnerMatClass = DARNER_BSDF_CLASS_SKIN;
-        m.darnerAux = 1.0f - saturate(gbuf2.a);
-        m.darnerParam6 = saturate(extra4.g);
         effRough = clamp(rawRough, 0.045f, 1.0f);
+
         if (wetCoat > 0.004f)
-            n = normalize(lerp(n, nWet, wetCoat));
+        {
+            // BUG-62 (exact retail `TL_PS_PBR_MATERIAL_SKIN_WETNESS` `2c062bc42807dc97`):
+            // Apply air->water IOR 1.33 substrate `F0` transform, blend `N_wet = normalize(lerp(n, nWet, rawWetVal))`
+            // into `nHeadOut` (keeping `N_base` intact unless `Extra3.r` bit 6 is set!), and evaluate the
+            // dedicated glossy `F0 = 0.02`, `rWet = lerp(rawRough, 0.05, wetCoat^2)` water/oil/sweat coat lobe
+            // (`DARNER_BSDF_CLASS_WETCOAT`) with `(1 - F_coat * wetCoat)` attenuation while `V2SkinSss` still
+            // runs full Christensen-Burley SSS on `matId == 29`!
+            float3 sqF0 = sqrt(max(effF0, 0.0f.xxx));
+            float3 rUnder = saturate((2.33f * sqF0 - 0.33f) / max(2.33f - 0.33f * sqF0, 1e-4f));
+            effF0 = lerp(effF0, rUnder * rUnder, wetCoat);
+            float3 skinNWet = normalize(lerp(n, nWet, rawWetVal));
+            if ((e3r & 64u) != 0u)
+                n = skinNWet;
+            nHeadOut = skinNWet;
+            float rWetSkin = clamp(lerp(rawRough, 0.05f, saturate(wetCoat * wetCoat)), 0.032f, 1.0f);
+            m.darnerMatClass = DARNER_BSDF_CLASS_WETCOAT;
+            m.darnerAux = wetCoat;
+            m.darnerParam6 = rWetSkin;
+        }
+        else
+        {
+            m.darnerMatClass = DARNER_BSDF_CLASS_SKIN;
+            m.darnerAux = 1.0f - saturate(gbuf2.a);
+            m.darnerParam6 = saturate(extra4.g);
+        }
 
         float sssBack = saturate(extra4.a);
         if (sssBack > 0.004f)
@@ -701,7 +747,7 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
             m.transmissionColor = saturate(baseAlb * tBurley);
         }
     }
-    else if (wetCoat > 0.004f && !isClearcoat)
+    else if (wetCoat > 0.004f && !isClearcoat && !isRetro && m.matId != 3u)
     {
         // Exact GTA VI `05a8a301c0003780.pixel.asm` Two-Lobe Water Coat / Standing Puddles:
         // - Transform substrate `F0` from air->water interface (IOR 1.33, lines 1628-1668)
@@ -721,8 +767,11 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
         nHeadOut = nWet;
     }
 
-    // Exact retail `017e20bf` (`matId 9/23/25` `RETROREFLECTION`) & `c486b5b0` (`matId 3` `IRIDESCENCE`):
-    // Folded cleanly onto `DARNER_BSDF_CLASS_HAZE` bit 5 (`raw == 32` retro, `raw == 48` irid) with 0 extra bytes!
+    // Exact retail `017e20bf` (`matId 9/23` glass-bead `RETROREFLECTION`), `68f05ab8` (`matId 25`
+    // prismatic `RETROREFLECTION_DIFFRACTION` with 54 deg TIR LUT + 3-axis hexagonal rainbow diffraction),
+    // & `c486b5b0` (`matId 3` `IRIDESCENCE`):
+    // Folded cleanly onto `DARNER_BSDF_CLASS_HAZE` bit 5 (`32` glass-bead, `40` prismatic+diffraction,
+    // `48` standalone iridescence) with 0 extra bytes!
     if (isRetro && m.darnerMatClass == DARNER_BSDF_CLASS_STANDARD)
     {
         float drynessR = 1.0f - saturate(extra3.g);
@@ -731,8 +780,8 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
         {
             m.darnerMatClass = DARNER_BSDF_CLASS_HAZE;
             m.darnerAux = retroW;
-            m.darnerParam6 = 32.0f * (1.0f / 63.0f); // bit 5 = 1, bit 4 = 0 -> RETROREFLECTION
-            m.transmissionColor = float3(0.0f, 0.0f, 0.0f);
+            m.darnerParam6 = ((m.matId == 25u) ? 40.0f : 32.0f) * (1.0f / 63.0f);
+            m.transmissionColor = float3(drynessR, 0.0f, 0.0f);
         }
     }
     else if (m.matId == 3u && trans <= 0.004f && m.darnerMatClass == DARNER_BSDF_CLASS_STANDARD)
@@ -800,7 +849,8 @@ inline RageDecodedMaterial RageDecodeGBufferMaterial(
     m.metallic = metal;
     m.translucency = trans;
     m.transmissionColor = transCol;
-    m.emissive = isEmissive ? min(RageDecodeRgb9e5(extra4), 50.0f.xxx) : float3(0.0f, 0.0f, 0.0f);
+    // BUG-63: `Extra4` RGB9E5 is in pre-exposed units (`SI * pre_exp`); never crush at `50.0` in dark clubs!
+    m.emissive = isEmissive ? min(RageDecodeRgb9e5(extra4), 65000.0f.xxx) : float3(0.0f, 0.0f, 0.0f);
     m.hairHeadNormalW = nHeadOut;
     m.hairTangentW = tStrand;
     return m;
@@ -2017,7 +2067,8 @@ inline void RageDecodeSecondarySurface(
             routeBase, min(mipLevel, 3.0f), wantDetail,
             treeAlb, treeNormalW, hasTreeN, treeRough, treeTrans, treeAo))
         {
-            mat.diffuse = treeAlb;
+            // BUG-52: Apply retail `billboard_nobump` `treeAo` onto secondary impostor diffuse!
+            mat.diffuse = treeAlb * lerp(0.35f, 1.0f, saturate(treeAo));
             mat.roughness = treeRough;
             mat.translucency = treeTrans;
             mat.darnerAux = treeAo;
@@ -2060,19 +2111,36 @@ inline void RageDecodeSecondarySurface(
                 outSampledTex = true;
             }
         }
-        float glassInt = f16tof32(t_RageRouting.Load(routeBase + 64u) & 0xFFFFu);
-        if (isfinite(glassInt) && glassInt > 0.01f)
+        uint glassR40 = t_RageRouting.Load(routeBase + 64u);
+        float glassInt = f16tof32(glassR40 & 0xFFFFu);
+        // BUG-61 + wave2-verify regression fix: `R[+0x40]` bit 16 (`0x10000`) is ALSO set on plain
+        // untextured colored glass props (e.g. purple kitchen cups / blender jars with `glassEmSrv == 0`).
+        // ONLY treat `0x4000` glass as self-emissive when it carries a real emissive texture SRV (`>= 16`)
+        // with non-zero texels; otherwise keep it smooth non-emissive dielectric glass!
+        bool emittedGlass = false;
+        if (((glassR40 & 0x10000u) != 0u) && isfinite(glassInt) && glassInt > 0.01f)
         {
             uint glassEmSrv = t_RageRouting.Load(routeBase + 108u) & 0x07FFFFFFu;
-            float3 emRgb = all(isfinite(glassTint.rgb)) ? max(glassTint.rgb, 0.0f.xxx) : float3(1.0f, 1.0f, 1.0f);
             if (hasUv && glassEmSrv >= 16u && glassEmSrv < heapLim)
             {
                 Texture2D<float4> emTex = ResourceDescriptorHeap[NonUniformResourceIndex(glassEmSrv)];
                 float3 emS = emTex.SampleLevel(s_MaterialSampler, uv, mipLevel).rgb;
-                if (all(isfinite(emS)))
-                    emRgb *= max(emS, 0.0f.xxx);
+                if (all(isfinite(emS)) && any(emS > 1e-4f))
+                {
+                    float3 emRgb = all(isfinite(glassTint.rgb)) ? max(glassTint.rgb, 0.0f.xxx) : float3(1.0f, 1.0f, 1.0f);
+                    float glassPreExp = max(g_Const.envMapSceneParams.ColorMultiplier.x * 0.125f, 1e-4f);
+                    mat.emissive = max(mat.emissive, min(emRgb * max(emS, 0.0f.xxx) * min(glassInt, 1024.0f) * glassPreExp, 65000.0f.xxx));
+                    emittedGlass = true;
+                }
             }
-            mat.emissive = max(mat.emissive, emRgb * min(glassInt, 16.0f));
+        }
+        if (!emittedGlass)
+        {
+            // BUG-47: Non-emissive `word0 & 0x4000` architectural/vehicle glass hits are smooth
+            // dielectric glass (`roughness = 0.04, F0 = 0.04, metallic = 0.0`), not matte `0.55`!
+            mat.roughness = 0.04f;
+            mat.specularF0 = float3(0.04f, 0.04f, 0.04f);
+            mat.metallic = 0.0f;
         }
     }
 
@@ -2191,7 +2259,7 @@ inline void RageDecodeSecondarySurface(
                 t_RageAttributes.GetDimensions(attrBytes);
                 t_EntityTintTable.GetDimensions(entTintBytes);
                 t_EntityEmissive.GetDimensions(emBytes);
-                uint instID = t_RageInstances.Load(instanceIndex * 64u + 48u) & 0x00FFFFFFu;
+                uint instID = instanceID & 0x00FFFFFFu;
                 uint attrBase = ((instID >> 10u) & 0x1FFFu) * 68u;
                 if (attrBase + 24u <= attrBytes)
                 {
@@ -2204,7 +2272,7 @@ inline void RageDecodeSecondarySurface(
                         if (emSlot > 0u && emOff + 20u <= emBytes)
                         {
                             float instMult = (float)t_EntityEmissive.Load(emOff + 0u) * (1.0f / 255.0f);
-                            if (instMult > 0.01f && instMult < 64.0f)
+                            if (instMult > 0.01f && instMult < 256.0f)
                             {
                                 // Exact retail `standard_emissive_layer` (`58a085bb:0025ac..0025e8`):
                                 // raw ubyte0/1/2 (0..255, NO /255, NO sRGB->linear!) * instMult -> SI cd/m² -> * pre_exp!
@@ -2220,7 +2288,7 @@ inline void RageDecodeSecondarySurface(
                                 float3 emS = emTex.SampleLevel(s_MaterialSampler, uv, mipLevel).rgb;
                                 if (all(isfinite(emS)) && any(emS > 1e-4f))
                                 {
-                                    mat.emissive = max(mat.emissive, min(max(emS, 0.0f.xxx) * emTintSi * emPreExp, 50.0f.xxx));
+                                    mat.emissive = max(mat.emissive, min(max(emS, 0.0f.xxx) * emTintSi * emPreExp, 65000.0f.xxx));
                                 }
                             }
                         }
@@ -2232,7 +2300,8 @@ inline void RageDecodeSecondarySurface(
 
     if (isFoliage)
     {
-        mat.translucency = max(mat.translucency, 0.35f);
+        // BUG-52: Keep real impostor/foliage translucency (floor only 0.12f, NOT 0.35f which over-brightened mid/far trees!).
+        mat.translucency = max(mat.translucency, 0.12f);
         mat.roughness = max(mat.roughness, 0.55f);
         // BUG-18: Energy-conserving secondary foliage transmission (never amplify diffuse via pow(0.72)!).
         mat.transmissionColor = saturate(mat.diffuse);

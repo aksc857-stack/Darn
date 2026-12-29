@@ -26,11 +26,14 @@ pub(crate) struct FrameResources {
     pub motion_vectors: ID3D12Resource,
     pub depth: ID3D12Resource,
     pub specular_hitt: ID3D12Resource,
+    pub spec_hit_inst: ID3D12Resource,
     pub water_hit_t: ID3D12Resource,
+    pub water_hit_inst: ID3D12Resource,
     pub water_refl_hist: [ID3D12Resource; 2],
     pub water_depth_hist: [ID3D12Resource; 2],
     pub prev_post_stage9_hdr: ID3D12Resource,
     pub glass_hit_t: ID3D12Resource,
+    pub glass_hit_inst: ID3D12Resource,
     pub glass_refl_hist: [ID3D12Resource; 2],
     pub glass_depth_hist: [ID3D12Resource; 2],
     pub glass_trans_hist: [ID3D12Resource; 2],
@@ -224,8 +227,8 @@ impl FrameResources {
         let layers_bytes = u64::from(plane_stride)
             * u64::from(DENOISING_LAYER_COUNT)
             * u64::from(DENOISING_LAYER_STRIDE);
-        let sharc_w = w.div_ceil(5).max(1);
-        let sharc_h = h.div_ceil(5).max(1);
+        let sharc_w = w.div_ceil(4).max(1);
+        let sharc_h = h.div_ceil(4).max(1);
         let sharc_path_state_bytes =
             u64::from(sharc_w) * u64::from(sharc_h) * u64::from(SHARC_PATH_STATE_STRIDE);
 
@@ -242,6 +245,7 @@ impl FrameResources {
             motion_vectors: committed_tex2d(device, w, h, 1, 1, DXGI_FORMAT_R16G16_FLOAT, uav, st)?,
             depth: committed_tex2d(device, w, h, 1, 1, DXGI_FORMAT_R32_FLOAT, uav, st)?,
             specular_hitt: committed_tex2d(device, w, h, 1, 1, DXGI_FORMAT_R16_FLOAT, uav, st)?,
+            spec_hit_inst: committed_tex2d(device, w, h, 1, 1, DXGI_FORMAT_R16_UINT, uav, st)?,
             water_hit_t: committed_tex2d(
                 device,
                 w,
@@ -249,6 +253,16 @@ impl FrameResources {
                 1,
                 1,
                 DXGI_FORMAT_R16_FLOAT,
+                uav,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )?,
+            water_hit_inst: committed_tex2d(
+                device,
+                w,
+                h,
+                1,
+                1,
+                DXGI_FORMAT_R16_UINT,
                 uav,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )?,
@@ -316,6 +330,7 @@ impl FrameResources {
                 uav,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )?,
+            glass_hit_inst: committed_tex2d(device, w, h, 1, 1, DXGI_FORMAT_R16_UINT, uav, st)?,
             glass_refl_hist: [
                 committed_tex2d(
                     device,
@@ -778,10 +793,17 @@ impl PersistentResources {
         (off, (count_f32 / 4).max(6) as u32)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_cloud_params(
         &self,
         ring: usize,
         data: &[f32],
+        glint_profiles: Option<&[[f32; 4]; 48]>,
+        glint_tuning_0: [f32; 4],
+        glint_tuning_1: [f32; 4],
+        glint_meta: [f32; 4],
+        prism_diff_0: [f32; 4],
+        prism_diff_1: [f32; 4],
         cloth_tuning: [f32; 4],
         bent_cone_diff_params: [f32; 4],
         bent_cone_params: [f32; 4],
@@ -790,9 +812,11 @@ impl PersistentResources {
     ) -> (u64, u32) {
         let slot = ring % RING_SLOTS;
         let off = (slot as u64) * 8192;
-        // Reserve [507] for cloth sheen/aniso (*scene+0x2C0[+0x13C/+0x140]), [508] for BentCones diffuse,
-        // [509] for BentCones specOcc, [510] for POM/s0, [511] for *scene+0x2C0 mat tuning.
-        let max_floats = (8192 - 80) / std::mem::size_of::<f32>();
+        // Reserve [450..497] for *scene+0x16A0 (entry 181) 16x3 float4 glint profiles,
+        // [498..500] for glint scale/wet/fade/retroTilt, [501..502] for matId 25 prismatic+diffraction,
+        // [507] for cloth sheen/aniso, [508] for BentCones diffuse, [509] for BentCones specOcc,
+        // [510] for POM/s0, [511] for *scene+0x2C0 mat tuning. Distant lights use [9..392] (<= 393).
+        let max_floats = 450 * 4;
         let count_f32 = data.len().min(max_floats);
         // SAFETY: `cloud_params_ptr` is permanently mapped for `RING_SLOTS * 8192` bytes.
         unsafe {
@@ -801,31 +825,33 @@ impl PersistentResources {
                 self.cloud_params_ptr.add(off as usize),
                 count_f32 * std::mem::size_of::<f32>(),
             );
-            std::ptr::copy_nonoverlapping(
-                cloth_tuning.as_ptr().cast::<u8>(),
-                self.cloud_params_ptr.add((off as usize) + 507 * 16),
-                16,
-            );
-            std::ptr::copy_nonoverlapping(
-                bent_cone_diff_params.as_ptr().cast::<u8>(),
-                self.cloud_params_ptr.add((off as usize) + 508 * 16),
-                16,
-            );
-            std::ptr::copy_nonoverlapping(
-                bent_cone_params.as_ptr().cast::<u8>(),
-                self.cloud_params_ptr.add((off as usize) + 509 * 16),
-                16,
-            );
-            std::ptr::copy_nonoverlapping(
-                pom_params.as_ptr().cast::<u8>(),
-                self.cloud_params_ptr.add((off as usize) + 510 * 16),
-                16,
-            );
-            std::ptr::copy_nonoverlapping(
-                mat_tuning.as_ptr().cast::<u8>(),
-                self.cloud_params_ptr.add((off as usize) + 511 * 16),
-                16,
-            );
+            if let Some(gp) = glint_profiles {
+                std::ptr::copy_nonoverlapping(
+                    gp.as_ptr().cast::<u8>(),
+                    self.cloud_params_ptr.add((off as usize) + 450 * 16),
+                    48 * 16,
+                );
+            } else {
+                std::ptr::write_bytes(self.cloud_params_ptr.add((off as usize) + 450 * 16), 0, 48 * 16);
+            }
+            for (idx, vec4) in [
+                (498usize, glint_tuning_0),
+                (499, glint_tuning_1),
+                (500, glint_meta),
+                (501, prism_diff_0),
+                (502, prism_diff_1),
+                (507, cloth_tuning),
+                (508, bent_cone_diff_params),
+                (509, bent_cone_params),
+                (510, pom_params),
+                (511, mat_tuning),
+            ] {
+                std::ptr::copy_nonoverlapping(
+                    vec4.as_ptr().cast::<u8>(),
+                    self.cloud_params_ptr.add((off as usize) + idx * 16),
+                    16,
+                );
+            }
         }
         (off, (count_f32 / 4).max(9) as u32)
     }

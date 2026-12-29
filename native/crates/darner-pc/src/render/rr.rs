@@ -25,6 +25,7 @@ use super::records::Says;
 use super::textures::Tex;
 use crate::title::get;
 
+mod dof;
 mod energy;
 mod filters;
 mod glass;
@@ -40,6 +41,13 @@ pub(super) fn scatters(pixel: Option<u64>) -> bool {
     skin::scatters(pixel)
 }
 
+/// Whether a draw with this program for its pixels composites render-resolution depth of field.
+pub(super) fn blurs_dof(pixel: Option<u64>) -> bool {
+    dof::composites(pixel)
+}
+
+pub(super) use dof::guide as dof;
+pub(super) use objects::{note_scene as note_object_scene, pair_for_v2 as pair_objects_for_v2};
 pub(super) use skin::guide as skin;
 /// One test at a time has the picture that is measured.
 #[cfg(test)]

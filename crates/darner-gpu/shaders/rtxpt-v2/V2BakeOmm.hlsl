@@ -162,8 +162,11 @@ void main(uint3 tid : SV_DispatchThreadID)
     // keep them `OMM_SPECIAL_UNKNOWN_OPAQUE` so hardware AnyHit evaluates their alpha cutout cleanly.
     bool shadowOnlyCard = hasExplicitCutoff && ((word0 & 0x1A00u) != 0u);
     bool isCutoutBucket = ((word0 & 0x100u) != 0u);
-    // Match `RageGeometry.hlsli:170`: exact 0.15 foliage default cutoff.
-    float cutoff = hasExplicitCutoff ? rawCutoff : (((g_InstanceId & 0x800000u) != 0u) ? 0.15f : 0.0f);
+    // BUG-52: Only apply the `0.15` default foliage cutoff when the sub-geometry is actually
+    // alpha-cutout (`isCutoutBucket`, `word0 & 0x100`) — never leak `0.15` onto solid tree trunks!
+    float cutoff = hasExplicitCutoff
+        ? rawCutoff
+        : ((isCutoutBucket && (g_InstanceId & 0x800000u) != 0u) ? 0.15f : 0.0f);
     if (!(cutoff > 0.0f))
     {
         u_OmmIndex.Store(ommIdx * 4u, (shadowOnlyCard || isCutoutBucket) ? OMM_SPECIAL_UNKNOWN_OPAQUE : OMM_SPECIAL_OPAQUE);
@@ -343,23 +346,27 @@ void main(uint3 tid : SV_DispatchThreadID)
             float aMin = min(min(a0, a1), min(a2, min(ac, aMacro)));
             float aMax = max(max(a0, a1), max(a2, max(ac, aMacro)));
 
+            // BUG-52: On coarse micro-tris (`microTexelSpan > 8.0`, mid/far static trees at 24-220 m),
+            // 4 corner+center mip-0 taps easily miss thin pine needles/palm fronds and punch permanent
+            // `OMM_STATE_TRANSPARENT` holes! Only bake hard `OPAQUE`/`TRANSPARENT` when `microTexelSpan <= 8.0f`,
+            // and fall back to `UNKNOWN_*` (exact AnyHit) on wider triangles unless `aMacro` agrees strongly.
             uint state;
-            if (aMin >= cutoff + 0.08f && microTexelSpan <= 24.0f)
+            if (aMin >= cutoff + 0.08f && microTexelSpan <= 12.0f)
             {
                 state = shadowOnlyCard ? OMM_STATE_UNKNOWN_OPAQUE : OMM_STATE_OPAQUE;
                 if (shadowOnlyCard)
                     allOpaque = false;
                 allTransparent = false;
             }
-            else if (aMax < cutoff - 0.08f && microTexelSpan <= 24.0f)
+            else if (aMax < cutoff - 0.08f && microTexelSpan <= 8.0f)
             {
                 state = OMM_STATE_TRANSPARENT;
                 allOpaque = false;
             }
             else
             {
-                uint above = (uint)(a0 >= cutoff) + (uint)(a1 >= cutoff) + (uint)(a2 >= cutoff) + (uint)(ac >= cutoff);
-                if (force2State && !shadowOnlyCard)
+                uint above = (uint)(a0 >= cutoff) + (uint)(a1 >= cutoff) + (uint)(a2 >= cutoff) + (uint)(ac >= cutoff) + (uint)(aMacro >= cutoff);
+                if (force2State && !shadowOnlyCard && microTexelSpan <= 8.0f)
                 {
                     state = (above >= 2u) ? OMM_STATE_OPAQUE : OMM_STATE_TRANSPARENT;
                     if (state == OMM_STATE_OPAQUE)

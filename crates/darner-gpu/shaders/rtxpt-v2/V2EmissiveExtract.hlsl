@@ -16,7 +16,7 @@
 static const uint EMISSIVE_HASH_SIZE     = 2048u;
 static const uint EMISSIVE_HASH_MASK     = 2047u;
 static const uint EMISSIVE_MAX_TASKS     = 512u;
-static const uint EMISSIVE_MAX_GEOM_TRIS = 256u;
+static const uint EMISSIVE_MAX_GEOM_TRIS = 512u;
 static const uint EMISSIVE_INVALID_IDX   = 0xFFFFFFFFu;
 
 struct RageMaterialSidecar
@@ -310,7 +310,8 @@ void V2ScanEmissiveGeomsCS(uint instIdx : SV_DispatchThreadID)
     uint geomCount = t_RtPositionsPool.Load(base);
     if (geomCount == 0u || geomCount > 65536u)
         return;
-    uint scanGeoms = min(geomCount, 32u);
+    // BUG-63: Large MLO club room BLASes routinely have >32 sub-geoms; scan up to 128 so stage neon strips aren't dropped!
+    uint scanGeoms = min(geomCount, 128u);
     if (base + (scanGeoms + 2u) * 4u > poolBytes)
         return;
 
@@ -337,8 +338,11 @@ void V2ScanEmissiveGeomsCS(uint instIdx : SV_DispatchThreadID)
                 uint emOff = g_EmShiftBytes + emSlot * g_EmStride;
                 if (emSlot > 0u && emOff + 20u <= emBytes)
                 {
+                    // BUG-63: Keep full 32-bit `Load(emOff + 0u)` (do NOT mask `& 0xFFFFu`, which turned
+                    // high-bit sentinel/disabled entries into fake `instMult ~ 255` magenta floodlights on
+                    // `ch1-sarc0010`!), while allowing valid bright nightclub neon strips up to `256.0f`!
                     float instMult = (float)t_EntityEmissive.Load(emOff + 0u) * (1.0f / 255.0f);
-                    if (instMult > 0.01f && instMult < 64.0f)
+                    if (instMult > 0.01f && instMult < 256.0f)
                     {
                         uint cWord = t_EntityEmissive.Load(emOff + 4u);
                         float3 emTintSi = float3(
@@ -402,13 +406,10 @@ void V2ScanEmissiveGeomsCS(uint instIdx : SV_DispatchThreadID)
             }
         }
 
-        // NOTE: Do NOT emit `word0 & 0x4000` transparent architectural windows as NEE area lights:
-        // `PathTracerBridgeDonut.hlsli` skips clear `0x4000` window panes (`glassTrans > 0.25`) on
-        // bounce rays (`passThroughGlassBounce`), and `R[+0x40]` lo16 on non-emissive windows is
-        // non-zero optical/roughness data, NOT self-emission (emitting it turned frosted motel
-        // windows into 16x floodlights in `Reference`!). Source A (`t_EntityEmissive` + sidecar
-        // `emissiveSrv >= 16`) is 100% live-gated (`instMult > 0.01`) and exact MIS-paired with
-        // `RageMaterial.hlsli:1564`!
+        // NOTE: Do NOT emit `word0 & 0x4000` transparent/tinted glass (`glassEmSrv == 0`) as NEE
+        // area lights — on `ch1-sarc0010`, plain purple drinking cups & blender jars carry
+        // `(glassR40 & 0x10000) != 0`, which turned non-emissive glass into a nuclear magenta
+        // floodlight! Source A (`t_EntityEmissive` + sidecar `emissiveSrv >= 16`) is 100% live-gated!
 
         if (!foundEm)
             continue;
@@ -620,7 +621,10 @@ void V2BakeEmissiveTrisCS(uint3 groupId : SV_GroupID, uint gtid : SV_GroupThread
             }
         }
 
-        radiance = min(max(radiance, 0.0f.xxx), 50.0f.xxx);
+        // BUG-63: Emissive radiance is in PRE-EXPOSED units (`SI * pre_exp`), which reaches
+        // `1,000-200,000` on neon tubes in dark nightclubs (`pre_exp = 20-200`) — clamping at `50.0`
+        // crushed neon floor spill & reflections 20x-2,000x! Clamp safely at FP16 max `65000.0`.
+        radiance = min(max(radiance, 0.0f.xxx), 65000.0f.xxx);
         if (!all(isfinite(radiance)) || max(radiance.r, max(radiance.g, radiance.b)) < 1e-3f)
             continue;
 

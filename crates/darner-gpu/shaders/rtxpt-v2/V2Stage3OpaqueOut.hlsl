@@ -15,9 +15,163 @@
 //     write `float4(surfLit, albedoFreeLum)` into `u_NativeHdrSync` (`primary_color`).
 
 #define NON_PATH_TRACING_PASS 1
+#define DARNER_STAGE3_OPAQUE_OUT 1
 #include "Bindings/ShaderResourceBindings.hlsli"
 #include "PathTracerBridgeDonut.hlsli"
 #include "RageMaterial.hlsli"
+
+// Exact retail `017e20bf` (`matId 9/23`) + `68f05ab8` (`matId 25`) distant retroreflection &
+// 3-axis hexagonal diffraction grating for distant highway/roadside traffic signs (`ptDepth == 0`).
+static const float kStage3PrismEff[26] = {
+    0.672f, 0.669f, 0.662f, 0.651f, 0.634f, 0.612f, 0.589f, 0.559f,
+    0.526f, 0.484f, 0.438f, 0.389f, 0.336f, 0.281f, 0.223f, 0.161f,
+    0.128f, 0.109f, 0.092f, 0.072f, 0.047f, 0.034f, 0.018f, 0.008f,
+    0.001f, 0.000f
+};
+
+inline float3 Stage3EvalRetroAndDiffraction(
+    float3 N, float3 V, float3 L,
+    float3 baseAlb, float3 F0,
+    float retroW, bool isPrismatic, float dryness)
+{
+    float NdotV = dot(N, V);
+    float NdotL = dot(N, L);
+    if (retroW <= 0.004f || NdotV <= 1e-4f || NdotL <= 1e-4f)
+        return float3(0.0f, 0.0f, 0.0f);
+    float retroRough = isPrismatic ? 0.12f : 0.15f;
+    float retroInt = 1.0f;
+    float diffFresFloor = 0.20f;
+    float diffGapUm = 1.5f, diffSlitUm = 1.5f, diffNGrate = 6.0f;
+    bool hasDiff = false;
+    uint csCount = 0u, csStride = 0u;
+    t_CloudShadowParams.GetDimensions(csCount, csStride);
+    if (csCount >= 512u)
+    {
+        if (isPrismatic)
+        {
+            float4 pd0 = t_CloudShadowParams[501u];
+            float4 pd1 = t_CloudShadowParams[502u];
+            if (pd1.w > 0.5f)
+            {
+                if (isfinite(pd0.x) && pd0.x > 1e-4f && pd0.x <= 1.0f) retroRough = pd0.x;
+                if (isfinite(pd0.y) && pd0.y >= 0.0f && pd0.y <= 64.0f) retroInt = pd0.y;
+                if (isfinite(pd0.w)) diffFresFloor = saturate(pd0.w);
+                if (isfinite(pd1.x) && pd1.x > 0.01f) diffGapUm = pd1.x;
+                if (isfinite(pd1.y) && pd1.y > 0.01f) diffSlitUm = pd1.y;
+                uint nP = asuint(pd1.z);
+                if (nP >= 1u && nP <= 64u) diffNGrate = (float)nP;
+                hasDiff = true;
+            }
+        }
+        else
+        {
+            float4 mt = t_CloudShadowParams[511u];
+            if (mt.w > 0.5f)
+            {
+                if (isfinite(mt.x) && mt.x > 1e-4f && mt.x <= 1.0f) retroRough = mt.x;
+                if (isfinite(mt.y) && mt.y >= 0.0f && mt.y <= 64.0f) retroInt = mt.y;
+            }
+        }
+    }
+    float alpha_r = max(0.001f, retroRough * retroRough);
+    float a2 = alpha_r * alpha_r;
+    float VdotL = saturate(dot(V, L));
+    float sin2L = 1.0f - NdotL * NdotL;
+    float cos2T = max(1e-5f, 1.0f - (4.0f / 9.0f) * sin2L);
+    float dDenom = 1.0f - VdotL * VdotL + (alpha_r * VdotL) * (alpha_r * VdotL);
+    float D_pi = alpha_r / max(dDenom, 1e-6f);
+    float G1_t = 2.0f / (1.0f + sqrt(1.0f + a2 * (1.0f - cos2T) / cos2T));
+    float G1_l = 2.0f / (1.0f + sqrt(1.0f + a2 * sin2L / max(NdotL * NdotL, 1e-6f)));
+    float G1_v = 2.0f / (1.0f + sqrt(1.0f + a2 * (1.0f - NdotV * NdotV) / (NdotV * NdotV)));
+    float omV = 1.0f - NdotV; float omV2 = omV * omV;
+    float omL = 1.0f - NdotL; float omL2 = omL * omL;
+    float T_v = 0.96f - 0.96f * (omV2 * omV2 * omV);
+    float T_l = 0.96f - 0.96f * (omL2 * omL2 * omL);
+    float d_g1t = D_pi * G1_t;
+    float rScal = (retroW * 0.318309886f) * T_v * T_l * NdotL * (d_g1t * d_g1t) * G1_l * G1_v / NdotV;
+    if (isPrismatic)
+    {
+        float cosT = sqrt(cos2T);
+        float eP = 0.0f;
+        if (cosT >= 0.587785f)
+        {
+            float fi = acos(clamp(cosT, 0.587785f, 1.0f)) * 25.4647903f;
+            int idx = clamp((int)floor(fi), 0, 24);
+            eP = lerp(kStage3PrismEff[idx], kStage3PrismEff[idx + 1], frac(fi));
+        }
+        rScal *= eP;
+    }
+    float3 H = normalize(V + L);
+    float omH = 1.0f - saturate(dot(L, H)); float omH2 = omH * omH;
+    float3 F_b = F0 + (1.0f - F0) * (omH2 * omH2 * omH);
+    float3 res = (1.0f - F_b) * baseAlb * (retroInt * rScal);
+    if (isPrismatic && hasDiff && dryness > 0.004f)
+    {
+        float3 up = (abs(N.z) < 0.99f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
+        float3 T0 = normalize(cross(up, N));
+        float3 B0 = cross(N, T0);
+        float3 vlW = V + L;
+        float vx = dot(T0, vlW), vy = dot(B0, vlW);
+        float eps = 0.0002f * (1.0f - saturate(diffNGrate / 30.0f));
+        float p0 = vx, p1 = -0.5f * vx + 0.8660254f * vy, p2 = -0.5f * vx - 0.8660254f * vy;
+        float uAx[3] = { sqrt(p0 * p0 + eps), sqrt(p1 * p1 + eps), sqrt(p2 * p2 + eps) };
+        float a_nm = diffSlitUm * 1000.0f, d_p = (diffGapUm + diffSlitUm) * 1000.0f;
+        float sumDU = d_p * (uAx[0] + uAx[1] + uAx[2]);
+        int mMin = max(1, (int)ceil(sumDU * (1.0f / 725.0f)));
+        int mMax = min((int)floor(sumDU * (1.0f / 375.0f)), mMin + 12);
+        if (mMin <= mMax)
+        {
+            float3 xyz = float3(0.0f, 0.0f, 0.0f);
+            [loop]
+            for (int mOrd = mMin; mOrd <= mMax; ++mOrd)
+            {
+                float lam = sumDU / (float)mOrd;
+                float kW = 6.283185307f / lam;
+                float I = 1.0f;
+                [unroll]
+                for (uint ax = 0u; ax < 3u; ++ax)
+                {
+                    float bt = 0.5f * kW * a_nm * uAx[ax];
+                    float gm = 0.5f * kW * d_p * uAx[ax];
+                    float ev = (abs(bt) >= 1e-4f) ? (sin(bt) / bt) : 1.0f;
+                    float sg = sin(gm);
+                    float gr = (abs(sg) < 1e-4f) ? 1.0f : (sin(diffNGrate * gm) / (diffNGrate * sg));
+                    float eg = ev * gr;
+                    I *= eg * eg;
+                }
+                if (I >= 1e-4f)
+                {
+                    float t1 = (lam - 442.0f) * ((lam < 442.0f) ? 0.0624f : 0.0374f);
+                    float t2 = (lam - 599.8f) * ((lam < 599.8f) ? 0.0264f : 0.0323f);
+                    float t3 = (lam - 501.1f) * ((lam < 501.1f) ? 0.0490f : 0.0382f);
+                    float cx = 0.362f * exp(-0.5f * t1 * t1) + 1.056f * exp(-0.5f * t2 * t2) - 0.065f * exp(-0.5f * t3 * t3);
+                    float y1 = (lam - 568.8f) * ((lam < 568.8f) ? 0.0213f : 0.0247f);
+                    float y2 = (lam - 530.9f) * ((lam < 530.9f) ? 0.0613f : 0.0322f);
+                    float cy = 0.821f * exp(-0.5f * y1 * y1) + 0.286f * exp(-0.5f * y2 * y2);
+                    float z1 = (lam - 437.0f) * ((lam < 437.0f) ? 0.0845f : 0.0278f);
+                    float z2 = (lam - 459.0f) * ((lam < 459.0f) ? 0.0385f : 0.0725f);
+                    float cz = 1.217f * exp(-0.5f * z1 * z1) + 0.681f * exp(-0.5f * z2 * z2);
+                    xyz += float3(cx, cy, cz) * (I / (diffNGrate * (float)mOrd));
+                }
+            }
+            float3 dRgb = saturate(float3(
+                 4.74134874f * xyz.x - 1.80008101f * xyz.y - 0.94126761f * xyz.z,
+                -1.02777004f * xyz.x + 2.85060716f * xyz.y + 0.17716280f * xyz.z,
+                 0.01059640f * xyz.x - 0.02938980f * xyz.y + 2.01879358f * xyz.z));
+            float opV = 1.0f + VdotL;
+            float gT = (opV * opV) / max(0.01f, NdotL * NdotV);
+            float fM = lerp(dot(F_b, 0.33333334f.xxx), 1.0f, diffFresFloor);
+            float3 omA = saturate(1.0f - baseAlb); float3 omA2 = omA * omA; float3 omA5 = omA2 * omA2 * omA;
+            float3 aM = exp2(-14.4269505f * (omA5 * omA5));
+            res += dRgb * (39.4784176f * (retroW * retroW * dryness) * NdotL * gT * (fM * fM)) * aM;
+        }
+    }
+    return res;
+}
+
+// BUG-51: Per-pixel Near `SceneBVH` TLAS instance index (`0..32766`, `0xFFFF` = none/far/sky)
+// for Stock-parity `rr_objects` mirrored reflected-object specular motion vectors.
+RWTexture2D<uint> u_SpecHitInst : register(u3);
 
 inline bool Stage3ReconstructPosW(uint2 px, float depthVal, out float3 outPosW, out float outDist)
 {
@@ -36,9 +190,11 @@ inline bool Stage3ReconstructPosW(uint2 px, float depthVal, out float3 outPosW, 
     return all(isfinite(outPosW)) && isfinite(outDist) && outDist > 1e-3f;
 }
 
-inline bool Stage3TraceSunVisibility(float3 posW, float3 N, float distLen, float3 sunDir, bool hasFarTlas, float minTMin = 0.04f)
+inline bool Stage3TraceSunVisibility(float3 posW, float3 N, float distLen, float3 sunDir, bool hasFarTlas, float minTMin = 0.04f, bool isFoliage = false)
 {
-    float3 origin = posW + N * clamp(distLen * 0.0008f, 0.05f, 2.5f);
+    // BUG-52: Tighten distant foliage origin push & FarSceneBVH TMin so mid/far tree crowns
+    // (`ptDepth == 0`) self-shadow properly instead of skipping a 0.40-5.5 m blind zone!
+    float3 origin = posW + N * (isFoliage ? clamp(distLen * 0.0003f, 0.03f, 0.45f) : clamp(distLen * 0.0008f, 0.05f, 2.5f));
     RayDesc sray;
     sray.Origin = origin;
     sray.Direction = sunDir;
@@ -74,7 +230,7 @@ inline bool Stage3TraceSunVisibility(float3 posW, float3 N, float distLen, float
     {
         // Distance-scaled TMin avoids SLOD terrain/building self-shadowing while still catching
         // real mountain, bridge, skyscraper, and island shadows across the 4 km FarSceneBVH.
-        sray.TMin = clamp(distLen * 0.0015f, 0.15f, 3.0f);
+        sray.TMin = isFoliage ? clamp(distLen * 0.0005f, 0.08f, 0.65f) : clamp(distLen * 0.0015f, 0.15f, 3.0f);
         sray.TMax = 4096.0f;
         sq.TraceRayInline(FarSceneBVH, RAY_FLAG_NONE, 0xF5u, sray);
         while (sq.Proceed())
@@ -105,8 +261,15 @@ inline bool Stage3TraceSunVisibility(float3 posW, float3 N, float distLen, float
 // 100% dense, deterministic `u_SpecularHitT` across ALL modes (`NEE-AT`, `Balanced`, `UltraPerf`,
 // `ReSTIR`), glossy dielectrics, `CLEARCOAT`, `WETCOAT`, and mirrors/chrome — matching Stock's
 // dedicated reflection prepass with zero diffuse-lobe starvation or SHaRC negative-hitT wipeouts!
-inline float Stage3TraceSpecHitT(float3 posW, float3 N, float distLen, float3 rayDir, bool hasFarTlas)
+inline float Stage3TraceSpecHitT(
+    float3 posW,
+    float3 N,
+    float distLen,
+    float3 rayDir,
+    bool hasFarTlas,
+    out uint outHitInst)
 {
+    outHitInst = 0xFFFFu;
     float3 V = -rayDir;
     float nDotV = dot(N, V);
     if (nDotV < 0.02f)
@@ -138,9 +301,12 @@ inline float Stage3TraceSpecHitT(float3 posW, float3 N, float distLen, float3 ra
                 rq.CandidateInstanceContributionToHitGroupIndex(),
                 rq.CandidateGeometryIndex());
             uint w0 = t_RageRouting.Load(cRoute * 116u);
-            // Skip invisible MLO portals (0x1000) and shadow-only cards (0x0A00), and alpha-test
-            // cutout foliage/fences so reflection `hitT` rays don't stop on transparent quad edges!
-            if ((w0 & 0x1A00u) == 0u)
+            // Skip invisible MLO portals (0x1000) and shadow-only cards (0x0A00), skip clear
+            // architectural `0x4000` window glass (`3900066b`: lets glossy floors track outdoor
+            // reflection distance instead of locking onto the glass pane!), and alpha-test cutout foliage.
+            bool skipClearGlass = ((w0 & 0x4000u) != 0u)
+                && (RageGlassShadowTransmittance(cRoute, rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics()) > 0.25f);
+            if ((w0 & 0x1A00u) == 0u && !skipClearGlass)
             {
                 float ct = rq.CandidateTriangleRayT();
                 float3 cPos = rray.Origin + R * ct;
@@ -158,7 +324,10 @@ inline float Stage3TraceSpecHitT(float3 posW, float3 N, float distLen, float3 ra
         }
     }
     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    {
+        outHitInst = rq.CommittedInstanceIndex();
         return max(rq.CommittedRayT(), 0.05f);
+    }
     if (hasFarTlas)
     {
         rray.TMin = 100.0f;
@@ -309,7 +478,7 @@ void V2Stage3OpaqueOutCS(
                 -refCamRay.dir,
                 t_RageWetness[px]);
             dAlb = max(refMat.diffuse * (1.0f - refMat.metallic), 0.0001f.xxx);
-            sAlb = lerp(refMat.specularF0, refMat.diffuse, refMat.metallic);
+            sAlb = refMat.specularF0;
             bcNormW = refMat.normalW;
             bcRough = refMat.roughness;
             if (refMat.darnerMatClass == DARNER_BSDF_CLASS_CLEARCOAT && refMat.darnerAux > 0.02f)
@@ -327,16 +496,33 @@ void V2Stage3OpaqueOutCS(
             sAlb = max(u_RRSpecAlbedo[px].rgb, 0.0f.xxx);
         }
         uint opMatId = ((uint)round(saturate(t_RageAlbedo[px].a) * 255.0f)) & 31u;
-        // Match Stock `dlss/rr/convert.rs` & `a944b2f7:@000CB0..@000FD0` on `matId == 6` hair:
-        // 1. Zero sky-miss `hitT = 65504` and bind real skinned hair motion vectors to `u_RRSpecMotionVectors`.
-        // 2. Modulate `u_RRSpecAlbedo` & `u_RRDiffuseAlbedo` by exact `a944b2f7` `hairSpecAO` / `hairDiffAO`
-        //    (`sqrt(hairAO * ssHairVis)`, 5.67x ridge-vs-groove!) so DLSS-RR demodulates the smooth indoor
-        //    lighting field cleanly and preserves razor-sharp 4K vertical hair strands instead of blurring flat!
-        if (opMatId == 6u)
+        // BUG-38 + BUG-38b: Detect flat `matId == 10` bathroom/vanity mirrors AND flat `matId == 0`
+        // gym wall mirrors where upstream NVIDIA PSR replaced Layer 0 with reflected-room guides &
+        // virtual Reverse-Z depth (`ptDepth < hwDepth * 0.995f`). Tag `u_SpecularHitT = -2.0f` and
+        // trace `u_SpecHitInst` so `V2FinalizeRrGuidesCS` applies exact `rr_objects` reflected-object MVs!
+        bool isPsrMirror = ((flags & 16u) == 0u) && (opMatId == 10u || opMatId == 0u) && (ptDepth > 0.0f) && (ptDepth < hwDepth * 0.995f);
+        if (isPsrMirror)
+        {
+            u_SpecularHitT[px] = -2.0f;
+            uint mirHitInst = 0xFFFFu;
+            float3 mPosW;
+            float mDist;
+            if (Stage3ReconstructPosW(px, hwDepth, mPosW, mDist))
+            {
+                Ray mCamRay = Bridge::computeCameraRay(px);
+                float3 mN = RageDecodeGbufOct24Local(t_RageNormals[px].gba);
+                if (dot(mN, -mCamRay.dir) < 0.0f)
+                    mN = -mN;
+                Stage3TraceSpecHitT(mPosW, mN, mDist, mCamRay.dir, false, mirHitInst);
+            }
+            u_SpecHitInst[px] = mirHitInst;
+        }
+        else if (opMatId == 6u)
         {
             // Negative sentinel tells `V2FinalizeRrGuidesCS` to keep exact skinned hair MV and
             // skip the 5x5 `u_SpecularHitT` filter so hair silhouettes never inherit background hitT.
             u_SpecularHitT[px] = -1.0f;
+            u_SpecHitInst[px] = 0xFFFFu;
             u_RRSpecMotionVectors[px] = u_MotionVectors[px].xy;
             uint g8 = (uint)round(saturate(t_RageExtra4[px].g) * 255.0f);
             float hairAO = (float)(g8 & 15u) * (1.0f / 15.0f);
@@ -347,11 +533,10 @@ void V2Stage3OpaqueOutCS(
             float specRoughM = lerp(0.65f * aRaw + 0.55f, 0.16f * aRaw + 1.4f, aRaw);
             float specAO = (1.40f * s + 0.30f) * specRoughM;
             float diffAO = 0.91f * s + 0.195f;
-            // BUG-11: Re-floor modulated dark hair RR albedo guides (`>= 0.035 / 0.025`) so DLSS-RR
-            // demodulation never divides hair radiance by ~0.002 and amplifies 1-px highlights into
-            // sharp white firefly speckles inside DOF-blurred dark hair!
-            dAlb = max(saturate(dAlb * diffAO), 0.035f.xxx);
-            sAlb = max(saturate(sAlb * specAO), 0.025f.xxx);
+            // BUG-11 + Pair A (8c5f9c1c): Keep a modest safety floor (`0.008`) instead of `0.035/0.025`
+            // (which flattened 100% of dark brunette/curly hair groove contrast into a uniform mask!).
+            dAlb = max(saturate(dAlb * diffAO), 0.008f.xxx);
+            sAlb = max(saturate(sAlb * specAO), 0.008f.xxx);
             u_RRDiffuseAlbedo[px] = float4(dAlb, 1.0f);
             u_RRSpecAlbedo[px] = float4(sAlb, 1.0f);
         }
@@ -369,12 +554,14 @@ void V2Stage3OpaqueOutCS(
             float wetCoatRaw = 0.0f;
             float wetPuddleMask = 0.0f;
             float3 wetCoatN = curNR.xyz;
+            float3 coatEnvBrdfOut = float3(0.0f, 0.0f, 0.0f);
             if (isClearcoatMat)
             {
                 uint g2a = (uint)round(saturate(t_RageSpecular[px].a) * 255.0f);
                 bool packed44 = (opMatId == 15u || opMatId == 16u);
                 float4 e3 = t_RageExtra3[px];
                 float4 e4 = t_RageExtra4[px];
+                uint e4gU = (uint)round(saturate(e4.g) * 255.0f);
                 float rawCoat = packed44 ? ((float)(g2a & 0x0Fu) * (1.0f / 15.0f)) : ((float)(g2a & 0x7Fu) * (1.0f / 127.0f));
                 float cw = saturate(rawCoat * (1.0f - saturate(e3.y)));
                 if (cw > 0.02f)
@@ -382,11 +569,32 @@ void V2Stage3OpaqueOutCS(
                     float cr = packed44
                         ? ((float)((g2a >> 4u) & 0x0Fu) * (1.0f / 15.0f))
                         : ((opMatId == 1u) ? saturate(e4.r) : ((opMatId == 14u) ? saturate(e4.a) : saturate(e4.g)));
-                    bool highIor = ((opMatId == 15u || opMatId == 16u) && (((uint)round(saturate(e4.g) * 255.0f) & 128u) != 0u))
-                        || ((opMatId == 1u || opMatId == 13u || opMatId == 14u || opMatId == 17u) && ((g2a & 128u) != 0u));
+                    bool highIor = (opMatId == 15u)
+                        ? (e4gU != 0u)
+                        : (packed44 ? ((e4gU & 128u) != 0u) : ((g2a & 128u) != 0u));
+                    // BUG-64: Decode independent smooth `N_coat` into `specTraceN` AND compute exact retail
+                    // grazing Fresnel `Stage3EnvBRDFApprox2(coatF0, cr, cNoV) * cw` so DLSS-RR demodulates
+                    // bright achromatic sky/street clearcoat reflections cleanly instead of blurring them matte!
+                    Ray ccCamRay = Bridge::computeCameraRay(px);
+                    float3 ccV = -ccCamRay.dir;
+                    if (opMatId == 1u && any(e4.gba > 1e-4f))
+                    {
+                        float3 cn = RageDecodeOct24(e4.gba);
+                        if (all(isfinite(cn)) && dot(cn, curNR.xyz) > 0.25f)
+                            specTraceN = cn;
+                    }
+                    else if (opMatId != 14u)
+                    {
+                        float3 cn = RageDecodeCoatNormalOct16TS(e4.ba, curNR.xyz);
+                        if (all(isfinite(cn)) && dot(cn, curNR.xyz) > 0.25f)
+                            specTraceN = cn;
+                    }
+                    float cNoV = max(dot(specTraceN, ccV), 1e-4f);
+                    float cF0 = highIor ? 0.08f : 0.04f;
+                    coatEnvBrdfOut = Stage3EnvBRDFApprox2(cF0.xxx, max(cr, 0.01f), cNoV) * cw;
                     coatWOut = cw;
-                    coatRoughOut = lerp(curNR.w, min(curNR.w, max(cr, 0.04f)), cw);
-                    coatF0Add = (highIor ? 0.08f : 0.04f) * cw;
+                    coatRoughOut = lerp(curNR.w, min(curNR.w, max(cr, 0.015f)), cw);
+                    coatF0Add = cF0 * cw;
                 }
             }
             else if (opMatId == 7u || opMatId == 18u || opMatId == 19u || opMatId == 20u)
@@ -430,6 +638,12 @@ void V2Stage3OpaqueOutCS(
                     float baseR = clamp(curNR.w, 0.045f, 1.0f);
                     anisoMinRough = clamp(sqrt(max(0.001f, baseR * baseR * (1.0f - anisoAbs))), 0.08f, baseR);
                 }
+                else if (opMatId == 20u)
+                {
+                    // BUG-60 cleanup (`95088e9d`): `matId 20` (`SHEEN_IRIDESCENCE`) derives sheen
+                    // color from `sqrt(baseAlb) * Extra4.a * dryness` (NOT `Extra4.rgb` irid params!).
+                    shCol = sqrt(saturate(t_RageAlbedo[px].rgb)) * saturate(e4S.a) * drynessS;
+                }
                 else
                 {
                     shCol = saturate(e4S.rgb) * drynessS;
@@ -471,19 +685,29 @@ void V2Stage3OpaqueOutCS(
             }
             if ((flags & 16u) == 0u)
             {
-                // Exact `05a8a301`: BentCones occlude the submerged `N_base`/`r_base` substrate on
-                // puddles (`WETCOAT`), NEVER the top flat `r_wet = 0.032` water-film reflection!
-                bcNormW = isClearcoatMat ? specTraceN : curNR.xyz;
-                bcRough = isClearcoatMat ? coatRoughOut : curNR.w;
-                bcCoatW = isClearcoatMat ? coatWOut : 0.0f;
+                // Exact `05a8a301` (`WETCOAT`) & `b2b24814` (`CLEARCOAT`): BentCones occlude the
+                // rough substrate, NEVER the top smooth mirror water-film or car clearcoat!
+                bcNormW = curNR.xyz;
+                bcRough = curNR.w;
+                bcCoatW = 0.0f;
             }
             if (coatWOut > 0.02f && (flags & 16u) == 0u)
             {
-                // BUG-16: Write flat water/coat normal `specTraceN` on `WETCOAT` puddles so
-                // DLSS-RR specular guides match the flat mirror reflection normal instead of bumpy asphalt!
+                // BUG-16 + BUG-64: Write smooth water/coat normal `specTraceN` + grazing Fresnel
+                // `coatEnvBrdfOut` on `CLEARCOAT` (updating BOTH diffuse & specular DLSS-RR guides!).
                 u_RRNormalsAndRoughness[px] = float4(specTraceN, coatRoughOut);
-                sAlb = saturate(max(sAlb, sAlb * (1.0f - coatF0Add) + coatF0Add.xxx));
-                u_RRSpecAlbedo[px] = float4(sAlb, 1.0f);
+                if (isClearcoatMat)
+                {
+                    dAlb = max(dAlb * (1.0f - coatEnvBrdfOut), 0.0001f.xxx);
+                    sAlb = saturate(sAlb * (1.0f - coatEnvBrdfOut) + coatEnvBrdfOut);
+                    u_RRDiffuseAlbedo[px] = float4(dAlb, 1.0f);
+                    u_RRSpecAlbedo[px] = float4(sAlb, 1.0f);
+                }
+                else
+                {
+                    sAlb = saturate(max(sAlb, sAlb * (1.0f - coatF0Add) + coatF0Add.xxx));
+                    u_RRSpecAlbedo[px] = float4(sAlb, 1.0f);
+                }
             }
             else if ((flags & 16u) == 0u && curNR.w < 0.045f)
             {
@@ -497,11 +721,9 @@ void V2Stage3OpaqueOutCS(
             }
             // Exact retail GTA VI `CS_ScreenSpaceBentCones` (`fd6bee808eca9976` -> `*scene+0x10C0` `t67`)
             // cone-cone micro-crevice & POM specular/cavity occlusion (`1cd9bc63:004a30` / `d45b2b89:0055f0`):
-            // BUG-33: NEVER run screen-space `Stage3EvalBentConeSpecOcc` on Ped stencil pixels
-            // (`(stVal & 3u) == 1u`): characters' thin metallic necklaces, watches, buckles & zippers sit
-            // directly on curved animated bodies where 3D BVH already traces reflections and 2D screen-space
-            // BentCones bleeds chest-crevice depth into the 2-px rim, carving a hard black outline!
-            if (opMatId != 21u && opMatId != 22u && opMatId != 29u)
+            // BUG-33 + BUG-64: NEVER run screen-space `Stage3EvalBentConeSpecOcc` on Ped stencil pixels
+            // OR `CLEARCOAT` mirror car panels (prevents dimming grazing clearcoat reflections along creases!).
+            if (opMatId != 21u && opMatId != 22u && opMatId != 29u && !isClearcoatMat)
             {
                 float specMul = 1.0f;
                 uint bcW = 0u, bcH = 0u;
@@ -566,11 +788,12 @@ void V2Stage3OpaqueOutCS(
             // indoors (`stencil bit 3` set).
             if ((flags & 16u) == 0u)
             {
-                // Keep 100% full-res `Stage3TraceSpecHitT` on sharp mirror/chrome/puddle surfaces
-                // (`coatRoughOut < 0.12f`) and 2x2 quarter-rate on semi-gloss surfaces (`0.12..0.65f`,
-                // where `V2FinalizeRrGuides` already averages 4-9 flat-floor hits inside its 5x5 window).
-                bool needSpecHitT = (coatRoughOut < 0.12f)
+                // BUG-51: Trace 100% full-res `Stage3TraceSpecHitT` across the entire `r < 0.45f`
+                // full-SpecMV band (eliminating 21.2% quarter-res glossy coverage holes on curved
+                // cars, chrome, paint & semi-gloss interiors!), using 2x2 only in the `[0.45, 0.65]` fade band.
+                bool needSpecHitT = (coatRoughOut < 0.45f)
                     || (coatRoughOut < 0.65f && ((px.x & 1u) == 0u) && ((px.y & 1u) == 0u));
+                uint hitInst = 0xFFFFu;
                 if (needSpecHitT)
                 {
                     float3 sPosW;
@@ -583,7 +806,7 @@ void V2Stage3OpaqueOutCS(
                             && (((t_RageStencil[px].g >> 3u) & 1u) != 0u);
                         bool sHasFarTlas = ((flags & 8192u) != 0u) && !sIndoorMlo;
                         u_SpecularHitT[px] = Stage3TraceSpecHitT(
-                            sPosW, specTraceN * rsqrt(snLen2), sDist, sCamRay.dir, sHasFarTlas);
+                            sPosW, specTraceN * rsqrt(snLen2), sDist, sCamRay.dir, sHasFarTlas, hitInst);
                     }
                     else
                     {
@@ -594,6 +817,7 @@ void V2Stage3OpaqueOutCS(
                 {
                     u_SpecularHitT[px] = 0.0f;
                 }
+                u_SpecHitInst[px] = hitInst;
             }
         }
         if (matAuditHeatmap)
@@ -608,6 +832,8 @@ void V2Stage3OpaqueOutCS(
     }
     else
     {
+        if ((flags & 16u) == 0u)
+            u_SpecHitInst[px] = 0xFFFFu;
         // Distant opaque surface beyond ~220 m Near TLAS (`hwDepth > 0 && ptDepth == 0`):
         // shade un-fogged direct sun with real Near+Far TLAS shadow trace (`FarSceneBVH`) +
         // live cloud shadow + 128 distant LOD lights (`t_CloudShadowParams[9..]`) + exact `s48`
@@ -624,7 +850,7 @@ void V2Stage3OpaqueOutCS(
             -camRay.dir,
             t_RageWetness[px]);
         dAlb = max(mat.diffuse * (1.0f - mat.metallic), 0.0001f.xxx);
-        sAlb = lerp(mat.specularF0, mat.diffuse, mat.metallic);
+        sAlb = mat.specularF0;
 
         float3 distPosW = float3(0.0f, 0.0f, 0.0f);
         float distLen = 0.0f;
@@ -651,9 +877,10 @@ void V2Stage3OpaqueOutCS(
         {
             uint cp6 = (uint)round(saturate(mat.darnerParam6) * 63.0f);
             coatW = mat.darnerAux;
-            coatRough = max((float)(cp6 & 31u) * (1.0f / 31.0f), 0.04f);
+            float uR = (float)(cp6 & 31u) * (1.0f / 31.0f);
+            coatRough = max(uR * uR, 0.015f);
             coatF0 = ((cp6 & 32u) != 0u) ? 0.08f : 0.04f;
-            coatN = N;
+            coatN = mat.hairHeadNormalW;
         }
         else if (mat.darnerMatClass == DARNER_BSDF_CLASS_WETCOAT && mat.darnerAux > 0.02f)
         {
@@ -679,10 +906,11 @@ void V2Stage3OpaqueOutCS(
             float rawNoL = dot(N, sunDir);
             float nDotL = saturate(rawNoL);
             float sunMinT = (distLen < 40.0f && mat.matId == 5u) ? 0.15f : 0.04f;
+            bool distIsFol = (mat.matId == 5u);
             if (nDotL > 0.0f)
             {
                 float cs = RageEvalCloudShadow(distPosW);
-                if (cs > 0.001f && Stage3TraceSunVisibility(distPosW, N, distLen, sunDir, hasFarTlas, sunMinT))
+                if (cs > 0.001f && Stage3TraceSunVisibility(distPosW, N, distLen, sunDir, hasFarTlas, sunMinT, distIsFol))
                 {
                     // BUG-31: Apply exact retail `a9a0b814cd938ec0` `frontDiffScale` on front-lit
                     // distant `matId == 5` mangrove/palm canopies (previously 2.5x too bright!).
@@ -703,6 +931,13 @@ void V2Stage3OpaqueOutCS(
                         }
                     }
                     direct = brdf * sunIrr * (nDotL * cs);
+                    // BUG-54: Distant traffic sign retroreflection & `matId 25` rainbow diffraction on Direct Sun!
+                    if (mat.darnerMatClass == DARNER_BSDF_CLASS_HAZE && mat.darnerAux > 0.004f)
+                    {
+                        uint rp6 = (uint)round(saturate(mat.darnerParam6) * 63.0f);
+                        if ((rp6 & 48u) == 32u)
+                            direct += Stage3EvalRetroAndDiffraction(N, V, sunDir, dAlb, sAlb, mat.darnerAux, rp6 == 40u, mat.transmissionColor.x) * (sunIrr * cs);
+                    }
                 }
             }
             else if (mat.darnerMatClass == DARNER_BSDF_CLASS_SHEEN && mat.darnerAux > 0.004f)
@@ -711,7 +946,7 @@ void V2Stage3OpaqueOutCS(
                 // transmission on distant `matId == 5` foliage (`dAlb` is unscaled — removed obsolete
                 // `2.5x invFrontScale` that blew out distant coastal islands!).
                 float cs = RageEvalCloudShadow(distPosW);
-                if (cs > 0.001f && Stage3TraceSunVisibility(distPosW, -N, distLen, sunDir, hasFarTlas, sunMinT))
+                if (cs > 0.001f && Stage3TraceSunVisibility(distPosW, -N, distLen, sunDir, hasFarTlas, sunMinT, distIsFol))
                 {
                     float tr = mat.darnerAux;
                     float tr2 = saturate(2.0f * tr);
@@ -778,6 +1013,12 @@ void V2Stage3OpaqueOutCS(
                 float w = 1.0f - x * x;
                 float atten = (w * w * coneAtten) / max(dist2, 0.04f);
                 direct += Stage3EvalDirectBRDF(dAlb, sAlb, mat.roughness, N, V, L) * lw1.rgb * (nDotL * atten);
+                if (mat.darnerMatClass == DARNER_BSDF_CLASS_HAZE && mat.darnerAux > 0.004f)
+                {
+                    uint rp6 = (uint)round(saturate(mat.darnerParam6) * 63.0f);
+                    if ((rp6 & 48u) == 32u)
+                        direct += Stage3EvalRetroAndDiffraction(N, V, L, dAlb, sAlb, mat.darnerAux, rp6 == 40u, mat.transmissionColor.x) * (lw1.rgb * atten);
+                }
             }
         }
 
@@ -800,7 +1041,17 @@ void V2Stage3OpaqueOutCS(
                 ? RageEvalBentConeDiffuseMicroVis(px, N, mat.matId, mat.darnerAux, distLen)
                 : 1.0f;
             float mloSkyAtten = nearMloMiss ? 0.04f : 1.0f;
-            skyDiff = (1.0f - envBrdf) * hemiSky * dAlb * (hemiVis * distBentVis * s48Scale * mloSkyAtten);
+            // BUG-52: Match `StandardBSDF.hlsli` energy conservation (`frontDiffScale`) on distant
+            // `matId == 5` foliage sky IBL so far tree crowns match near canopies across the 220 m seam!
+            float distSkyFrontScale = 1.0f;
+            if (mat.darnerMatClass == DARNER_BSDF_CLASS_SHEEN && mat.darnerAux > 0.004f)
+            {
+                float tr2 = saturate(2.0f * mat.darnerAux);
+                float uI = exp2((0.09137069f * tr2 * tr2 - 0.09617967f) / max(1e-4f, 0.2f * mat.darnerAux));
+                float bTI = 0.25f * uI * (uI * uI + 3.0f);
+                distSkyFrontScale = 1.0f - min(bTI * 0.55f, 0.42f);
+            }
+            skyDiff = (1.0f - envBrdf) * hemiSky * dAlb * (hemiVis * distBentVis * distSkyFrontScale * s48Scale * mloSkyAtten);
             float3 reflDir = reflect(camRay.dir, N);
             if (reflDir.z < 0.02f)
                 reflDir = normalize(float3(reflDir.xy, 0.02f));

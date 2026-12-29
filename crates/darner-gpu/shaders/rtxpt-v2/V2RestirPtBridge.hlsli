@@ -705,7 +705,7 @@ inline RAB_Surface PtBuildHitSurface(RAB_RayPayload rp, float3 rayOrigin, float3
                         ? ((mId == 5u) ? saturate(g2.a) : (saturate(g2.a) * 0.45f))
                         : 0.0f;
                     mat.transmissionColor = mat.diffuse;
-                    mat.emissive = gEmissive ? min(RageDecodeRgb9e5(e4), 50.0f.xxx) : float3(0.0f, 0.0f, 0.0f);
+                    mat.emissive = gEmissive ? min(RageDecodeRgb9e5(e4), 65000.0f.xxx) : float3(0.0f, 0.0f, 0.0f);
                     const bool hasAnalyticOcean2 = (g_MiniConst.params2.z & 2052u) != 0u;
                     const float waterZRel2 = asfloat(g_MiniConst.params3.x);
                     bool waterBehindThisGlass = hasAnalyticOcean2
@@ -808,7 +808,10 @@ inline RAB_Surface PtBuildHitSurface(RAB_RayPayload rp, float3 rayOrigin, float3
     sd.faceNCorrected = faceN;
     sd.N = mat.normalW;
     float termK = (mat.translucency > 0.0f || mat.matId == 6u) ? 0.0f : ((mat.matId == 29u) ? 0.10f : 0.03f);
-    sd.SetGeometryNormalAndShadowTerminatorK((mat.darnerMatClass == DARNER_BSDF_CLASS_WETCOAT) ? mat.hairHeadNormalW : faceN, termK);
+    sd.SetGeometryNormalAndShadowTerminatorK(
+        (mat.darnerMatClass == DARNER_BSDF_CLASS_WETCOAT || mat.darnerMatClass == DARNER_BSDF_CLASS_CLEARCOAT)
+            ? mat.hairHeadNormalW : faceN,
+        termK);
     float3 surfTangent = perp_stark(sd.N);
     bool hasCustomTangent = (mat.darnerMatClass == DARNER_BSDF_CLASS_HAIR) || (abs(mat.anisotropy) > 0.01f);
     if (hasCustomTangent)
@@ -827,11 +830,10 @@ inline RAB_Surface PtBuildHitSurface(RAB_RayPayload rp, float3 rayOrigin, float3
     sd.shadingFlags.setActiveLobes((uint)LobeType::All);
     if (abs(mat.anisotropy) > 0.01f)
     {
-        float encEta = 3.0f + clamp(mat.anisotropy, -0.95f, 0.95f);
-        if (!(mat.translucency > 0.0f) && !sd.frontFacing)
-            sd.SetIoR(1.0f, (lpfloat)encEta);
-        else
-            sd.SetIoR((lpfloat)encEta, 1.0f);
+        // BUG-34 + BUG-60: Always store signed Heitz anisotropy in `interiorIoR` (`ior.y = 4.0 + aniso`)
+        // so `HandleNestedDielectrics::SetExteriorIoR` never wipes front-facing anisotropy!
+        float encEta = 4.0f + clamp(mat.anisotropy, -0.95f, 0.95f);
+        sd.SetIoR(1.0f, (lpfloat)encEta);
     }
     else
     {
@@ -854,7 +856,7 @@ inline RAB_Surface PtBuildHitSurface(RAB_RayPayload rp, float3 rayOrigin, float3
     surf._isEmpty = false;
     surf._viewDepth = length(posW);
     surf._planeHash = 0u;
-    surf._eta = 1.0f / 1.5f;
+    surf._eta = sd.GetEta();
     surf._data = bsdfData;
     return surf;
 }

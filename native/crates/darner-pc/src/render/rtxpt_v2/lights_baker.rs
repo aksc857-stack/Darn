@@ -1878,7 +1878,7 @@ impl LightsBaker {
                 debug_draw_tile_lights: 0,
                 update_counter: self.update_counter,
                 debug_draw_frustum: 0,
-                importance_boost_intensity_delta: 0.0,
+                importance_boost_intensity_delta: 6.0,
                 importance_boost_frustum_mul: 0.0,
                 importance_boost_frustum_fade_distance: 10.0,
                 light_cluster_brightness_exponent: 0.5,

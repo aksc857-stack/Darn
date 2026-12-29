@@ -762,6 +762,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                             depth: v2_depth,
                             motion_vectors: v2_mv,
                             color_is_title_srv,
+                            mv_is_title_srv,
                             mv_scale_override,
                             guides,
                             ..
@@ -771,16 +772,15 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                                     asked.rays = Some(feature(ngx, asked.flags, list.as_raw(), most, output, auto_exposure, true)?);
                                 }
                                 let f = asked.rays.as_ref().ok_or("it is not made")?;
-                                // BUG-11: Run Stock's exact `rr::light` lone-spark suppression &
-                                // `DLSS.Input.Bias.Current.Color.Mask` on Arch 2A `color` (matches
-                                // Stock `dlss.rs:895-897` 1:1 to suppress 1-px hair & DOF fireflies!).
-                                let clean = if color_is_title_srv && hdr && rr::raw() {
-                                    rr::light(&renderer.device, list, &color, masks[0].as_deref(), render)
-                                } else {
-                                    None
-                                };
+                                // 3900066b (Floor/Wall Roughness Preservation): Do NOT run Stock's `rr::light`
+                                // (`SPARK = 4.0` temporal-history-wipe heuristic) on raw 1-spp RTXPT v2 HDR input!
+                                // `rr_light.hlsl` misclassifies legitimate 1-spp glossy specular hits (`luma = 5..17`
+                                // surrounded by dark 1-spp samples) as fireflies and sets `Bias.Current.Color.Mask = 0.85`,
+                                // forcing DLSS-RR to discard temporal history and blur across roughness & bump edges.
+                                // `V2Stage3OpaqueOut` already sanitizes NaN/Inf/negatives; pass GTA VI's native
+                                // `masks[0]` (when present) directly to `DLSS.Input.Bias.Current.Color.Mask`.
                                 let map = Map(f.params as *mut Params);
-                                map.resource(c"Color", clean.as_ref().map_or(v2_color.as_raw(), |c| c[0].as_raw()));
+                                map.resource(c"Color", v2_color.as_raw());
                                 map.resource(c"Output", between.as_ref().unwrap_or(&out.resource).as_raw());
                                 map.resource(c"Depth", v2_depth.as_raw());
                                 map.resource(c"MotionVectors", v2_mv.as_raw());
@@ -789,13 +789,15 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                                 map.resource(c"DLSS.Input.SpecularAlbedo", guides.specular_albedo.as_raw());
                                 map.resource(c"GBuffer.Normals", guides.normals.as_raw());
                                 map.resource(c"GBuffer.Roughness", std::ptr::null_mut());
-                                map.resource(c"DLSSD.SpecularHitDistance", std::ptr::null_mut());
+                                // BUG-51: Match Stock `dlss.rs`: bind `DLSSD.SpecularHitDistance` ONLY when
+                                // `GBuffer.SpecularMvec` is suppressed (e.g. exact-camera mismatch or reset frame).
+                                map.resource(c"DLSSD.SpecularHitDistance", guides.specular_hit_distance.as_ref().map_or(std::ptr::null_mut(), |h| h.as_raw()));
                                 map.resource(c"GBuffer.SpecularMvec", guides.specular_motion.as_ref().map_or(std::ptr::null_mut(), |m| m.as_raw()));
                                 map.resource(c"DLSSD.ScreenSpaceSubsurfaceScatteringGuide", guides.sss_guide.as_ref().map_or(std::ptr::null_mut(), |s| s.as_raw()));
                                 // BUG-11: Bind exact NGX keys `DLSSD.ColorBeforeTransparency` & `DLSSD.DepthOfFieldGuide`.
                                 map.resource(c"DLSSD.ColorBeforeTransparency", guides.color_before_transparency.as_ref().map_or(std::ptr::null_mut(), |c| c.as_raw()));
                                 map.resource(c"DLSSD.DepthOfFieldGuide", guides.dof_guide.as_ref().map_or(std::ptr::null_mut(), |d| d.as_raw()));
-                                map.resource(c"DLSS.Input.Bias.Current.Color.Mask", clean.as_ref().map_or(std::ptr::null_mut(), |c| c[1].as_raw()));
+                                map.resource(c"DLSS.Input.Bias.Current.Color.Mask", masks[0].as_ref().map_or(std::ptr::null_mut(), |m| m.resource.as_raw()));
                                 let w2v = guides.view.world_to_view;
                                 let mut of_world = w2v;
                                 for (axis, to) in of_world[3][..3].iter_mut().enumerate() {
@@ -828,6 +830,12 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                                     &guides.specular_albedo,
                                     &guides.normals,
                                 ];
+                                if !mv_is_title_srv {
+                                    guide_res.push(&v2_mv);
+                                }
+                                if let Some(ref sh) = guides.specular_hit_distance {
+                                    guide_res.push(sh);
+                                }
                                 if let Some(ref sm) = guides.specular_motion {
                                     guide_res.push(sm);
                                 }

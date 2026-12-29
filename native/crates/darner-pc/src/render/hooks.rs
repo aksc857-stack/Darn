@@ -369,7 +369,10 @@ extern "system" fn before(first: usize, which: u32, second: usize, third: u64) {
         unsafe { r.barriers() };
         if p.goes == Goes::Ends {
             // SAFETY: as above, in front of the engine's own list still.
-            unsafe { r.skin_is_over() };
+            unsafe {
+                r.skin_is_over();
+                r.dof_is_over();
+            }
             r.segment();
         }
     });

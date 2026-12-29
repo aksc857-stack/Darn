@@ -649,12 +649,21 @@ pub(crate) unsafe fn intercept_dispatch(
                     });
                 }
             }
-        } else if matches!(hash, 0x1069_ceb5_74bc_92ca | 0x0687_86c4_b7e0_4851) && super::arch2a_enabled() {
-            // Forward glass reflection resolve (`roots[1]` entries 10 & 11 = `80*4 / 32`, `88*4 / 32`).
+        } else if matches!(
+            hash,
+            0x1069_ceb5_74bc_92ca | 0x0687_86c4_b7e0_4851 | 0x3499_2f2b_65a7_89a5
+        ) && super::arch2a_enabled() {
+            // Forward glass reflection resolve (`roots[1]` entries 10 & 11 on `1069ceb5`/`068786c4`,
+            // or entries 17 & 19 on `34992f2b65a789a5` `CS_TemporalResolve1_Alpha`).
+            let uav_slots: [u32; 2] = if hash == 0x3499_2f2b_65a7_89a5 {
+                [17u32, 19u32]
+            } else {
+                [10u32, 11u32]
+            };
             // Include read-dependency textures (`glass_layer`, `water_tex`, `water_depth`, `scene_depth`)
             // in `used` so Native's layout tracker guarantees `Layout::Home` before SRV reads!
             // SAFETY: caller's contract.
-            let targets: Vec<Arc<Tex>> = [10u32, 11u32]
+            let targets: Vec<Arc<Tex>> = uav_slots
                 .into_iter()
                 .filter_map(|e| unsafe { read_tex_uav(rec, pipe, 1, e) }.map(|(t, _)| t))
                 .collect();
@@ -913,27 +922,51 @@ unsafe fn handle_stage3_opaque(rec: &mut Recorder) -> InterceptAction {
     let r = rec.shared();
     // SAFETY: caller's contract.
     let (g0, g1, g2, e3, e4, w5, st, im, bent_cones, scene_depth, shadow_tbl, sss_prof, s3_light_recs, s3_light_cols, hair_luts) = unsafe {
-        // Capture mat tuning (+0x2C0 = entry 22, +0x124..+0x148 including cloth +0x13C/+0x140),
-        // BentCones specOccStrength (+0x228), and POM depth scale (+0x300 = entry 24, +0x134).
-        let mut mt_buf = [0u8; 0x150];
-        if read_cbv_bytes(rec, Pipe::Graphics, 0, 22, &mut mt_buf) {
-            let rr = f32::from_le_bytes(mt_buf[0x124..0x128].try_into().unwrap());
-            let ri = f32::from_le_bytes(mt_buf[0x12C..0x130].try_into().unwrap());
-            let cloth_rough = f32::from_le_bytes(mt_buf[0x13C..0x140].try_into().unwrap());
-            let cloth_desat = f32::from_le_bytes(mt_buf[0x140..0x144].try_into().unwrap());
-            let ir = f32::from_le_bytes(mt_buf[0x144..0x148].try_into().unwrap());
-            frame_inputs::note_mat_tuning_cbv(rr, ri, ir);
-            frame_inputs::note_cloth_tuning_cbv(cloth_rough, cloth_desat);
-        }
+        // Capture mat tuning (+0x2C0 = entry 22: glintScale +0x120, retro +0x124..+0x130, cloth +0x13C/+0x140,
+        // iridFade +0x144, diffraction +0x150/+0x154, BentCones specOccStrength +0x228),
+        // POM/glint/diffraction tuning (+0x300 = entry 24, +0x134..+0x694),
+        // and Deliot-Heitz metallic flake glint profiles (+0x16A0 = entry 181, 768 B).
         let mut bc_buf = [0u8; 0x22C];
         if read_cbv_bytes(rec, Pipe::Graphics, 0, 22, &mut bc_buf) {
+            let glint_scale = f32::from_le_bytes(bc_buf[0x120..0x124].try_into().unwrap());
+            let rr = f32::from_le_bytes(bc_buf[0x124..0x128].try_into().unwrap());
+            let prism_r = f32::from_le_bytes(bc_buf[0x128..0x12C].try_into().unwrap());
+            let ri = f32::from_le_bytes(bc_buf[0x12C..0x130].try_into().unwrap());
+            let prism_i = f32::from_le_bytes(bc_buf[0x130..0x134].try_into().unwrap());
+            let cloth_rough = f32::from_le_bytes(bc_buf[0x13C..0x140].try_into().unwrap());
+            let cloth_desat = f32::from_le_bytes(bc_buf[0x140..0x144].try_into().unwrap());
+            let ir = f32::from_le_bytes(bc_buf[0x144..0x148].try_into().unwrap());
+            let diff_cone = f32::from_le_bytes(bc_buf[0x150..0x154].try_into().unwrap());
+            let diff_fres = f32::from_le_bytes(bc_buf[0x154..0x158].try_into().unwrap());
             let bc_str = f32::from_le_bytes(bc_buf[0x228..0x22C].try_into().unwrap());
+            frame_inputs::note_mat_tuning_cbv(rr, ri, ir);
+            frame_inputs::note_cloth_tuning_cbv(cloth_rough, cloth_desat);
+            frame_inputs::note_glint_and_prism_2c0(glint_scale, prism_r, prism_i, diff_cone, diff_fres);
             frame_inputs::note_bent_cone_spec_strength(bc_str);
         }
-        let mut pom_buf = [0u8; 0x140];
-        if read_cbv_bytes(rec, Pipe::Graphics, 0, 24, &mut pom_buf) {
-            let pom = f32::from_le_bytes(pom_buf[0x134..0x138].try_into().unwrap());
+        let mut cb300_buf = [0u8; 0x694];
+        if read_cbv_bytes(rec, Pipe::Graphics, 0, 24, &mut cb300_buf) {
+            let pom = f32::from_le_bytes(cb300_buf[0x134..0x138].try_into().unwrap());
             frame_inputs::note_pom_depth_scale(pom);
+            let retro_tilt = f32::from_le_bytes(cb300_buf[0x630..0x634].try_into().unwrap());
+            let wet_t0 = f32::from_le_bytes(cb300_buf[0x650..0x654].try_into().unwrap());
+            let wet_t1 = f32::from_le_bytes(cb300_buf[0x654..0x658].try_into().unwrap());
+            let min_fade = f32::from_le_bytes(cb300_buf[0x658..0x65C].try_into().unwrap());
+            let near_start = f32::from_le_bytes(cb300_buf[0x668..0x66C].try_into().unwrap());
+            let near_width = f32::from_le_bytes(cb300_buf[0x66C..0x670].try_into().unwrap());
+            let far_end = f32::from_le_bytes(cb300_buf[0x670..0x674].try_into().unwrap());
+            let far_width = f32::from_le_bytes(cb300_buf[0x674..0x678].try_into().unwrap());
+            let diff_gap = f32::from_le_bytes(cb300_buf[0x684..0x688].try_into().unwrap());
+            let diff_slit = f32::from_le_bytes(cb300_buf[0x688..0x68C].try_into().unwrap());
+            let diff_n = u32::from_le_bytes(cb300_buf[0x690..0x694].try_into().unwrap());
+            frame_inputs::note_glint_and_prism_300(
+                retro_tilt, wet_t0, wet_t1, min_fade, near_start, near_width, far_end, far_width,
+                diff_gap, diff_slit, diff_n,
+            );
+        }
+        let mut glint_profs_buf = [0u8; 768];
+        if read_cbv_bytes(rec, Pipe::Graphics, 0, 181, &mut glint_profs_buf) {
+            frame_inputs::note_glint_profiles_cbv(&glint_profs_buf);
         }
         // Capture retail `TL_PS_PBR_MATERIAL_STANDARD` (`1cd9bc634417a981:0x4dbc-0x4df8`) live
         // albedo-free neutral diffuse reference reflectance `s0 = CBV[*scene + 0x1640][+0x40]` AND

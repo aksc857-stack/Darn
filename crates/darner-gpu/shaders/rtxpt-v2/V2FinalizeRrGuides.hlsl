@@ -18,6 +18,60 @@
 // Snapshot of Frame-N complete post-Stage-9 HDR `primary_color` (sky, 4K clouds, blimp, harbor
 // beacons, coronas, glass, fog) for Frame N+1 Far-SSR water reflections across ALL Arch 2A modes!
 RWTexture2D<float4> u_PrevPostStage9Hdr : register(u75);
+// BUG-51: Opaque `spec_hit_inst` (`R16_UINT`) at `u3`; glass `glass_hit_inst` (`R16_UINT`) bound
+// on `u_Throughput` (`u4`); water `water_hit_inst` (`R16_UINT`) bound on `t_EnvLookupMap` (`t18`);
+// Stock `rr_objects` `instance_pairs` (`ByteAddressBuffer`) bound on `t_RageRouting` (`t1`).
+RWTexture2D<uint> u_SpecHitInst : register(u3);
+
+// Exact 1:1 port of Stock `rr_motion.hlsl:62-116` (`reflected_object_motion`):
+// Computes the world-space displacement (mirrored across the reflecting surface normal `N`) from
+// THIS frame's virtual reflected point BACK to the PREVIOUS frame's virtual reflected point when
+// the reflection ray hit a moving TLAS instance (car, ped, boat). Identically 0 for static objects!
+inline float3 FinalizeReflectedObjectShiftW(
+    float3 surfPosW,
+    float3 camDir,
+    float3 N,
+    float  hitT,
+    uint   hitInst,
+    bool   hasPairs,
+    float3 eyeStep)
+{
+    if (!hasPairs || hitInst >= 32767u || !(hitT > 0.0f) || hitT >= 65000.0f)
+        return float3(0.0f, 0.0f, 0.0f);
+    uint pairCount = t_RageRouting.Load(0u);
+    if (hitInst >= pairCount)
+        return float3(0.0f, 0.0f, 0.0f);
+    if (dot(camDir, N) >= 0.0f)
+        return float3(0.0f, 0.0f, 0.0f);
+
+    float3 hitAt = surfPosW + reflect(camDir, N) * hitT;
+    uint pairOff = 16u + 96u * hitInst;
+    float4 now[3];
+    float4 before[3];
+    [unroll]
+    for (uint r = 0u; r < 3u; ++r)
+    {
+        now[r] = asfloat(t_RageRouting.Load4(pairOff + 16u * r));
+        before[r] = asfloat(t_RageRouting.Load4(pairOff + 48u + 16u * r));
+    }
+    float3 offset = hitAt - float3(now[0].w, now[1].w, now[2].w);
+    float3 c0 = cross(now[1].xyz, now[2].xyz);
+    float volume = dot(now[0].xyz, c0);
+    if (!(abs(volume) > 1e-12f))
+        return float3(0.0f, 0.0f, 0.0f);
+    float3 local = (c0 * offset.x
+        + cross(now[2].xyz, now[0].xyz) * offset.y
+        + cross(now[0].xyz, now[1].xyz) * offset.z) / volume;
+    float3 was = float3(
+        dot(before[0].xyz, local) + before[0].w,
+        dot(before[1].xyz, local) + before[1].w,
+        dot(before[2].xyz, local) + before[2].w);
+    float3 shift = was - hitAt + eyeStep;
+    float reach = length(shift);
+    if (!(reach > 1e-4f * (1.0f + length(hitAt))) || reach > 4.0f || !all(isfinite(shift)))
+        return float3(0.0f, 0.0f, 0.0f);
+    return shift - 2.0f * N * dot(N, shift);
+}
 
 inline float3 FinalizeEnvBRDF(float3 specColor, float alpha, float nDotV)
 {
@@ -101,6 +155,10 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     bool hasWater = (flags & 4u) != 0u;
     bool ptWaterRefl = (flags & 8u) != 0u;
     bool hasGlassLayer = (flags & 128u) != 0u;
+    bool hasObjectPairs = (flags & (1u << 22u)) != 0u;
+    bool hasFreshGlassHitT = (flags & (1u << 23u)) != 0u;
+    bool hasFreshWaterHitT = (flags & (1u << 24u)) != 0u;
+    float3 objEyeStep = asfloat(g_MiniConst.params3.xyz);
 
     float2 mvScale = asfloat(g_MiniConst.params1.xy);
     float2 invMvScale = float2(
@@ -109,6 +167,10 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     float2 rawTitleMv = t_RageMotion[px];
     if (!all(isfinite(rawTitleMv)))
         rawTitleMv = float2(0.0f, 0.0f);
+    // BUG-38: Copy GTA VI's exact `rawTitleMv` into `u_MotionVectors` (same `R16G16_FLOAT` format
+    // & title MV scale) for all non-PSR pixels; flat `matId == 10` PSR mirror pixels overwrite
+    // `u_MotionVectors[px]` below with exact `fin_cb_gpu`-synced virtual room motion vectors!
+    u_MotionVectors[px] = float4(rawTitleMv, 0.0f, 0.0f);
 
     bool glassInFront = false;
     float glassDepth = 0.0f;
@@ -147,9 +209,48 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     //     collapse (unsigned `length(Nq - N)/dp` collapsed `4 m` flat-floor reflections to `8 cm`!).
     if (hwDepth > 0.0f && !waterInFront && !glassInFront)
     {
+        // BUG-38 + BUG-38b: Flat `matId == 10` / `matId == 0` PSR mirror pixel (`u_SpecularHitT < -1.5f`
+        // set by `V2Stage3OpaqueOut`): `u_Depth[px]` holds the exact Reverse-Z virtual depth of the
+        // reflected room; compute exact virtual MV + `rr_objects` reflected-object shift (`u_SpecHitInst`)
+        // in `fin_cb_gpu`'s `TOLD.cameras` cadence and write BOTH `u_MotionVectors` & `u_RRSpecMotionVectors`!
+        float rawHitTSentinel = u_SpecularHitT[px];
+        if (rawHitTSentinel < -1.5f)
+        {
+            u_SpecularHitT[px] = 0.0f;
+            float psrD = u_Depth[px];
+            float3 psrPosW;
+            float psrDist;
+            float2 psrMv = rawTitleMv;
+            if (psrD > 1e-6f && FinalizeReconstructPosAndDist(px, psrD, psrPosW, psrDist))
+            {
+                float3 psrShiftW = float3(0.0f, 0.0f, 0.0f);
+                uint psrInst = hasObjectPairs ? u_SpecHitInst[px] : 0xFFFFu;
+                float mirDist;
+                float3 mirPosW;
+                if (psrInst < 32767u && FinalizeReconstructPosAndDist(px, hwDepth, mirPosW, mirDist))
+                {
+                    Ray psrCamRay = Bridge::computeCameraRay(px);
+                    float3 mirN = RageDecodeGbufOct24Local(t_RageNormals[px].gba);
+                    if (dot(mirN, -psrCamRay.dir) < 0.0f)
+                        mirN = -mirN;
+                    float mirHitT = max(psrDist - mirDist, 0.05f);
+                    psrShiftW = FinalizeReflectedObjectShiftW(
+                        mirPosW, psrCamRay.dir, mirN, mirHitT, psrInst, hasObjectPairs, objEyeStep);
+                }
+                psrMv = PixelDeltaToTitleMv(
+                    Bridge::computeMotionVector(psrPosW, psrPosW + psrShiftW).xy, invMvScale);
+            }
+            else if (psrD > 0.0f && psrD <= 1e-6f)
+            {
+                psrMv = PixelDeltaToTitleMv(Bridge::computeSkyMotionVector(px).xy, invMvScale);
+            }
+            u_MotionVectors[px] = float4(psrMv, 0.0f, 0.0f);
+            u_RRSpecMotionVectors[px] = psrMv;
+            return;
+        }
         // BUG-11: Hair (`matId == 6`) marks `u_SpecularHitT < 0` in `V2Stage3OpaqueOut` so
         // skinned hair keeps exact surface MV and never pulls adjacent background `hitT` via 5x5.
-        if (u_SpecularHitT[px] < 0.0f)
+        if (rawHitTSentinel < 0.0f)
         {
             u_SpecularHitT[px] = 0.0f;
             u_RRSpecMotionVectors[px] = rawTitleMv;
@@ -186,51 +287,52 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         float hitTSum = 0.0f;
         uint hitCnt = 0u;
         uint farCnt = 0u;
-        // BUG-38: On sharp flat mirrors & smooth chrome (`rough < 0.06f`, traced at full 1:1
-        // resolution in `V2Stage3OpaqueOut`), use exact center `u_SpecularHitT[px]` directly
-        // instead of 5x5 box-averaging across reflected lattice/hook/wall silhouettes!
-        float centerHitT = u_SpecularHitT[px];
-        if (rough < 0.06f && isfinite(centerHitT) && centerHitT > 0.05f)
-        {
-            if (centerHitT >= 65000.0f)
-                farCnt = 1u;
-            else
-            {
-                hitTSum = centerHitT;
-                hitCnt = 1u;
-            }
-        }
-        else
+        uint bestHitInst = hasObjectPairs ? u_SpecHitInst[px] : 0xFFFFu;
+        int bestInstDist2 = (bestHitInst < 32767u) ? 0 : 99;
+        // BUG-51: Run Stock `rr_motion.hlsl:119-160` 5x5 `neighbourhood_distance` + sky majority
+        // vote for ALL non-PSR opaque glossy pixels (including puddles `0.032`, car clearcoat `0.04`,
+        // and chrome `0.045`; flat `matId == 10` PSR mirrors already returned above!).
+        [unroll]
+        for (int dy = -2; dy <= 2; ++dy)
         {
             [unroll]
-            for (int dy = -2; dy <= 2; ++dy)
+            for (int dx = -2; dx <= 2; ++dx)
             {
-                [unroll]
-                for (int dx = -2; dx <= 2; ++dx)
+                int2 q = clamp(int2(px) + int2(dx, dy), int2(0, 0), maxPx);
+                float dq = abs(t_RageDepth[q]);
+                if (!(dq > 0.0f) || abs(dq - hwDepth) > depthTol)
+                    continue;
+                float4 nrq = u_RRNormalsAndRoughness[q];
+                float3 Nq = nrq.xyz;
+                float nqLen2 = dot(Nq, Nq);
+                if (nqLen2 <= 1e-6f)
+                    continue;
+                Nq *= rsqrt(nqLen2);
+                if (dot(N, Nq) < 0.90f)
+                    continue;
+                float hq = u_SpecularHitT[q];
+                if (!isfinite(hq) || !(hq > 0.05f))
+                    continue;
+                if (hq >= 65000.0f)
                 {
-                    int2 q = clamp(int2(px) + int2(dx, dy), int2(0, 0), maxPx);
-                    float dq = abs(t_RageDepth[q]);
-                    if (!(dq > 0.0f) || abs(dq - hwDepth) > depthTol)
-                        continue;
-                    float4 nrq = u_RRNormalsAndRoughness[q];
-                    float3 Nq = nrq.xyz;
-                    float nqLen2 = dot(Nq, Nq);
-                    if (nqLen2 <= 1e-6f)
-                        continue;
-                    Nq *= rsqrt(nqLen2);
-                    if (dot(N, Nq) < 0.90f)
-                        continue;
-                    float hq = u_SpecularHitT[q];
-                    if (!isfinite(hq) || !(hq > 0.05f))
-                        continue;
-                    if (hq >= 65000.0f)
+                    ++farCnt;
+                }
+                else
+                {
+                    hitTSum += hq;
+                    ++hitCnt;
+                    if (hasObjectPairs && bestInstDist2 > 0)
                     {
-                        ++farCnt;
-                    }
-                    else
-                    {
-                        hitTSum += hq;
-                        ++hitCnt;
+                        int d2 = dx * dx + dy * dy;
+                        if (d2 < bestInstDist2)
+                        {
+                            uint qi = u_SpecHitInst[q];
+                            if (qi < 32767u)
+                            {
+                                bestHitInst = qi;
+                                bestInstDist2 = d2;
+                            }
+                        }
                     }
                 }
             }
@@ -250,13 +352,16 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
 
         float hitT = hitTSum / float(hitCnt);
         float3 virtualPos = opaqueRay.origin + opaqueRay.dir * (surfDist + hitT);
-        float2 virtMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(virtualPos, virtualPos).xy, invMvScale);
-        // BUG-16: Carry moving-reflector object velocity (`rawTitleMv - surfCamMv`) onto near
-        // reflections of moving cars/characters (0 on static world geometry!).
-        float2 surfCamMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(posW, posW).xy, invMvScale);
-        float2 objVel = rawTitleMv - surfCamMv;
-        float objW = saturate(1.0f / (1.0f + hitT * 0.25f));
-        u_RRSpecMotionVectors[px] = lerp(rawTitleMv, virtMv + objVel * objW, specWeight);
+        // BUG-51: NEVER add reflector `objVel` (`rawTitleMv - surfCamMv`) onto `virtMv` — while
+        // driving with chase-cam, `objVel` is `-surfCamMv`, canceling 50-80% of the world's real
+        // reflection velocity! Instead match Stock `rr_motion.hlsl`: add ONLY mirrored reflected-object
+        // velocity (`FinalizeReflectedObjectShiftW`) when the reflection hits a moving instance!
+        float3 mirroredShiftW = FinalizeReflectedObjectShiftW(
+            posW, opaqueRay.dir, N, hitT, bestHitInst, hasObjectPairs, objEyeStep);
+        float2 virtMv = PixelDeltaToTitleMv(
+            Bridge::computeMotionVector(virtualPos, virtualPos + mirroredShiftW).xy,
+            invMvScale);
+        u_RRSpecMotionVectors[px] = lerp(rawTitleMv, virtMv, specWeight);
         return;
     }
 
@@ -278,7 +383,9 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         float gl2 = dot(gn, gn);
         float3 glassNorm = (gl2 > 1e-8f) ? (gn * rsqrt(gl2)) : float3(0.0f, 0.0f, 1.0f);
         float glassRoughRaw = float((glassWord.x >> 24u) & 31u) * (1.0f / 31.0f);
-        float glassRough = clamp(glassRoughRaw, 0.02f, 1.0f);
+        // BUG-61: Match Stock `rr_glass.hlsl:70,143` — preserve exact `glassRoughRaw` down to `0.0`
+        // on clear non-frosted storefront/car glass instead of flooring at `0.02 / 0.045`!
+        float glassRough = saturate(glassRoughRaw);
 
         // BUG-24 + BUG-25: Tighten `isCoplanar` to genuinely coplanar overlays (`0.3%` depth = 3 cm at 10 m,
         // NOT `1.5%` = 15-45 cm which misclassified building windows, car windows, and car headlight lenses
@@ -325,14 +432,10 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
             : glassNorm;
 
         float nDotV = saturate(dot(glassNorm, -camRay.dir));
-        // BUG-24 + BUG-29: Match Native Stock `rr_glass.hlsl:143` (do NOT zero `rrGlassRough = 0.0f`
-        // without `DLSS.TransparencyLayer` — `0.0f` disables DLSS-RR spatial denoising on smooth glass,
-        // causing raw speckles on terrariums, glass tables, and car headlights!). Keep `>= 0.045f`.
-        float glassFrosted = smoothstep(0.45f, 0.75f, glassRough);
-        float rrGlassRough = isFrostedCoplanar ? glassRough : max(glassRough, 0.045f);
-        float3 specGuide = FinalizeEnvBRDF(0.04f.xxx, rrGlassRough * rrGlassRough, nDotV);
-        float glassSpecFloor = 0.25f * (1.0f - glassFrosted);
-        specGuide = max(specGuide, glassSpecFloor.xxx);
+        // BUG-24 + BUG-29b + BUG-61: Match Native Stock `rr_glass.hlsl:70,143` 1:1 (`rrGlassRough = glassRough`
+        // down to `0.0` on clear storefront/window glass, zero artificial `0.045` blur footprint!).
+        float rrGlassRough = glassRough;
+        float3 specGuide = FinalizeEnvBRDF(0.04f.xxx, max(rrGlassRough * rrGlassRough, 1e-4f), nDotV);
 
         float2 glassSpecMv = rawTitleMv;
         float glassSpecHitT = 0.0f;
@@ -345,9 +448,9 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         {
             float3 glassPanePos = camRay.origin + camRay.dir * glassDist;
             float2 glassPaneMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(glassPanePos, glassPanePos).xy, invMvScale);
-            // BUG-24: Moving car windows carry vehicle object velocity! When opaque cabin geometry
-            // sits close behind the glass (`< 2.5 m`), `rawTitleMv - behindCamMv` is identically 0
-            // on static buildings/tables and equals the exact vehicle pixel velocity on moving cars!
+            // BUG-24 + BUG-51: Carry vehicle pane velocity ONLY onto `glassPaneMv` (the matte/miss
+            // surface fallback — NEVER onto `virtMv`!), using pixel-space clamp `16384.0f` (`128 px`)
+            // since Native `mvec_scale = [1, 1]` puts `rawTitleMv` directly in pixels!
             float2 vehObjVel = float2(0.0f, 0.0f);
             float behindDist = 0.0f;
             if (hwDepth > 0.0f && FinalizeReconstructDist(px, hwDepth, behindDist) && abs(behindDist - glassDist) < 2.5f)
@@ -355,62 +458,84 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
                 float3 behindPos = camRay.origin + camRay.dir * behindDist;
                 float2 behindCamMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(behindPos, behindPos).xy, invMvScale);
                 float2 dVel = rawTitleMv - behindCamMv;
-                if (all(isfinite(dVel)) && dot(dVel, dVel) < 4.0f)
+                if (all(isfinite(dVel)) && dot(dVel, dVel) < 16384.0f)
                     vehObjVel = dVel;
             }
             glassPaneMv += vehObjVel;
             glassSpecMv = (hwDepth > 0.0f) ? lerp(rawTitleMv, glassPaneMv, reflWeight) : glassPaneMv;
-            // BUG-24: Normal-gated + grazing-aware 3x3 filter of `glass_hit_t` (`t_RageGlassTrans[q].r`)
-            // so curved car windshields and grazing building windows keep exact virtual parallax!
-            int2 gMaxPx = int2((int)g_Const.ptConsts.imageWidth - 1, (int)g_Const.ptConsts.imageHeight - 1);
-            float gDepthTol = glassDepth * (0.02f / max(nDotV, 0.15f));
-            float ghSum = 0.0f;
-            float ghW = 0.0f;
-            float gFarW = 0.0f;
-            [unroll]
-            for (int gdy = -1; gdy <= 1; ++gdy)
+            // BUG-24 + BUG-51: Normal-gated + grazing-aware 3x3 filter of fresh `glass_hit_t`
+            // (guarded on `hasFreshGlassHitT` so skipped glass passes never leak stale hitT!).
+            float gh = 0.0f;
+            uint gHitInst = (hasObjectPairs && hasFreshGlassHitT) ? u_Throughput[px] : 0xFFFFu;
+            int gInstDist2 = (gHitInst < 32767u) ? 0 : 99;
+            if (hasFreshGlassHitT)
             {
+                int2 gMaxPx = int2((int)g_Const.ptConsts.imageWidth - 1, (int)g_Const.ptConsts.imageHeight - 1);
+                float gDepthTol = glassDepth * (0.02f / max(nDotV, 0.15f));
+                float ghSum = 0.0f;
+                float ghW = 0.0f;
+                float gFarW = 0.0f;
                 [unroll]
-                for (int gdx = -1; gdx <= 1; ++gdx)
+                for (int gdy = -1; gdy <= 1; ++gdy)
                 {
-                    int2 gq = clamp(int2(px) + int2(gdx, gdy), int2(0, 0), gMaxPx);
-                    uint2 gwq = t_RageGlassLayer[gq];
-                    float gdq = asfloat(gwq.y);
-                    uint gpq = gwq.x & 0xFFFFFFu;
-                    if (gpq == 0u || !(gdq > 0.0f) || abs(gdq - glassDepth) > gDepthTol)
-                        continue;
-                    if (gdx != 0 || gdy != 0)
+                    [unroll]
+                    for (int gdx = -1; gdx <= 1; ++gdx)
                     {
-                        float2 eq = float2((float)(gpq & 0xFFFu), (float)((gpq >> 12u) & 0xFFFu)) * (1.0f / 2047.5f) - 1.0f;
-                        float3 nq = float3(eq, 1.0f - abs(eq.x) - abs(eq.y));
-                        float tq = saturate(-nq.z);
-                        nq.x -= nq.x >= 0.0f ? tq : -tq;
-                        nq.y -= nq.y >= 0.0f ? tq : -tq;
-                        float lq = dot(nq, nq);
-                        if (lq > 1e-8f && dot(glassNorm, nq * rsqrt(lq)) < 0.90f)
+                        int2 gq = clamp(int2(px) + int2(gdx, gdy), int2(0, 0), gMaxPx);
+                        uint2 gwq = t_RageGlassLayer[gq];
+                        float gdq = asfloat(gwq.y);
+                        uint gpq = gwq.x & 0xFFFFFFu;
+                        if (gpq == 0u || !(gdq > 0.0f) || abs(gdq - glassDepth) > gDepthTol)
                             continue;
-                    }
-                    float hq = t_RageGlassTrans[gq].r;
-                    float w = (gdx == 0 && gdy == 0) ? 2.0f : 1.0f;
-                    if (isfinite(hq) && hq > 1e-3f && hq < 65000.0f)
-                    {
-                        ghSum += hq * w;
-                        ghW += w;
-                    }
-                    else if (isfinite(hq) && hq >= 65000.0f)
-                    {
-                        gFarW += w;
+                        if (gdx != 0 || gdy != 0)
+                        {
+                            float2 eq = float2((float)(gpq & 0xFFFu), (float)((gpq >> 12u) & 0xFFFu)) * (1.0f / 2047.5f) - 1.0f;
+                            float3 nq = float3(eq, 1.0f - abs(eq.x) - abs(eq.y));
+                            float tq = saturate(-nq.z);
+                            nq.x -= nq.x >= 0.0f ? tq : -tq;
+                            nq.y -= nq.y >= 0.0f ? tq : -tq;
+                            float lq = dot(nq, nq);
+                            if (lq > 1e-8f && dot(glassNorm, nq * rsqrt(lq)) < 0.90f)
+                                continue;
+                        }
+                        float hq = t_RageGlassTrans[gq].r;
+                        float w = (gdx == 0 && gdy == 0) ? 2.0f : 1.0f;
+                        if (isfinite(hq) && hq > 1e-3f && hq < 65000.0f)
+                        {
+                            ghSum += hq * w;
+                            ghW += w;
+                            if (hasObjectPairs && gInstDist2 > 0)
+                            {
+                                int d2 = gdx * gdx + gdy * gdy;
+                                if (d2 < gInstDist2)
+                                {
+                                    uint qi = u_Throughput[gq];
+                                    if (qi < 32767u)
+                                    {
+                                        gHitInst = qi;
+                                        gInstDist2 = d2;
+                                    }
+                                }
+                            }
+                        }
+                        else if (isfinite(hq) && hq >= 65000.0f)
+                        {
+                            gFarW += w;
+                        }
                     }
                 }
+                gh = (gFarW > ghW) ? 65504.0f : ((ghW > 0.0f) ? (ghSum / ghW) : 0.0f);
             }
-            float gh = (gFarW > ghW) ? 65504.0f : ((ghW > 0.0f) ? (ghSum / ghW) : 0.0f);
             if (reflWeight > 1e-3f && isfinite(gh) && gh > 1e-3f && gh < 65000.0f)
             {
                 glassSpecHitT = gh;
                 float3 virtualPos = camRay.origin + camRay.dir * (glassDist + gh);
-                float2 virtMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(virtualPos, virtualPos).xy, invMvScale);
-                float vehObjW = saturate(1.0f / (1.0f + gh * 0.25f));
-                glassSpecMv = lerp(glassPaneMv, virtMv + vehObjVel * vehObjW, reflWeight);
+                float3 gMirroredShiftW = FinalizeReflectedObjectShiftW(
+                    glassPanePos, camRay.dir, glassNorm, gh, gHitInst, hasObjectPairs, objEyeStep);
+                float2 virtMv = PixelDeltaToTitleMv(
+                    Bridge::computeMotionVector(virtualPos, virtualPos + gMirroredShiftW).xy,
+                    invMvScale);
+                glassSpecMv = lerp(glassPaneMv, virtMv, reflWeight);
             }
             else if (reflWeight > 1e-3f && isfinite(gh) && gh >= 65000.0f)
             {
@@ -423,17 +548,17 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         // `glassDepth` when opaque geometry sits behind the glass (`hwDepth > 0`), because
         // `primary_motion` carries the behind-glass motion at `hwDepth`!
         u_Depth[px] = (hwDepth > 0.0f) ? hwDepth : glassDepth;
-        // BUG-24 + BUG-29: Match Stock `rr_glass.hlsl:147-153` (NVIDIA DLSS-RR Guide 3.4.1):
-        // attenuate behind-glass diffuse albedo on glossy reflective panes so DLSS-RR tracks
-        // `SpecularMvec` and denoises reflections cleanly instead of locking onto behind-glass motion!
+        // BUG-24 + BUG-29 + BUG-61: Match Stock `rr_glass.hlsl:149-155` 1:1 — NEVER clamp dark
+        // behind-glass albedo to `0.04f.xxx` and NEVER mix `+ u_RRSpecAlbedo * 0.12f`! Clamping dark
+        // charcoal chevron tiles (`0.003..0.025`) to constant `(0.04, 0.04, 0.04)` erased DLSS-RR's
+        // sole edge-stopping guide behind the flat glass normal, blurring & lifting dark behind-glass detail!
         if (hwDepth > 0.0f)
         {
-            float specLumG = dot(specGuide, float3(0.2126f, 0.7152f, 0.0722f));
+            float fresnelG = saturate(max(specGuide.r, max(specGuide.g, specGuide.b)));
             float keepDiff = isFrostedCoplanar
                 ? 1.0f
-                : saturate(1.0f - saturate(specLumG * 2.2f + 0.30f * (1.0f - glassRough)));
-            float3 baseBehind = u_RRDiffuseAlbedo[px].rgb + u_RRSpecAlbedo[px].rgb * (isFrostedCoplanar ? 0.35f : 0.12f);
-            float3 behindAlb = max(baseBehind * keepDiff, 0.04f.xxx);
+                : saturate(1.0f - saturate(fresnelG * 2.5f + 0.35f * (1.0f - glassRough)));
+            float3 behindAlb = u_RRDiffuseAlbedo[px].rgb * keepDiff;
             u_RRDiffuseAlbedo[px] = float4(behindAlb, 1.0f);
         }
         else
@@ -465,58 +590,85 @@ void V2FinalizeRrGuidesCS(uint3 dispatchThreadID : SV_DispatchThreadID)
 
         float2 specMv = rawTitleMv;
         float specHitT = 65504.0f;
+        float3 waterPosW = float3(0.0f, 0.0f, 0.0f);
         float waterDist = 0.0f;
-        if (ptWaterRefl && FinalizeReconstructDist(px, waterDepth, waterDist))
+        float waterSpecWeight = smoothstep(0.65f, 0.45f, rough);
+        if (ptWaterRefl && hasFreshWaterHitT && waterSpecWeight > 1e-3f
+            && FinalizeReconstructPosAndDist(px, waterDepth, waterPosW, waterDist))
         {
-            // BUG-19(a): Match Stock `rr_water.hlsl:87-125` + `rr_motion.hlsl:140-175`: use valid
-            // center `t_WaterHitT` directly so sky-reflecting wave crests (`4000 m`) and island-reflecting
-            // troughs (`80 m`) are NEVER 3x3 averaged together! Fall back to normal-gated (`dot >= 0.90`)
-            // water neighbors ONLY when center hit is missing.
-            float h = t_WaterHitT[px];
-            bool hFinite = isfinite(h) && h > 0.0f && h < 65000.0f;
-            if (hFinite)
+            // BUG-19(a) + BUG-51: Stock `rr_motion.hlsl` normal-gated (`dot >= 0.90`) &
+            // grazing-depth-gated 5x5 `neighbourhood_distance` + sky majority vote + mirrored
+            // reflected-object motion (`t_EnvLookupMap` = `water_hit_inst`) + `[0.45, 0.65]` fade!
+            float wDepthTol = waterDepth * (0.02f / max(nDotV, 0.15f));
+            int2 maxPxI = int2(int(g_Const.ptConsts.imageWidth) - 1, int(g_Const.ptConsts.imageHeight) - 1);
+            float hSum = 0.0f;
+            uint hCnt = 0u;
+            uint wFarCnt = 0u;
+            uint wHitInst = hasObjectPairs ? t_EnvLookupMap[px] : 0xFFFFu;
+            int wInstDist2 = (wHitInst < 32767u) ? 0 : 99;
+            [unroll]
+            for (int oy = -2; oy <= 2; ++oy)
             {
-                specHitT = h;
-                float3 virtualPos = camRay.origin + camRay.dir * (waterDist + specHitT);
-                specMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(virtualPos, virtualPos).xy, invMvScale);
-            }
-            else
-            {
-                float hSum = 0.0f;
-                float hW = 0.0f;
-                int2 maxPxI = int2(int(g_Const.ptConsts.imageWidth) - 1, int(g_Const.ptConsts.imageHeight) - 1);
                 [unroll]
-                for (int oy = -1; oy <= 1; ++oy)
+                for (int ox = -2; ox <= 2; ++ox)
                 {
-                    [unroll]
-                    for (int ox = -1; ox <= 1; ++ox)
+                    uint2 npx = uint2(clamp(int2(px) + int2(ox, oy), int2(0, 0), maxPxI));
+                    float nwd = t_RageWaterDepth.Load(int3(npx, 0));
+                    if (!(nwd > 1e-7f) || abs(nwd - waterDepth) > wDepthTol)
+                        continue;
+                    if (ox != 0 || oy != 0)
                     {
-                        if (ox == 0 && oy == 0)
+                        float3 nWaveN = RageDecodeWaterOct24(t_RageWater[npx].rgb);
+                        if (dot(waveN, nWaveN) < 0.90f)
                             continue;
-                        uint2 npx = uint2(clamp(int2(px) + int2(ox, oy), int2(0, 0), maxPxI));
-                        float nwd = t_RageWaterDepth.Load(int3(npx, 0));
-                        float nh = t_WaterHitT[npx];
-                        if (nwd > 1e-7f && isfinite(nh) && nh > 0.0f && nh < 65000.0f)
+                    }
+                    float nh = t_WaterHitT[npx];
+                    if (!isfinite(nh) || !(nh > 0.05f))
+                        continue;
+                    if (nh >= 65000.0f)
+                    {
+                        ++wFarCnt;
+                    }
+                    else
+                    {
+                        hSum += nh;
+                        ++hCnt;
+                        if (hasObjectPairs && wInstDist2 > 0)
                         {
-                            float3 nWaveN = RageDecodeWaterOct24(t_RageWater[npx].rgb);
-                            if (dot(waveN, nWaveN) >= 0.90f)
+                            int d2 = ox * ox + oy * oy;
+                            if (d2 < wInstDist2)
                             {
-                                hSum += nh;
-                                hW += 1.0f;
+                                uint qi = t_EnvLookupMap[npx];
+                                if (qi < 32767u)
+                                {
+                                    wHitInst = qi;
+                                    wInstDist2 = d2;
+                                }
                             }
                         }
                     }
                 }
-                if (hW > 0.5f)
-                {
-                    specHitT = hSum / hW;
-                    float3 virtualPos = camRay.origin + camRay.dir * (waterDist + specHitT);
-                    specMv = PixelDeltaToTitleMv(Bridge::computeMotionVector(virtualPos, virtualPos).xy, invMvScale);
-                }
-                else
-                {
-                    specMv = PixelDeltaToTitleMv(Bridge::computeSkyMotionVector(px).xy, invMvScale);
-                }
+            }
+            if (wFarCnt > hCnt)
+            {
+                float2 skyMv = PixelDeltaToTitleMv(Bridge::computeSkyMotionVector(px).xy, invMvScale);
+                specMv = lerp(rawTitleMv, skyMv, waterSpecWeight);
+            }
+            else if (hCnt > 0u)
+            {
+                specHitT = hSum / float(hCnt);
+                float3 virtualPos = camRay.origin + camRay.dir * (waterDist + specHitT);
+                float3 wMirroredShiftW = FinalizeReflectedObjectShiftW(
+                    waterPosW, camRay.dir, waveN, specHitT, wHitInst, hasObjectPairs, objEyeStep);
+                float2 virtMv = PixelDeltaToTitleMv(
+                    Bridge::computeMotionVector(virtualPos, virtualPos + wMirroredShiftW).xy,
+                    invMvScale);
+                specMv = lerp(rawTitleMv, virtMv, waterSpecWeight);
+            }
+            else
+            {
+                float2 skyMv = PixelDeltaToTitleMv(Bridge::computeSkyMotionVector(px).xy, invMvScale);
+                specMv = lerp(rawTitleMv, skyMv, waterSpecWeight);
             }
         }
 

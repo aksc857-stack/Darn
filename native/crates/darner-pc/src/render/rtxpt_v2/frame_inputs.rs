@@ -283,6 +283,23 @@ pub struct FrameSnapshot {
     /// `[packed(opaqueStr +0xDC, transStr +0xF8), expNear (+0xE0), expIndoor (+0xE4), expOutdoor (+0x1FC)]`.
     pub bent_cone_diff_params: [f32; 4],
     pub has_bent_cone_diff_params: bool,
+    /// BUG-64: Live GTA VI `*scene + 0x16A0` (entry 181, 768 B = 16 × 3 `float4`) Deliot-Heitz
+    /// metallic flake & terrain glint profiles (`b2b24814` `matId 17`, `60aa3af5` `matId 26/27`).
+    pub glint_profiles: Option<Box<[[f32; 4]; 48]>>,
+    /// BUG-64: Live `*scene + 0x2C0[+0x120]` (`g_GlintScale`) & `*scene + 0x300[+0x650..+0x678]`:
+    /// `glint_tuning_0 = [g_GlintScale, wetThresh0, wetThresh1, minGlintFade]`
+    /// `glint_tuning_1 = [nearStart, nearWidth, farEnd, farWidth]`.
+    pub glint_tuning_0: [f32; 4],
+    pub glint_tuning_1: [f32; 4],
+    pub has_glint_scale: bool,
+    pub has_glint_fade: bool,
+    /// BUG-54: Live `*scene + 0x2C0[+0x128/+0x130/+0x150/+0x154]` & `*scene + 0x300[+0x630/+0x684/+0x688/+0x690]`
+    /// prismatic corner-cube retroreflection + 3-axis hexagonal Fraunhofer rainbow diffraction (`68f05ab8` `matId 25`).
+    pub prism_diff_0: [f32; 4], // [prismRough, prismIntensity, diffConeFade, diffFresnelFloor]
+    pub prism_diff_1: [f32; 4], // [diffGapUm, diffSlitUm, f32::from_bits(diffNPeriods), has_prism_diff]
+    pub retro_normal_tilt: f32,
+    pub has_prism_diff_2c0: bool,
+    pub has_prism_diff_300: bool,
 }
 
 static SNAPSHOT: OnceLock<Mutex<Arc<FrameSnapshot>>> = OnceLock::new();
@@ -1261,6 +1278,187 @@ pub(crate) fn note_pom_depth_scale(pom_scale: f32) {
     with_state_mut(|s| {
         s.pom_depth_scale = pom_scale;
         s.has_pom_depth_scale = true;
+    });
+}
+
+/// BUG-64: Captures live `*scene + 0x16A0` (entry 181, 768 B = 16 × 3 `float4`) Deliot-Heitz
+/// metallic flake & terrain glint profiles (`b2b24814` `matId 17`, `60aa3af5` `matId 26/27`).
+pub(crate) fn note_glint_profiles_cbv(bytes: &[u8; 768]) {
+    if super::freeze::is_frozen() {
+        return;
+    }
+    let mut profs = Box::new([[0.0f32; 4]; 48]);
+    let mut any_nonzero = false;
+    for i in 0..48 {
+        let base = i * 16;
+        let v = [
+            f32::from_le_bytes(bytes[base..base + 4].try_into().unwrap()),
+            f32::from_le_bytes(bytes[base + 4..base + 8].try_into().unwrap()),
+            f32::from_le_bytes(bytes[base + 8..base + 12].try_into().unwrap()),
+            f32::from_le_bytes(bytes[base + 12..base + 16].try_into().unwrap()),
+        ];
+        if v.iter().any(|x| x.is_nan()) {
+            return;
+        }
+        if v.iter().any(|&x| x != 0.0) {
+            any_nonzero = true;
+        }
+        profs[i] = v;
+    }
+    if !any_nonzero {
+        return;
+    }
+    let has_nonzero_s1 = (0..16usize).any(|id| profs[id * 3 + 1].iter().any(|&x| x != 0.0));
+    static ONCE_GLINT_PROFS: std::sync::Once = std::sync::Once::new();
+    static ONCE_GLINT_REAL: std::sync::Once = std::sync::Once::new();
+    let log_profs = |tag: &str| {
+        let mut summary = String::new();
+        for id in 0..16usize {
+            let s0 = profs[id * 3];
+            let s1 = profs[id * 3 + 1];
+            let s2 = profs[id * 3 + 2];
+            if s0.iter().chain(s1.iter()).chain(s2.iter()).any(|&x| x != 0.0) {
+                if !summary.is_empty() {
+                    summary.push_str(" | ");
+                }
+                summary.push_str(&format!(
+                    "p{id}:s0=[{:.2},{:.2},{:.2},{:.2}],s1=[{:.2},{:.2},{:.2},{:.2}],m={:.2}/{}",
+                    s0[0], s0[1], s0[2], s0[3], s1[0], s1[1], s1[2], s1[3], s2[0], s2[1].to_bits()
+                ));
+            }
+        }
+        tracing::info!(
+            tag,
+            profiles = %summary,
+            "RTXPT v2 captured live *scene+0x16A0 (entry 181) 16x48B Deliot-Heitz metallic flake glint profiles"
+        );
+    };
+    ONCE_GLINT_PROFS.call_once(|| log_profs("first"));
+    if has_nonzero_s1 {
+        ONCE_GLINT_REAL.call_once(|| log_profs("active_s1"));
+    }
+    with_state_mut(|s| {
+        s.glint_profiles = Some(profs);
+    });
+}
+
+/// BUG-64 + BUG-54: Captures live `*scene + 0x2C0` `[+0x120]` (`g_GlintScale`) and
+/// `[+0x128/+0x130/+0x150/+0x154]` (`matId 25` prismatic retroreflection & diffraction tuning).
+pub(crate) fn note_glint_and_prism_2c0(
+    glint_scale: f32,
+    prism_rough: f32,
+    prism_intensity: f32,
+    diff_cone_fade: f32,
+    diff_fresnel_floor: f32,
+) {
+    if super::freeze::is_frozen() {
+        return;
+    }
+    let glint_ok = glint_scale.is_finite() && glint_scale > 1e-3 && glint_scale < 1.0e6;
+    let prism_ok = prism_rough.is_finite()
+        && prism_intensity.is_finite()
+        && diff_cone_fade.is_finite()
+        && diff_fresnel_floor.is_finite()
+        && (0.0..=4.0).contains(&prism_rough)
+        && (0.0..=128.0).contains(&prism_intensity)
+        && (0.0..=4.0).contains(&diff_cone_fade)
+        && (0.0..=4.0).contains(&diff_fresnel_floor);
+    if !glint_ok && !prism_ok {
+        return;
+    }
+    static ONCE_2C0_EXT: std::sync::Once = std::sync::Once::new();
+    ONCE_2C0_EXT.call_once(|| {
+        tracing::info!(
+            glint_scale,
+            prism_rough,
+            prism_intensity,
+            diff_cone_fade,
+            diff_fresnel_floor,
+            "RTXPT v2 captured live *scene+0x2C0 glint scale & matId 25 prismatic/diffraction CBV"
+        );
+    });
+    with_state_mut(|s| {
+        if glint_ok {
+            s.glint_tuning_0[0] = glint_scale;
+            s.has_glint_scale = true;
+        }
+        if prism_ok {
+            s.prism_diff_0 = [
+                prism_rough.clamp(0.001, 1.0),
+                prism_intensity,
+                diff_cone_fade.max(1e-4),
+                diff_fresnel_floor.clamp(0.0, 1.0),
+            ];
+            s.has_prism_diff_2c0 = true;
+        }
+    });
+}
+
+/// BUG-64 + BUG-54: Captures live `*scene + 0x300` `[+0x630]` (`retro_normal_tilt`),
+/// `[+0x650..+0x678]` (glint wet thresholds, `minGlintFade`, near/far fade), and
+/// `[+0x684/+0x688/+0x690]` (`matId 25` grating `d_gap_um`, `a_slit_um`, `N_periods`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn note_glint_and_prism_300(
+    retro_normal_tilt: f32,
+    wet_t0: f32,
+    wet_t1: f32,
+    min_glint_fade: f32,
+    near_start: f32,
+    near_width: f32,
+    far_end: f32,
+    far_width: f32,
+    diff_gap_um: f32,
+    diff_slit_um: f32,
+    diff_n_periods: u32,
+) {
+    if super::freeze::is_frozen() {
+        return;
+    }
+    let glint_ok = [wet_t0, wet_t1, min_glint_fade, near_start, near_width, far_end, far_width]
+        .iter()
+        .all(|v| v.is_finite() && v.abs() < 1.0e5);
+    let diff_ok = diff_gap_um.is_finite()
+        && diff_slit_um.is_finite()
+        && diff_gap_um >= 0.0
+        && diff_gap_um <= 1000.0
+        && diff_slit_um > 0.0
+        && diff_slit_um <= 1000.0
+        && (1..=256).contains(&diff_n_periods);
+    if !glint_ok && !diff_ok {
+        return;
+    }
+    static ONCE_300_EXT: std::sync::Once = std::sync::Once::new();
+    ONCE_300_EXT.call_once(|| {
+        tracing::info!(
+            retro_normal_tilt,
+            wet_t0,
+            wet_t1,
+            min_glint_fade,
+            near_start,
+            near_width,
+            far_end,
+            far_width,
+            diff_gap_um,
+            diff_slit_um,
+            diff_n_periods,
+            "RTXPT v2 captured live *scene+0x300 glint fade & matId 25 hexagonal diffraction grating CBV"
+        );
+    });
+    with_state_mut(|s| {
+        if retro_normal_tilt.is_finite() && retro_normal_tilt.abs() <= 4.0 {
+            s.retro_normal_tilt = retro_normal_tilt;
+        }
+        if glint_ok {
+            s.glint_tuning_0[1] = wet_t0;
+            s.glint_tuning_0[2] = wet_t1;
+            s.glint_tuning_0[3] = min_glint_fade.clamp(0.0, 1.0);
+            s.glint_tuning_1 = [near_start, near_width, far_end, far_width];
+            s.has_glint_fade = true;
+        }
+        if diff_ok {
+            s.prism_diff_1 = [diff_gap_um, diff_slit_um, f32::from_bits(diff_n_periods), 1.0];
+            s.has_prism_diff_300 = true;
+        }
     });
 }
 

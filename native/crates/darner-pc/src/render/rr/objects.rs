@@ -114,6 +114,41 @@ pub(super) fn pair(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, eye
     })
 }
 
+/// Registers a Near `SceneBVH` TLAS destination VA for RTXPT v2 (which skips `0x6d7fe7745ab9c6d8`
+/// so `tell_of_hits` never runs) so `take_instances` captures every frame's live instances.
+pub(in crate::render) fn note_scene(scene: u64) {
+    if scene != 0 {
+        latest(&mut held(&SCENES), scene, |s| *s == scene);
+    }
+}
+
+/// Pairs the instances of this picture with those of the one before for RTXPT v2's
+/// `V2FinalizeRrGuidesCS`, returning `(pairs_buffer, pairs_bytes, eye_step)` so mirrored
+/// reflections of moving cars, peds, and boats carry exact Stock-parity reflected-object motion.
+pub(in crate::render) fn pair_for_v2(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList7,
+    eye: [f32; 3],
+    before: Option<[f32; 3]>,
+) -> Option<(ID3D12Resource, u64, [f32; 3])> {
+    if held(&STORE).as_ref().is_none_or(|s| s.count == 0) {
+        return None;
+    }
+    store(device, |s| {
+        let step: [f32; 3] = std::array::from_fn(|i| before.map_or(0.0, |b| b[i] - eye[i]));
+        let words = [step[0].to_bits(), step[1].to_bits(), step[2].to_bits(), before.is_some().into()];
+        let groups = s.count.div_ceil(THREADS);
+        if groups != 0 {
+            rays::barrier(list);
+            for (program, groups) in [(1, groups), (2, groups), (3, (BUCKETS / 4).div_ceil(THREADS)), (4, groups)] {
+                s.run(device, list, program, words, 0, groups);
+            }
+        }
+        (s.buffers[2].clone(), PAIR_BYTES, step)
+    })
+    .ok()
+}
+
 /// Where what the rays hit is on the card, for the rays `whose` tells of: three words for each point of a picture of this size. `None`: nobody said,
 /// or no instances were kept.
 pub(super) fn hits(r: &Renderer, whose: &Tex, render: [u32; 2]) -> Option<u64> {
@@ -148,7 +183,15 @@ impl Recorder {
     /// A structure over others is built at `to`, out of so many instances at `instances`, all of it recorded into `list`: are they those of the
     /// reflections, they are kept. Whether something was recorded: the engine's program and arguments have to be set again.
     pub(in crate::render) fn take_instances(&mut self, list: &ID3D12GraphicsCommandList7, to: u64, instances: u64, count: u32) -> bool {
-        if !on() || to == 0 || instances == 0 || count == 0 || !held(&SCENES).contains(&to) {
+        let v2_hero = crate::render::rtxpt_v2::is_enabled()
+            && (held(&SCENES).contains(&to)
+                || crate::render::rtxpt_v2::bridge::tlas::is_near_tlas(to, count));
+        if (!on() && !v2_hero)
+            || to == 0
+            || instances == 0
+            || count == 0
+            || (!v2_hero && !held(&SCENES).contains(&to))
+        {
             return false;
         }
         take(&self.shared().device, list, instances, count).inspect_err(|why| _ = lacks::<()>("things that move", why)).is_ok()

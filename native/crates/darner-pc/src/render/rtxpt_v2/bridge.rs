@@ -894,6 +894,7 @@ pub(crate) mod tlas {
             return;
         }
         HERO_VA_ATOMIC.store(gpu_va, Ordering::Relaxed);
+        crate::render::rr::note_object_scene(gpu_va);
         let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
         s.hero_va = gpu_va;
         if let Some(snap) = s.by_va.get(&gpu_va).cloned() {

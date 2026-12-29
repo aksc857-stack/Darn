@@ -268,9 +268,9 @@ Invoke-DxcBuild -Name "rtxpt_fill_restir_digi_chs" -Source $hitSrc -Profile $lib
     $libExtra + @("-DPATH_TRACER_MODE=2", "-DPT_ENABLE_RUSSIAN_ROULETTE=1", "-DRTXPT_SHARC_TRAIN=0", "-DRTXPT_SHARC_CONSUME=1", "-DRTXPT_USE_APPROXIMATE_MIS=0", "-DPT_USE_RESTIR_DI=1", "-DPT_USE_RESTIR_GI=1")
 )
 
-# 4. SHaRC Update (sub-sampled radiance cache training, 6x6 grid + Exact MIS) + Resolve
+# 4. SHaRC Update (sub-sampled radiance cache training, 4x4 grid + Exact MIS for 2.25x faster room-entry warmup!) + Resolve
 Invoke-DxcBuild -Name "rtxpt_sharc_train_rgs" -Source $raygenSrc -Profile $libProfile -Entry "" -ExtraDefines (
-    $libExtra + @("-DPATH_TRACER_MODE=0", "-DPT_ENABLE_RUSSIAN_ROULETTE=0", "-DRTXPT_SHARC_TRAIN=1", "-DRTXPT_SHARC_CONSUME=0", "-DRTXPT_USE_APPROXIMATE_MIS=0", "-DRTXPT_SKIP_STANDARD_OUTPUTS=1", "-DRTXPT_SKIP_NEEAT_FEEDBACK=1", "-DRTXPT_SUB_SAMPLING_SCALE_X=6", "-DRTXPT_SUB_SAMPLING_SCALE_Y=6", "-DRTXPT_SUB_SAMPLING_RATE_NUM=1")
+    $libExtra + @("-DPATH_TRACER_MODE=0", "-DPT_ENABLE_RUSSIAN_ROULETTE=0", "-DRTXPT_SHARC_TRAIN=1", "-DRTXPT_SHARC_CONSUME=0", "-DRTXPT_USE_APPROXIMATE_MIS=0", "-DRTXPT_SKIP_STANDARD_OUTPUTS=1", "-DRTXPT_SKIP_NEEAT_FEEDBACK=1", "-DRTXPT_SUB_SAMPLING_SCALE_X=4", "-DRTXPT_SUB_SAMPLING_SCALE_Y=4", "-DRTXPT_SUB_SAMPLING_RATE_NUM=1")
 )
 Invoke-DxcBuild -Name "rtxpt_sharc_train_chs" -Source $hitSrc -Profile $libProfile -Entry "" -ExtraDefines (
     $libExtra + @("-DPATH_TRACER_MODE=0", "-DPT_ENABLE_RUSSIAN_ROULETTE=0", "-DRTXPT_SHARC_TRAIN=1", "-DRTXPT_SHARC_CONSUME=0", "-DRTXPT_USE_APPROXIMATE_MIS=0", "-DRTXPT_SKIP_STANDARD_OUTPUTS=1", "-DRTXPT_SKIP_NEEAT_FEEDBACK=1")

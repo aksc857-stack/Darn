@@ -53,6 +53,115 @@ static float g_DarnerNeeTranslucentScale = 1.0f;
 // (leaves Direct Sun, Direct Local Lights, Specular, and Bounce 2+ 100% untouched!).
 static float g_DarnerV1BentConeDiffVis = 1.0f;
 
+#if !RTXPT_SHARC_TRAIN && !defined(DARNER_RTXDI_PASS) && !defined(NON_PATH_TRACING_PASS)
+// BUG-64: Per-thread Vertex-1 Deliot-Heitz (2019) metallic flake glint state (`b2b24814` `matId 17`,
+// `a4d6fe2c` `matId 8`, `60aa3af5` `matId 26`, `a36c8b66` `matId 27`) populated in `Bridge::loadSurface`
+// and evaluated ONLY on primary direct-light NEE (`PathTracerFill` / `PathTracerReference`, 0 bytes in SHaRC/RTXDI!).
+static bool g_DarnerGlintActive = false;
+static float g_DarnerGlintFlakeRough = 0.06f;
+static float g_DarnerGlintInvPiScale = 0.318309886f;
+static float g_DarnerGlintDistFade = 1.0f;
+static float g_DarnerGlintAnisoAlpha = 1.0f;
+static int2 g_DarnerGlintCell0 = int2(0, 0);
+static int2 g_DarnerGlintCell1 = int2(0, 0);
+static int2 g_DarnerGlintCell2 = int2(0, 0);
+static float3 g_DarnerGlintW = float3(1.0f, 0.0f, 0.0f);
+static float3 g_DarnerGlintN = float3(0.0f, 0.0f, 0.0f);
+static float2 g_DarnerGlintOff0 = float2(0.0f, 0.0f);
+static float2 g_DarnerGlintOff1 = float2(0.0f, 0.0f);
+static float2 g_DarnerGlintOff2 = float2(0.0f, 0.0f);
+
+inline uint RageGlintHash24(uint a, uint b, uint c)
+{
+    uint h = (a * 0x00C083C5u) ^ (b * 0x3C6EF35Fu) ^ (c * 0x61C88639u);
+    h ^= (h >> 12u);
+    h = (h * 0x00C083C5u) + 0x61C88639u;
+    h ^= (h >> 12u);
+    return h & 0x00FFFFFFu;
+}
+
+inline float RageGlintInvNormalCdf(float u)
+{
+    float x = clamp(u, 1e-4f, 1.0f - 1e-4f) * 2.0f - 1.0f;
+    float s = (x < 0.0f) ? -1.0f : 1.0f;
+    float ax = abs(x);
+    float ln1 = log(max(1.0f - ax * ax, 1e-6f));
+    float t = 4.33074675f + 0.5f * ln1;
+    return s * sqrt(max(0.0f, sqrt(max(0.0f, t * t - 6.80272108f * ln1)) - t)) * 1.41421356f;
+}
+
+// Exact 1:1 Deliot & Heitz (2019) metallic flake glint NDF ratio `D_final / max(D_ggx, 1e-6)`
+// (`b2b24814c181f319:003b70..0045bc`), evaluated strictly on Vertex-1 Direct Sun & Local Light NEE.
+inline float RageEvalDeliotHeitzGlintRatio(float3 wi, float3 wo, float baseAlpha)
+{
+    if (!g_DarnerGlintActive || g_DarnerGlintDistFade >= 0.995f || wi.z < kMinCosTheta || wo.z < kMinCosTheta)
+        return 1.0f;
+    float3 h = wi + wo;
+    float hLen2 = dot(h, h);
+    if (hLen2 <= 1e-8f)
+        return 1.0f;
+    h *= rsqrt(hLen2);
+    float a = max(baseAlpha, 0.002f);
+    float a2 = a * a;
+    float denom = h.z * h.z * (a2 - 1.0f) + 1.0f;
+    float D_ggx = a2 / max(3.14159265f * denom * denom, 1e-6f);
+
+    float flakeA = max(0.004f, g_DarnerGlintFlakeRough * g_DarnerGlintFlakeRough);
+    float2 slope = float2(h.x, h.y) / max(h.z, 0.05f);
+    float invSlopeStep = rcp(max(flakeA * 2.0f, 0.004f));
+    float pSingle = clamp(D_ggx * (flakeA * flakeA) * 4.0f / max(g_DarnerGlintInvPiScale, 0.05f), 0.0f, 0.9995f);
+    float log1mP = log(max(1.0f - pSingle, 1e-5f));
+
+    int2 cells[3] = { g_DarnerGlintCell0, g_DarnerGlintCell1, g_DarnerGlintCell2 };
+    float2 offs[3] = { g_DarnerGlintOff0, g_DarnerGlintOff1, g_DarnerGlintOff2 };
+    float weights[3] = { g_DarnerGlintW.x, g_DarnerGlintW.y, g_DarnerGlintW.z };
+    float counts[3] = { g_DarnerGlintN.x, g_DarnerGlintN.y, g_DarnerGlintN.z };
+
+    float glintSum = 0.0f;
+    [loop]
+    for (uint k = 0u; k < 3u; ++k)
+    {
+        float wk = weights[k];
+        float Nk = counts[k];
+        if (wk <= 1e-4f || Nk <= 1e-4f)
+            continue;
+        float2 sc = slope * invSlopeStep + offs[k];
+        int2 s0 = (int2)floor(sc);
+        float2 f = frac(sc);
+        float P_hit = saturate(1.0f - exp(Nk * log1mP));
+        float ramp = saturate(10.0f * (1.0f - P_hit)) * 0.1f * saturate(10.0f * P_hit);
+        float mu = max(Nk - 1.0f, 0.0f) * pSingle;
+        float sd = sqrt(max(mu * (1.0f - pSingle), 0.0f));
+        float cellVal = 0.0f;
+        uint seedBase = RageGlintHash24((uint)cells[k].x, (uint)cells[k].y, 0x13579Bu + k);
+        [loop]
+        for (int dy = 0; dy <= 1; ++dy)
+        {
+            float wy = (dy == 0) ? (1.0f - f.y) : f.y;
+            [loop]
+            for (int dx = 0; dx <= 1; ++dx)
+            {
+                float wx = (dx == 0) ? (1.0f - f.x) : f.x;
+                uint hc = RageGlintHash24((uint)(s0.x + dx), (uint)(s0.y + dy), seedBase);
+                float uHit = (float)hc * (1.0f / 16777216.0f);
+                if (uHit < P_hit)
+                {
+                    uint h2 = RageGlintHash24(hc, (uint)(s0.x + dx + 17), (uint)(s0.y + dy + 31));
+                    float uCnt = (float)h2 * (1.0f / 16777216.0f);
+                    float cnt = clamp(floor(mu + (2.0f * uCnt - 1.0f) * sd + 0.5f), 0.0f, Nk) + 1.0f;
+                    float edgeAtten = (P_hit > 0.99f) ? 1.0f : saturate((P_hit - uHit) / max(ramp, 1e-4f));
+                    cellVal += (wx * wy) * cnt * edgeAtten;
+                }
+            }
+        }
+        glintSum += (wk / max(Nk, 1e-4f)) * cellVal;
+    }
+    float D_glint = (4.0f * g_DarnerGlintInvPiScale * g_DarnerGlintAnisoAlpha) * glintSum / max(flakeA * flakeA * 4.0f, 1e-5f);
+    float D_final = lerp(D_glint, D_ggx, g_DarnerGlintDistFade);
+    return clamp(D_final / max(D_ggx, 1e-5f), 0.0f, 18.0f);
+}
+#endif
+
 // `ShadingFlags.packedData` uses bits 0..18 in unmodified upstream RTXPT-v2 (`kTotalHeaderBitsX = 19`).
 // Pack 3-bit `matClass` in bits [19..21], 4-bit `aux01` in [22..25], 6-bit `param6_01` in [26..31].
 inline uint DarnerPackShadingClass(uint packedData, uint matClass, float aux01, float param6_01)
@@ -129,29 +238,86 @@ inline float DarnerCharlieDirAlbedo(float nDotV, float sheenRough)
     return saturate(lerp(e0, e1, pow(max(1.0f - x, 0.0f), p)));
 }
 
-// Exact 1:1 port of GTA VI `TL_PS_PBR_MATERIAL_RETROREFLECTION` (`017e20bf:0021a4..002588`,
-// `matId 9/23/25`): IOR-1.5 glass-bead / microprism corner-cube model (0 trig/exp, 0 SRVs).
+// Exact 26-entry retail `68f05ab862676b0d` (`matId 25` `RETROREFLECTION_DIFFRACTION`) corner-cube
+// TIR angular efficiency LUT extracted bit-for-bit from `Game\shaders.rpf` (`XBCH` offset `0x7bc0`,
+// `pi/80 = 2.25 deg` steps from `0 deg` to `56.25 deg`).
+static const float kRagePrismCornerCubeEff[26] = {
+    0.672f, 0.669f, 0.662f, 0.651f, 0.634f, 0.612f, 0.589f, 0.559f,
+    0.526f, 0.484f, 0.438f, 0.389f, 0.336f, 0.281f, 0.223f, 0.161f,
+    0.128f, 0.109f, 0.092f, 0.072f, 0.047f, 0.034f, 0.018f, 0.008f,
+    0.001f, 0.000f
+};
+
+// Exact Wyman-Sloan-Shirley (2013) piecewise-Gaussian CIE 1931 XYZ(lambda_nm) used in `68f05ab8:002ba0..002d18`.
+inline float3 RageWymanCieXyz(float lambda)
+{
+    float t1 = (lambda - 442.0f) * ((lambda < 442.0f) ? 0.0624f : 0.0374f);
+    float t2 = (lambda - 599.8f) * ((lambda < 599.8f) ? 0.0264f : 0.0323f);
+    float t3 = (lambda - 501.1f) * ((lambda < 501.1f) ? 0.0490f : 0.0382f);
+    float x = 0.362f * exp(-0.5f * t1 * t1) + 1.056f * exp(-0.5f * t2 * t2) - 0.065f * exp(-0.5f * t3 * t3);
+
+    float y1 = (lambda - 568.8f) * ((lambda < 568.8f) ? 0.0213f : 0.0247f);
+    float y2 = (lambda - 530.9f) * ((lambda < 530.9f) ? 0.0613f : 0.0322f);
+    float y = 0.821f * exp(-0.5f * y1 * y1) + 0.286f * exp(-0.5f * y2 * y2);
+
+    float z1 = (lambda - 437.0f) * ((lambda < 437.0f) ? 0.0845f : 0.0278f);
+    float z2 = (lambda - 459.0f) * ((lambda < 459.0f) ? 0.0385f : 0.0725f);
+    float z = 1.217f * exp(-0.5f * z1 * z1) + 0.681f * exp(-0.5f * z2 * z2);
+    return float3(x, y, z);
+}
+
+// Exact 1:1 port of GTA VI `TL_PS_PBR_MATERIAL_RETROREFLECTION` (`017e20bf`, `matId 9/23` glass-bead)
+// AND `TL_PS_PBR_MATERIAL_RETROREFLECTION_DIFFRACTION` (`68f05ab8`, `matId 25` prismatic corner-cube +
+// 3-axis hexagonal Fraunhofer rainbow diffraction grating!).
 inline float3 RageEvalRetroreflection(
     float3 wi, float3 wo,
     float3 baseAlbedo, float3 F_base,
-    float retroWeight)
+    float retroWeight, bool isPrismatic, float dryness)
 {
     if (retroWeight <= 0.004f || wi.z < kMinCosTheta || wo.z < kMinCosTheta)
         return float3(0.0f, 0.0f, 0.0f);
 
-    float retroRough = 0.15f;
+    float retroRough = isPrismatic ? 0.12f : 0.15f;
     float retroIntensity = 1.0f;
+    float diffConeFadeParam = 0.10f;
+    float diffFresnelFloor = 0.20f;
+    float diffGapUm = 1.5f;
+    float diffSlitUm = 1.5f;
+    float diffNGrate = 6.0f;
+    bool hasDiffTuning = false;
     uint csCount = 0u, csStride = 0u;
     t_CloudShadowParams.GetDimensions(csCount, csStride);
     if (csCount >= 512u)
     {
-        float4 mt = t_CloudShadowParams[511u];
-        if (mt.w > 0.5f)
+        if (isPrismatic)
         {
-            if (isfinite(mt.x) && mt.x > 1e-4f && mt.x <= 1.0f) retroRough = mt.x;
-            if (isfinite(mt.y) && mt.y >= 0.0f && mt.y <= 64.0f) retroIntensity = mt.y;
+            float4 pd0 = t_CloudShadowParams[501u];
+            float4 pd1 = t_CloudShadowParams[502u];
+            if (pd1.w > 0.5f)
+            {
+                if (isfinite(pd0.x) && pd0.x > 1e-4f && pd0.x <= 1.0f) retroRough = pd0.x;
+                if (isfinite(pd0.y) && pd0.y >= 0.0f && pd0.y <= 64.0f) retroIntensity = pd0.y;
+                if (isfinite(pd0.z) && pd0.z > 1e-4f) diffConeFadeParam = pd0.z;
+                if (isfinite(pd0.w)) diffFresnelFloor = saturate(pd0.w);
+                if (isfinite(pd1.x) && pd1.x > 0.01f) diffGapUm = pd1.x;
+                if (isfinite(pd1.y) && pd1.y > 0.01f) diffSlitUm = pd1.y;
+                uint nP = asuint(pd1.z);
+                if (nP >= 1u && nP <= 64u) diffNGrate = (float)nP;
+                hasDiffTuning = true;
+            }
+        }
+        else
+        {
+            float4 mt = t_CloudShadowParams[511u];
+            if (mt.w > 0.5f)
+            {
+                if (isfinite(mt.x) && mt.x > 1e-4f && mt.x <= 1.0f) retroRough = mt.x;
+                if (isfinite(mt.y) && mt.y >= 0.0f && mt.y <= 64.0f) retroIntensity = mt.y;
+            }
         }
     }
+    // Exact retail `017e20bf:002268..0022b0` & `68f05ab8:003198..0031e8`: per-light minRoughBoost
+    retroRough = lerp(retroRough, 1.0f, saturate(g_DarnerNeeHairMinRoughBoost));
     float alpha_r = max(0.001f, retroRough * retroRough);
     float NdotV = max(1e-4f, wi.z);
     float NdotL = saturate(wo.z);
@@ -173,10 +339,89 @@ inline float3 RageEvalRetroreflection(
     float T_v = 0.96f - 0.96f * (omV2 * omV2 * omV);
     float T_l = 0.96f - 0.96f * (omL2 * omL2 * omL);
 
+    // Retail Karis area-light normalization (`017e20bf` & `68f05ab8`)
+    float s_ang = clamp(max(g_DarnerNeeHairEmitRadius, 0.0f) / max(g_DarnerNeeHairDist, 0.05f), 0.0f, 1.0f);
+    float areaNorm = (1.001f * a2) / max(1.001f * a2 + 0.25f * s_ang * (s_ang + 3.0f * alpha_r), 1e-6f);
+
     float d_g1t = D_pi * G1_t;
     float retroScalar = (retroWeight * K_1_PI) * T_v * T_l * NdotL
-                      * (d_g1t * d_g1t) * G1_l * G1_v / NdotV;
-    return (1.0f - F_base) * baseAlbedo * (retroIntensity * retroScalar);
+                      * (d_g1t * d_g1t) * G1_l * G1_v / NdotV * areaNorm;
+
+    if (isPrismatic)
+    {
+        float cosT = sqrt(cos2T);
+        float ePrism = 0.0f;
+        if (cosT >= 0.587785f)
+        {
+            float fIdx = acos(clamp(cosT, 0.587785f, 1.0f)) * 25.4647903f;
+            int idx = clamp((int)floor(fIdx), 0, 24);
+            ePrism = lerp(kRagePrismCornerCubeEff[idx], kRagePrismCornerCubeEff[idx + 1], frac(fIdx));
+        }
+        retroScalar *= ePrism;
+    }
+
+    float3 outRetro = (1.0f - F_base) * baseAlbedo * (retroIntensity * retroScalar);
+
+    // Exact retail `68f05ab8:0025d0..002e64` 3-axis hexagonal Fraunhofer rainbow diffraction grating (`matId 25`)
+    if (isPrismatic && hasDiffTuning && dryness > 0.004f)
+    {
+        float tAng = saturate(s_ang / max(diffConeFadeParam, 1e-4f));
+        float coneFade = 1.0f - tAng * tAng * (3.0f - 2.0f * tAng);
+        if (coneFade > 1e-4f)
+        {
+            float a_slit_nm = diffSlitUm * 1000.0f;
+            float d_pitch = (diffGapUm + diffSlitUm) * 1000.0f;
+            float eps = 0.0002f * (1.0f - saturate(diffNGrate / 30.0f));
+            float2 vl = wi.xy + wo.xy;
+            // 3 hexagonal axes in tangent plane (`0 deg`, `+120 deg`, `-120 deg`):
+            float p0 = vl.x;
+            float p1 = -0.5f * vl.x + 0.8660254f * vl.y;
+            float p2 = -0.5f * vl.x - 0.8660254f * vl.y;
+            float uAx[3] = { sqrt(p0 * p0 + eps), sqrt(p1 * p1 + eps), sqrt(p2 * p2 + eps) };
+            float sumDU = d_pitch * (uAx[0] + uAx[1] + uAx[2]);
+            int mMin = max(1, (int)ceil(sumDU * (1.0f / 725.0f)));
+            int mMax = min((int)floor(sumDU * (1.0f / 375.0f)), mMin + 12);
+            if (mMin <= mMax)
+            {
+                float3 xyzSum = float3(0.0f, 0.0f, 0.0f);
+                [loop]
+                for (int mOrd = mMin; mOrd <= mMax; ++mOrd)
+                {
+                    float lam = sumDU / (float)mOrd;
+                    float kWave = 6.283185307f / lam;
+                    float I = 1.0f;
+                    [loop]
+                    for (uint ax = 0u; ax < 3u; ++ax)
+                    {
+                        float beta = 0.5f * kWave * a_slit_nm * uAx[ax];
+                        float gamma = 0.5f * kWave * d_pitch * uAx[ax];
+                        float env = (abs(beta) >= 1e-4f) ? (sin(beta) / beta) : 1.0f;
+                        float sg = sin(gamma);
+                        float grat = (abs(sg) < 1e-4f) ? 1.0f : (sin(diffNGrate * gamma) / (diffNGrate * sg));
+                        float eg = env * grat;
+                        I *= eg * eg;
+                    }
+                    if (I >= 1e-4f)
+                        xyzSum += RageWymanCieXyz(lam) * (I / (diffNGrate * (float)mOrd));
+                }
+                float3 diffRgb = saturate(float3(
+                     4.74134874f * xyzSum.x - 1.80008101f * xyzSum.y - 0.94126761f * xyzSum.z,
+                    -1.02777004f * xyzSum.x + 2.85060716f * xyzSum.y + 0.17716280f * xyzSum.z,
+                     0.01059640f * xyzSum.x - 0.02938980f * xyzSum.y + 2.01879358f * xyzSum.z));
+                float opV = 1.0f + VdotL;
+                float gTerm = (opV * opV) / max(0.01f, NdotL * NdotV);
+                float diffGain = 39.4784176f * (retroWeight * retroWeight * dryness) * NdotL * coneFade * gTerm;
+                float fScalar = dot(F_base, float3(0.33333334f, 0.33333334f, 0.33333334f));
+                float fMod = lerp(fScalar, 1.0f, diffFresnelFloor);
+                float3 omAlb = saturate(1.0f - baseAlbedo);
+                float3 omAlb2 = omAlb * omAlb;
+                float3 omAlb5 = omAlb2 * omAlb2 * omAlb;
+                float3 albMask = exp2(-14.4269505f * (omAlb5 * omAlb5));
+                outRetro += diffRgb * (diffGain * (fMod * fMod)) * albMask;
+            }
+        }
+    }
+    return outRetro;
 }
 
 // Exact 1:1 analytic port of GTA VI `PS_IridescenceSpectralIntegration` (`1b86ffadd1d70850`) +
@@ -276,7 +521,7 @@ inline float DarnerAnisoGgxD(float3 h, float aT, float aB)
     return rcp(max(K_PI * aT * aB * d * d, 1e-8f));
 }
 
-inline float3 DarnerEvalAnisoGGX(float3 wi, float3 wo, float3 f0, float aT, float aB)
+inline float3 DarnerEvalAnisoGGX(float3 wi, float3 wo, float3 f0, float baseAlpha, float aT, float aB)
 {
     if (wi.z <= kMinCosTheta || wo.z <= kMinCosTheta)
         return float3(0.0f, 0.0f, 0.0f);
@@ -289,10 +534,29 @@ inline float3 DarnerEvalAnisoGGX(float3 wi, float3 wo, float3 f0, float aT, floa
     float lV = sqrt((aT * wi.x) * (aT * wi.x) + (aB * wi.y) * (aB * wi.y) + wi.z * wi.z);
     float lL = sqrt((aT * wo.x) * (aT * wo.x) + (aB * wo.y) * (aB * wo.y) + wo.z * wo.z);
     float V = 0.5f / max(wo.z * lV + wi.z * lL, 1e-6f);
+    // Exact retail `eb85ee57` (`matId 18` `SHEEN_ANISOTROPY`) `specF90` + Turquin GGX multi-scattering
+    // compensation (`0x2a08..0x2ae0`, `0x585c..0x5928`): recovers 1.48x-1.98x satin energy on rough-base
+    // anisotropic silk while staying strictly energy-conserving (`E_aniso * msComp <= 0.90 < 1.0`).
+    float specF90 = saturate(16.5f * (f0.r + f0.g + f0.b));
     float om = 1.0f - saturate(dot(wi, h));
     float om2 = om * om;
-    float3 F = f0 + (1.0f - f0) * (om2 * om2 * om);
-    return F * (D * V * wo.z);
+    float3 F = f0 + (specF90 - f0) * (om2 * om2 * om);
+    float pA = ((0.73343f * baseAlpha - 2.61748f) * baseAlpha + 2.77203f) * baseAlpha - 0.20276f;
+    float qX = (((4.51786f * wo.z - 13.70343f) * wo.z + 15.88844f) * wo.z - 9.11368f) * wo.z + 3.09507f;
+    float eSS = clamp(1.0f + (-1.4594f * baseAlpha * pA) * wo.z * qX, 0.20f, 1.0f);
+    float3 msComp = 1.0f + f0 * (rcp(eSS) - 1.0f);
+    return F * msComp * (D * V * wo.z);
+}
+
+// Exact retail Turquin GGX multi-scattering compensation (`b2b24814:0046f0..0047b8`, `eb85ee57:0x2a08`).
+inline float3 DarnerTurquinMsComp(float3 f0, float alpha, float cosTheta)
+{
+    float a = clamp(alpha, 0.001f, 1.0f);
+    float x = saturate(cosTheta);
+    float pA = ((0.73343f * a - 2.61748f) * a + 2.77203f) * a - 0.20276f;
+    float qX = (((4.51786f * x - 13.70343f) * x + 15.88844f) * x - 9.11368f) * x + 3.09507f;
+    float eSS = clamp(1.0f + (-1.4594f * a * pA) * x * qX, 0.25f, 1.0f);
+    return 1.0f + f0 * (rcp(eSS) - 1.0f);
 }
 
 inline float DarnerPdfAnisoGGX(float3 wi, float3 wo, float aT, float aB)
@@ -362,8 +626,13 @@ struct DarnerFalcorBSDF
         float3 inNHeadLocal = float3(0.0f, 0.0f, 1.0f),
         float inCoatNdotV = -1.0f)
     {
-        anisoEff = (eta > 2.0f && eta < 4.5f) ? clamp(eta - 3.0f, -0.95f, 0.95f) : 0.0f;
-        float baseEta = (eta > 2.0f && eta < 4.5f) ? (1.0f / 1.5f) : eta;
+        // BUG-34 + BUG-60: Decode `4.0 + aniso` from either `ior.y` (`[3.05, 4.95]`) or
+        // RTXDI-compressed `GetEta() = 1 / (4.0 + aniso)` (`[0.202, 0.328]`).
+        bool hasEncEtaHigh = (eta > 2.5f && eta < 5.5f);
+        bool hasEncEtaLow  = (eta > 0.15f && eta < 0.50f);
+        anisoEff = hasEncEtaHigh ? clamp(eta - 4.0f, -0.95f, 0.95f)
+                 : (hasEncEtaLow ? clamp(rcp(eta) - 4.0f, -0.95f, 0.95f) : 0.0f);
+        float baseEta = (hasEncEtaHigh || hasEncEtaLow) ? (1.0f / 1.5f) : eta;
         base.__init(shadingFlags, N, V, data, baseEta);
         darnerClass = DarnerGetShadingClass(shadingFlags);
         darnerParam6Raw = DarnerGetShadingParam6Raw(shadingFlags);
@@ -372,7 +641,7 @@ struct DarnerFalcorBSDF
         baseAlbedo = (float3)data.Diffuse();
         bool carryMetadata = (darnerClass == DARNER_BSDF_CLASS_SHEEN)
             || (darnerClass == DARNER_BSDF_CLASS_CLEARCOAT)
-            || (darnerClass == DARNER_BSDF_CLASS_HAZE && (darnerParam6Raw & 48u) == 48u);
+            || (darnerClass == DARNER_BSDF_CLASS_HAZE && (darnerParam6Raw & 32u) != 0u);
         sheenColor = carryMetadata ? (float3)data.Transmission() : float3(0.0f, 0.0f, 0.0f);
         nHeadLocal = inNHeadLocal;
         skinBackTrans = 0.0f;
@@ -398,7 +667,7 @@ struct DarnerFalcorBSDF
                 base.pDiffuseTransmission = 0.0f;
             }
 
-            float w2 = 0.25f * darnerAux;
+            float w2 = 0.45f * darnerAux;
             if (w2 > 0.004f && (activeLobes & (uint)LobeType::SpecularReflection) != 0u && base.pSpecularReflection > 0.0f)
             {
                 float r2 = clamp(darnerParam6, kMinRoughness, 1.0f);
@@ -423,10 +692,16 @@ struct DarnerFalcorBSDF
             if (coatW > 0.004f && (activeLobes & (uint)LobeType::SpecularReflection) != 0u)
             {
                 float cF0 = DarnerCoatF0(darnerClass, darnerParam6Raw);
-                float rawRCoat = (darnerClass == DARNER_BSDF_CLASS_CLEARCOAT)
-                    ? ((float)(darnerParam6Raw & 31u) * (1.0f / 31.0f))
-                    : darnerParam6;
-                float rCoat = clamp(rawRCoat, 0.032f, 1.0f);
+                float rCoat;
+                if (darnerClass == DARNER_BSDF_CLASS_CLEARCOAT)
+                {
+                    float uR = (float)(darnerParam6Raw & 31u) * (1.0f / 31.0f);
+                    rCoat = max(uR * uR, 0.03162278f);
+                }
+                else
+                {
+                    rCoat = clamp(darnerParam6, 0.032f, 1.0f);
+                }
                 coatSpec.albedo = cF0.xxx;
                 coatSpec.alpha = max(rCoat * rCoat, 0.001f);
                 coatSpec.activeLobes = activeLobes;
@@ -435,9 +710,13 @@ struct DarnerFalcorBSDF
                 float om = 1.0f - nDotV;
                 float om2 = om * om;
                 float fCoatV = cF0 + (1.0f - cF0) * (om2 * om2 * om);
-                float coatWeight = fCoatV * coatW;
-                float baseWeight = max(Luminance(baseAlbedo) * (1.0f - coatWeight), 0.05f);
-                float coatProb = clamp(coatWeight / (coatWeight + baseWeight), 0.08f, 0.85f);
+                float coatWeight = (darnerClass == DARNER_BSDF_CLASS_CLEARCOAT)
+                    ? max(fCoatV * coatW, 0.15f * coatW)
+                    : (fCoatV * coatW);
+                float baseWeight = max((Luminance(baseAlbedo) + Luminance((float3)data.Specular())) * (1.0f - coatWeight), 0.05f);
+                float coatProb = (darnerClass == DARNER_BSDF_CLASS_CLEARCOAT)
+                    ? clamp(coatWeight / (coatWeight + baseWeight), 0.25f, 0.88f)
+                    : clamp(coatWeight / (coatWeight + baseWeight), 0.08f, 0.85f);
                 pCoatSpec = coatProb;
                 pBaseScale = 1.0f - coatProb;
             }
@@ -470,9 +749,14 @@ struct DarnerFalcorBSDF
         {
             // Exact GTA VI `be640574342f9145` (`TL_PS_PBR_MATERIAL_HAZE`, `matId 10`, bit 5 == 0):
             // Dual-lobe specular sharing N and F0: `lerp(specSharp(r~0.004/0.045), specHaze(roughHaze), hazeWeight)`.
+            // BUG-38: When `base.specularReflection.alpha == 0.0f` (flat mirror-sharp PSR mirror),
+            // do NOT split `pCoatSpec` off into a non-delta blurry lobe in realtime PSR modes —
+            // otherwise up to 65% of `PathTracerFill` rays fall off PSR Layer 0 (`bs.getDeltaLobeIndex() == INVALID`)
+            // and inject blotchy haze variance right on top of the sharp reflected-room DLSS-RR guides!
             float hazeW = darnerAux;
             float rHaze = clamp(((float)(darnerParam6Raw & 31u) * (1.0f / 31.0f)) * 0.2f, 0.032f, 0.2f);
-            if (hazeW > 0.004f && (activeLobes & (uint)LobeType::SpecularReflection) != 0u && base.pSpecularReflection > 0.0f)
+            bool usePsrDeltaMirror = (base.specularReflection.alpha == 0.0f);
+            if (!usePsrDeltaMirror && hazeW > 0.004f && (activeLobes & (uint)LobeType::SpecularReflection) != 0u && base.pSpecularReflection > 0.0f)
             {
                 float3 specF0 = (float3)data.Specular();
                 base.specularReflection.albedo = specF0 * (1.0f - hazeW);
@@ -498,23 +782,28 @@ struct DarnerFalcorBSDF
             if (!all(isfinite(nhLocal)))
                 nhLocal = float3(0.0f, 0.0f, 1.0f);
         }
-        else if (cls == DARNER_BSDF_CLASS_WETCOAT)
+        else if (DarnerIsCoatClass(cls))
         {
-            // Exact retail `05a8a301`: `shadingData.GeometryNormal()` carries `N_wet` (`GBuffer5`)
-            // while `shadingData.N` preserves untouched 3D `N_base` (`GBuffer1`) for submerged POM!
-            float3 nWetW = shadingData.GeometryNormal();
-            float nwLen2 = dot(nWetW, nWetW);
+            // Exact retail `05a8a301` (`WETCOAT`) & `b2b24814`/`d45b2b89` (`CLEARCOAT`):
+            // `shadingData.GeometryNormal()` carries independent smooth `N_wet` / `N_coat`,
+            // while `shadingData.N` preserves untouched 3D `N_base` (submerged POM / flake bump)!
+            float3 nCoatW = shadingData.GeometryNormal();
+            float nwLen2 = dot(nCoatW, nCoatW);
             if (nwLen2 > 1e-6f)
             {
-                nWetW *= rsqrt(nwLen2);
-                coatNdotV = saturate(dot(nWetW, shadingData.V));
-                float3 nc = shadingData.ToLocal(nWetW);
+                nCoatW *= rsqrt(nwLen2);
+                coatNdotV = saturate(dot(nCoatW, shadingData.V));
+                float3 nc = shadingData.ToLocal(nCoatW);
                 float ncLen2 = dot(nc, nc);
                 if (ncLen2 > 1e-6f && all(isfinite(nc)))
                     nhLocal = nc * rsqrt(ncLen2);
             }
         }
-        __init(shadingData.shadingFlags, shadingData.N, shadingData.V, data, shadingData.GetEta(), nhLocal, coatNdotV);
+        // BUG-60: Read `interiorIoR` (`GetIoR().y`) directly so `HandleNestedDielectrics::SetExteriorIoR`
+        // can never destroy front-facing anisotropy (`matId 2, 13, 18, 19`).
+        float iorY = shadingData.GetIoR().y;
+        float etaIn = (iorY > 2.5f && iorY < 5.5f) ? iorY : shadingData.GetEta();
+        __init(shadingData.shadingFlags, shadingData.N, shadingData.V, data, etaIn, nhLocal, coatNdotV);
     }
 
     static DarnerFalcorBSDF make(const ShadingData shadingData, const StandardBSDFData data)
@@ -687,19 +976,33 @@ struct DarnerFalcorBSDF
     {
         if (base.pSpecularReflection <= 0.0f)
             return float3(0.0f, 0.0f, 0.0f);
+        float3 spec;
         [branch] if (abs(anisoEff) > 0.01f)
         {
             float baseAlpha = max(0.001f, base.specularReflection.alpha);
             float aT = max(0.001f, baseAlpha * (1.0f + anisoEff));
             float aB = max(0.001f, baseAlpha * (1.0f - anisoEff));
-            return (1.0f - base.specTrans) * DarnerEvalAnisoGGX(wi, wo, base.specularReflection.albedo, aT, aB);
+            spec = (1.0f - base.specTrans) * DarnerEvalAnisoGGX(wi, wo, base.specularReflection.albedo, baseAlpha, aT, aB);
         }
-        return (1.0f - base.specTrans) * base.specularReflection.eval(wi, wo);
+        else
+        {
+            spec = (1.0f - base.specTrans) * base.specularReflection.eval(wi, wo);
+        }
+#if !RTXPT_SHARC_TRAIN && !defined(DARNER_RTXDI_PASS) && !defined(NON_PATH_TRACING_PASS)
+        if (g_DarnerNeeIsDirectLight && g_DarnerGlintActive)
+            spec *= RageEvalDeliotHeitzGlintRatio(wi, wo, base.specularReflection.alpha);
+#endif
+        return spec;
     }
 
     float4 evalBase(const float3 wi, const float3 wo)
     {
-        [branch] if (abs(anisoEff) <= 0.01f)
+#if !RTXPT_SHARC_TRAIN && !defined(DARNER_RTXDI_PASS) && !defined(NON_PATH_TRACING_PASS)
+        bool useCustomSpec = (abs(anisoEff) > 0.01f) || (g_DarnerNeeIsDirectLight && g_DarnerGlintActive);
+#else
+        bool useCustomSpec = (abs(anisoEff) > 0.01f);
+#endif
+        [branch] if (!useCustomSpec)
             return base.eval(wi, wo);
         if (wi.z <= kMinCosTheta || wo.z <= kMinCosTheta)
             return float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -832,13 +1135,17 @@ struct DarnerFalcorBSDF
             [branch]
             if ((darnerParam6Raw & 48u) == 32u)
             {
-                // Exact retail `017e20bf` `RETROREFLECTION` (`matId 9/23/25`): base PBR + additive IOR-1.5 glass-bead retro!
+                // Exact retail `017e20bf` (`matId 9/23` glass-bead `raw == 32`) & `68f05ab8`
+                // (`matId 25` prismatic + 3-axis hexagonal rainbow diffraction `raw == 40`):
+                // Retail evaluates retroreflection + diffraction strictly on direct lights
+                // (`017e20bf:004f6c..00513c`), keeping indirect/IBL reflections unbiased!
                 float4 baseVal = base.eval(wi, wo);
-                if (wi.z >= kMinCosTheta && wo.z >= kMinCosTheta)
+                if (g_DarnerNeeIsDirectLight && wi.z >= kMinCosTheta && wo.z >= kMinCosTheta)
                 {
                     float3 h = normalize(wi + wo);
                     float3 F_base = evalFresnelSchlick(base.specularReflection.albedo, 1.0f, saturate(dot(wo, h)));
-                    float3 retro = RageEvalRetroreflection(wi, wo, baseAlbedo, F_base, darnerAux);
+                    bool isPrism = (darnerParam6Raw == 40u);
+                    float3 retro = RageEvalRetroreflection(wi, wo, baseAlbedo, F_base, darnerAux, isPrism, sheenColor.x);
                     return float4(baseVal.rgb + retro, baseVal.a + Average(retro));
                 }
                 return baseVal;
@@ -860,26 +1167,24 @@ struct DarnerFalcorBSDF
         {
             // Exact `05a8a301`/`ebc77e1c` dual-normal water-film (`N_wet` for coat & Fresnel,
             // untouched 3D `N_base` for submerged substrate!), `TL_PS_PBR_MATERIAL_EYE` cornea,
-            // and `d45b2b89`/`f7856b17` clearcoat (+ iridescent undercoat)!
+            // and `b2b24814`/`d45b2b89`/`f7856b17` dual-normal clearcoat (+ Turquin MS + glints)!
             float cF0 = DarnerCoatF0(darnerClass, darnerParam6Raw);
-            float3 wiC = wi;
-            float3 woC = wo;
-            if (darnerClass == DARNER_BSDF_CLASS_WETCOAT)
-            {
-                float3 tC, bC;
-                DarnerBuildCoatBasis(nHeadLocal, tC, bC);
-                wiC = float3(dot(wi, tC), dot(wi, bC), dot(wi, nHeadLocal));
-                woC = float3(dot(wo, tC), dot(wo, bC), dot(wo, nHeadLocal));
-            }
+            float3 tC, bC;
+            DarnerBuildCoatBasis(nHeadLocal, tC, bC);
+            float3 wiC = float3(dot(wi, tC), dot(wi, bC), dot(wi, nHeadLocal));
+            float3 woC = float3(dot(wo, tC), dot(wo, bC), dot(wo, nHeadLocal));
             if (min(wiC.z, woC.z) < kMinCosTheta)
                 return float4(0.0f, 0.0f, 0.0f, 0.0f);
 
             float3 diffuse = 0.0f;
-            float3 specular = darnerAux * coatSpec.eval(wiC, woC);
+            float3 coatEval = coatSpec.eval(wiC, woC);
+            if (darnerClass == DARNER_BSDF_CLASS_CLEARCOAT)
+                coatEval *= DarnerTurquinMsComp(cF0.xxx, coatSpec.alpha, woC.z);
+            float3 specular = darnerAux * coatEval;
             if (min(wi.z, wo.z) >= kMinCosTheta)
             {
-                float3 h = normalize(wi + wo);
-                float cosT1 = saturate(dot(wo, h));
+                float3 hC = normalize(wiC + woC);
+                float cosT1 = saturate(dot(woC, hC));
                 float om = saturate(1.0f - cosT1);
                 float om2 = om * om;
                 float fCoat = cF0 + (1.0f - cF0) * (om2 * om2 * om);
@@ -901,7 +1206,12 @@ struct DarnerFalcorBSDF
                 if (base.pDiffuseReflection > 0.0f)
                     diffuse += (1.0f - base.specTrans) * (1.0f - base.diffTrans) * base.diffuseReflection.eval(wi, wo) * (tCoatDiff * iridScaleD);
                 if (base.pSpecularReflection > 0.0f)
-                    specular += evalBaseSpec(wi, wo) * (tCoatSpec * iridScaleS);
+                {
+                    float3 baseSpec = evalBaseSpec(wi, wo);
+                    if (darnerClass == DARNER_BSDF_CLASS_CLEARCOAT && abs(anisoEff) <= 0.01f)
+                        baseSpec *= DarnerTurquinMsComp(base.specularReflection.albedo, base.specularReflection.alpha, wo.z);
+                    specular += baseSpec * (tCoatSpec * iridScaleS);
+                }
             }
             return float4(diffuse + specular, Average(specular));
         }
@@ -1099,7 +1409,7 @@ struct DarnerFalcorBSDF
         }
         if ((darnerClass == DARNER_BSDF_CLASS_SKIN || DarnerIsCoatClass(darnerClass) || darnerClass == DARNER_BSDF_CLASS_HAZE) && pCoatSpec > 0.0f)
         {
-            if (darnerClass == DARNER_BSDF_CLASS_WETCOAT)
+            if (DarnerIsCoatClass(darnerClass))
             {
                 float3 tC, bC;
                 DarnerBuildCoatBasis(nHeadLocal, tC, bC);
@@ -1227,7 +1537,7 @@ struct DarnerFalcorBSDF
             float sPdf = 0.0f;
             float3 sWeight = 0.0f;
             float sLobeP = 0.0f;
-            if (darnerClass == DARNER_BSDF_CLASS_WETCOAT)
+            if (DarnerIsCoatClass(darnerClass))
             {
                 float3 tC, bC;
                 DarnerBuildCoatBasis(nHeadLocal, tC, bC);
@@ -1273,7 +1583,7 @@ struct DarnerFalcorBSDF
                 weight = min(bWeight / keepP, float3(16.0f, 16.0f, 16.0f));
                 return all(isfinite(weight));
             }
-            if (pCoatSpec > 0.0f && darnerClass == DARNER_BSDF_CLASS_WETCOAT)
+            if (pCoatSpec > 0.0f && DarnerIsCoatClass(darnerClass))
             {
                 float3 tC, bC;
                 DarnerBuildCoatBasis(nHeadLocal, tC, bC);
@@ -1299,15 +1609,31 @@ struct DarnerFalcorBSDF
 
     void evalDeltaLobes(const float3 wi, out DeltaLobe deltaLobes[cMaxDeltaLobes], out int deltaLobeCount, out float nonDeltaPart)
     {
-        if (darnerClass != DARNER_BSDF_CLASS_STANDARD)
+        // BUG-38: Under Arch 2A (`active_denoising_layer_count = 1`), enable upstream NVIDIA PSR
+        // STRICTLY on flat mirror-sharp `matId == 10` (`DARNER_BSDF_CLASS_HAZE`, bit 5 == 0,
+        // `alpha == 0`) bathroom/vanity mirrors — NEVER on `STANDARD` chrome/car curves (zero
+        // `BUG-16` regression!). Checked for flatness (`dot(N, faceN) > 0.99`) in `StandardBSDF::evalDeltaLobes`.
+        deltaLobeCount = 0;
+        nonDeltaPart = 1.0f;
+        for (int i = 0; i < cMaxDeltaLobes; i++)
+            deltaLobes[i] = DeltaLobe::make();
+        bool isFlatHazeMirror = (darnerClass == DARNER_BSDF_CLASS_HAZE && (darnerParam6Raw & 32u) == 0u);
+        bool isFlatStdMirror  = (darnerClass == DARNER_BSDF_CLASS_STANDARD && abs(anisoEff) <= 0.01f);
+        if ((isFlatHazeMirror || isFlatStdMirror)
+            && base.specularReflection.alpha == 0.0f
+            && base.pSpecularReflection > 0.0f
+            && wi.z >= kMinCosTheta)
         {
-            deltaLobeCount = 0;
-            nonDeltaPart = 1.0f;
-            for (int i = 0; i < cMaxDeltaLobes; i++)
-                deltaLobes[i] = DeltaLobe::make();
-            return;
+            deltaLobeCount = 2;
+            deltaLobes[1].transmission = false;
+            deltaLobes[1].dir = float3(-wi.x, -wi.y, wi.z);
+            deltaLobes[1].probability = 1.0f;
+            float3 fullF0 = isFlatHazeMirror
+                ? saturate(base.specularReflection.albedo + coatSpec.albedo)
+                : base.specularReflection.albedo;
+            deltaLobes[1].thp = evalFresnelSchlick(fullF0, 1.0f, wi.z);
+            nonDeltaPart = 0.0f;
         }
-        base.evalDeltaLobes(wi, deltaLobes, deltaLobeCount, nonDeltaPart);
     }
 };
 
@@ -1362,8 +1688,9 @@ struct StandardBSDF
                 }
                 if (woLocal.z > kMinCosTheta)
                 {
+                    float sharcEtaS = (shadingData.GetIoR().y > 2.5f) ? (1.0f / 1.5f) : shadingData.GetEta();
                     FalcorBSDF bsdfS;
-                    bsdfS.__init(shadingData.shadingFlags, shadingData.N, shadingData.V, data, shadingData.GetEta());
+                    bsdfS.__init(shadingData.shadingFlags, shadingData.N, shadingData.V, data, sharcEtaS);
                     float4 evS = bsdfS.eval(wiLocal, woLocal);
                     float frontDiffScale = 1.0f - 0.6f * saturate(2.0f * trans);
                     float3 specS = (bsdfS.pSpecularReflection > 0.0f)
@@ -1374,8 +1701,9 @@ struct StandardBSDF
                 }
             }
         }
+        float sharcEta = (shadingData.GetIoR().y > 2.5f) ? (1.0f / 1.5f) : shadingData.GetEta();
         FalcorBSDF bsdf;
-        bsdf.__init(shadingData.shadingFlags, shadingData.N, shadingData.V, data, shadingData.GetEta());
+        bsdf.__init(shadingData.shadingFlags, shadingData.N, shadingData.V, data, sharcEta);
         return bsdf.eval(wiLocal, woLocal);
 #else
         DarnerFalcorBSDF bsdf = DarnerFalcorBSDF::make(shadingData, data);
@@ -1406,8 +1734,9 @@ struct StandardBSDF
 
         bool valid;
 #if RTXPT_SHARC_TRAIN
+        float sharcEta = (shadingData.GetIoR().y > 2.5f) ? (1.0f / 1.5f) : shadingData.GetEta();
         FalcorBSDF bsdf;
-        bsdf.__init(shadingData.shadingFlags, shadingData.N, shadingData.V, data, shadingData.GetEta());
+        bsdf.__init(shadingData.shadingFlags, shadingData.N, shadingData.V, data, sharcEta);
 #else
         DarnerFalcorBSDF bsdf = DarnerFalcorBSDF::make(shadingData, data);
 #endif
@@ -1441,8 +1770,9 @@ struct StandardBSDF
             float trans = DarnerGetShadingAux(shadingData.shadingFlags);
             return (trans > 0.004f) ? (0.08f * trans * abs(woLocal.z) * K_1_PI) : 0.0f;
         }
+        float sharcEtaP = (shadingData.GetIoR().y > 2.5f) ? (1.0f / 1.5f) : shadingData.GetEta();
         FalcorBSDF bsdf;
-        bsdf.__init(shadingData.shadingFlags, shadingData.N, shadingData.V, data, shadingData.GetEta());
+        bsdf.__init(shadingData.shadingFlags, shadingData.N, shadingData.V, data, sharcEtaP);
         return bsdf.evalPdf(wiLocal, woLocal);
 #else
         DarnerFalcorBSDF bsdf = DarnerFalcorBSDF::make(shadingData, data);
@@ -1546,7 +1876,15 @@ struct StandardBSDF
 
     void evalDeltaLobes(const ShadingData shadingData, out DeltaLobe deltaLobes[cMaxDeltaLobes], out int deltaLobeCount, out float nonDeltaPart)
     {
-        if (DarnerGetShadingClass(shadingData.shadingFlags) != DARNER_BSDF_CLASS_STANDARD)
+        // BUG-38 + BUG-38b: Enable upstream NVIDIA PSR on flat mirror-sharp `matId == 10`
+        // (`DARNER_BSDF_CLASS_HAZE`, `dot(N, faceN) > 0.99`) AND flat pure wall mirrors (`matId == 0`,
+        // `DARNER_BSDF_CLASS_STANDARD`, `dot(N, faceN) > 0.999`, `roughness < 0.04 && metal > 0.70` -> `alpha == 0`)
+        // while keeping curved chrome/car panels (`dot <= 0.999`) non-PSR (`active_denoising_layer_count = 1`)!
+        uint cls = DarnerGetShadingClass(shadingData.shadingFlags);
+        float nDotFace = dot(shadingData.N, shadingData.GeometryNormal());
+        bool allowPsr = (cls == DARNER_BSDF_CLASS_HAZE && nDotFace > 0.99f)
+            || (cls == DARNER_BSDF_CLASS_STANDARD && nDotFace > 0.999f);
+        if (!allowPsr)
         {
             deltaLobeCount = 0;
             nonDeltaPart = 1.0f;
@@ -1555,8 +1893,7 @@ struct StandardBSDF
             return;
         }
         float3 wiLocal = shadingData.ToLocal(shadingData.V);
-        FalcorBSDF bsdf;
-        bsdf.__init(shadingData.shadingFlags, shadingData.N, shadingData.V, data, shadingData.GetEta());
+        DarnerFalcorBSDF bsdf = DarnerFalcorBSDF::make(shadingData, data);
         bsdf.evalDeltaLobes(wiLocal, deltaLobes, deltaLobeCount, nonDeltaPart);
         for (uint i = 0; i < deltaLobeCount; i++)
             deltaLobes[i].dir = shadingData.FromLocal(deltaLobes[i].dir);

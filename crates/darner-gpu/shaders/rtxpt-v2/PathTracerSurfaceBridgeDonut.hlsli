@@ -67,9 +67,12 @@ PathTracer::Surface Bridge::loadSurface(
     const bool enableMatAudit = (flags & 32u) != 0u;
     const bool hasGlassLayer = (flags & 128u) != 0u;
     const bool hasGlassTrans = (flags & 256u) != 0u;
-    // Always reset Vertex-1 BentCones diffuse micro-visibility & Sun WRS cache on every hit.
+    // Always reset Vertex-1 BentCones diffuse micro-visibility, Glints & Sun WRS cache on every hit.
     g_DarnerV1BentConeDiffVis = 1.0f;
     g_DarnerCachedSunBlock = 0u;
+#if !RTXPT_SHARC_TRAIN && !defined(DARNER_RTXDI_PASS) && !defined(NON_PATH_TRACING_PASS)
+    g_DarnerGlintActive = false;
+#endif
 
     // Under Arch 2A (`PT_DENOISING_LAYERS_FILL`), forward glass & water run natively in Stages 5-6
     // (`hasGlassLayer` bit 7 is never set on Stage-3 opaque). Keep primary G-buffer decode 100% intact
@@ -543,11 +546,14 @@ PathTracer::Surface Bridge::loadSurface(
                 // of 1.5 cm gaps, while excluding Ped stencil (`(st & 3) == 1`, e.g. silver necklaces/
                 // watches/buckles) and curved skin (`matId == 29`) so thin ped accessories don't self-hit chest!
                 bool isPedStencil = ((t_RageStencil[pixelPos].g & 3u) == 1u);
+                bool isPedMetallicAcc = isPedStencil && !isCurvedSkin && !isStrandHair && (mat.metallic > 0.5f);
                 bool closeHardProp = !isCurvedSkin && !isStrandHair && !isPedStencil && (gbufDist < 6.0f);
                 float minViewMargin = (min(dot(smoothRefN, V), hasTriVerts ? dot(faceN, V) : 1.0f) < 0.25f)
-                    ? (closeHardProp ? clamp(gbufDist * 0.0008f, 0.0025f, 0.012f) : clamp(gbufDist * 0.0015f, 0.008f, 0.022f))
-                    : 0.0f;
-                float mismatchThresh = isCurvedSkin ? 0.005f : 0.02f;
+                    ? (closeHardProp
+                        ? clamp(gbufDist * 0.0008f, 0.0025f, 0.012f)
+                        : (isCurvedSkin ? clamp(gbufDist * 0.0012f, 0.004f, 0.014f) : clamp(gbufDist * 0.0015f, 0.008f, 0.022f)))
+                    : (isPedMetallicAcc ? clamp(gbufDist * 0.0012f, 0.003f, 0.0055f) : 0.0f);
+                float mismatchThresh = isCurvedSkin ? 0.008f : 0.02f;
                 if (isStrandHair)
                 {
                     // Exact GTA VI `002e93a6` hair origin handling: tiny 2-4 mm lift along smooth macro `N_head`
@@ -560,10 +566,10 @@ PathTracer::Surface Bridge::loadSurface(
                 }
                 else if (mismatch > mismatchThresh || minViewMargin > 0.0f)
                 {
-                    float liftWeight = smoothstep(mismatchThresh, isCurvedSkin ? 0.24f : 0.40f, mismatch);
+                    float liftWeight = smoothstep(mismatchThresh, isCurvedSkin ? 0.26f : 0.40f, mismatch);
                     float maxLift = closeHardProp
                         ? clamp(gbufDist * 0.0012f, 0.0025f, 0.014f)
-                        : clamp(gbufDist * 0.0022f, 0.006f, 0.028f);
+                        : (isCurvedSkin ? clamp(gbufDist * 0.0016f, 0.004f, 0.016f) : clamp(gbufDist * 0.0022f, 0.006f, 0.028f));
                     float foldPush = max(maxLift * liftWeight, minViewMargin);
                     float3 outerBase = (hitT < gbufDist) ? posW : gbufPosW;
                     float3 liftDir = normalize(V + (isCurvedSkin ? smoothRefN : faceN) * saturate(dot(faceN, V)));
@@ -829,7 +835,7 @@ PathTracer::Surface Bridge::loadSurface(
                     {
                         float3 primEm = RageDecodeRgb9e5(t_RageExtra4[emPx]);
                         if (any(primEm > 1e-4f))
-                            mat.emissive = max(mat.emissive, min(primEm, 50.0f.xxx));
+                            mat.emissive = max(mat.emissive, min(primEm, 65000.0f.xxx));
                     }
                     else if (RageIsThinTranslucentMat(emMatId))
                     {
@@ -994,7 +1000,9 @@ PathTracer::Surface Bridge::loadSurface(
         ? 0.0f
         : ((mat.matId == 29u) ? 0.10f : 0.03f);
     float3 geoN = usedGBuffer
-        ? ((mat.matId == 6u || mat.darnerMatClass == DARNER_BSDF_CLASS_WETCOAT) ? mat.hairHeadNormalW : mat.normalW)
+        ? ((mat.matId == 6u || mat.darnerMatClass == DARNER_BSDF_CLASS_WETCOAT || mat.darnerMatClass == DARNER_BSDF_CLASS_CLEARCOAT)
+            ? mat.hairHeadNormalW
+            : mat.normalW)
         : faceN;
     sd.SetGeometryNormalAndShadowTerminatorK(geoN, termK);
     float3 surfTangent = perp_stark(sd.N);
@@ -1025,13 +1033,12 @@ PathTracer::Surface Bridge::loadSurface(
     }
     if (!hitAnalyticWater && abs(mat.anisotropy) > 0.01f)
     {
-        // BUG-34: Encode signed Heitz (2014) anisotropy losslessly into `GetEta() = 3.0 + aniso`
-        // (`[2.05, 3.95]`, survives BOTH `ShadingData` AND `RunCompress`/`RunDecompress` in RTXDI!).
-        float encEta = 3.0f + clamp(mat.anisotropy, -0.95f, 0.95f);
-        if (!isThinTrans && !sd.frontFacing)
-            sd.SetIoR(1.0f, (lpfloat)encEta);
-        else
-            sd.SetIoR((lpfloat)encEta, 1.0f);
+        // BUG-34 + BUG-60: Always store signed Heitz (2014) anisotropy in `interiorIoR` (`ior.y = 4.0 + aniso`
+        // in [3.05, 4.95]). Upstream `HandleNestedDielectrics::SetExteriorIoR` overwrites ONLY `ior.x`, so
+        // `ior.y` survives on 100% of front-facing AND back-facing triangles across all anisotropic materials
+        // (`matId 2, 13, 18, 19`), and `GetEta()` (`1/encEta` or `encEta`) stays disjoint from 1/1.5 & 1.5!
+        float encEta = 4.0f + clamp(mat.anisotropy, -0.95f, 0.95f);
+        sd.SetIoR(1.0f, (lpfloat)encEta);
     }
     else
     {
@@ -1043,25 +1050,195 @@ PathTracer::Surface Bridge::loadSurface(
 
 #if !RTXPT_SHARC_TRAIN && !defined(DARNER_RTXDI_PASS)
     if (usedGBuffer && pathVertexIndex == 1 && !hitAnalyticWater
-        && !g_DarnerPathInMloRoom && gbufDist < 48.0f && mat.normalW.z > 0.25f
         && pixelPos.x < g_Const.ptConsts.imageWidth && pixelPos.y < g_Const.ptConsts.imageHeight)
     {
-        // Pure Path-Traced GI Everywhere Except Non-BVH Fur-Ground / Grass Terrain (`BUG-36` + User):
-        // Guarded on `!g_DarnerPathInMloRoom && gbufDist < 48 m && N.z > 0.25` BEFORE reading
-        // `t_RageRouting` / `t_RageMaterialSidecar` (zero indoor lookups!).
-        bool isNonBvhFurGrass = (mat.matId == 27u);
-        if (!isNonBvhFurGrass)
+        // BUG-22 + BUG-36 + BUG-52 + BUG-57: Keep pure 3D BVH objects 100% pure Path-Traced GI
+        // (zero 2D screen-space halos!), while applying retail `CS_FinalGather` `t_RageBentCones`
+        // micro-occlusion STRICTLY to sub-BVH micro-geometry that cannot exist in `SceneBVH`:
+        //   1. `matId == 5` canopy foliage (all distances & normals, restoring mid/far tree self-shadowing)
+        //   2. POM-active surfaces (`abs(Extra3.r - 0.5) > 0.012`, both indoor gym/terracotta & outdoor)
+        //   3. Non-BVH outdoor fur-ground / grass terrain (`matId == 27` or `shaderTypeFlags bit 24`)
+        bool isFoliageBc = (mat.matId == 5u);
+        bool isPomActiveBc = (mat.matId != 6u && mat.matId != 21u && mat.matId != 22u && mat.matId != 29u)
+            && (abs(saturate(t_RageExtra3[pixelPos].r) - 0.5f) > 0.012f);
+        bool isNonBvhFurGrass = false;
+        if (!isFoliageBc && !isPomActiveBc && !g_DarnerPathInMloRoom && gbufDist < 48.0f && mat.normalW.z > 0.25f)
         {
-            uint v1DiffSlot = t_RageRouting.Load(routeBase + 52u) & 0x07FFFFFFu;
-            RageMaterialSidecar v1Sidecar;
-            bool hasV1Sidecar = (v1DiffSlot < RageViewHeapLimit())
-                && RageLookupMaterialSidecar(routeIdx, v1DiffSlot, v1Sidecar);
-            isNonBvhFurGrass = hasV1Sidecar && ((v1Sidecar.shaderTypeFlags & (1u << 24u)) != 0u);
+            isNonBvhFurGrass = (mat.matId == 27u);
+            if (!isNonBvhFurGrass)
+            {
+                uint v1DiffSlot = t_RageRouting.Load(routeBase + 52u) & 0x07FFFFFFu;
+                RageMaterialSidecar v1Sidecar;
+                bool hasV1Sidecar = (v1DiffSlot < RageViewHeapLimit())
+                    && RageLookupMaterialSidecar(routeIdx, v1DiffSlot, v1Sidecar);
+                isNonBvhFurGrass = hasV1Sidecar && ((v1Sidecar.shaderTypeFlags & (1u << 24u)) != 0u);
+            }
         }
-        if (isNonBvhFurGrass)
+        if (isFoliageBc || isPomActiveBc || isNonBvhFurGrass)
         {
             float transEff = saturate(t_RageSpecular[pixelPos].a * (1.0f - saturate(t_RageExtra3[pixelPos].g)));
             g_DarnerV1BentConeDiffVis = RageEvalBentConeDiffuseMicroVis(pixelPos, mat.normalW, mat.matId, transEff, gbufDist);
+        }
+
+        // BUG-64: Precompute Vertex-1 Deliot-Heitz (2019) metallic flake glint simplex cells (`b2b24814`
+        // `matId 17`, `a4d6fe2c` `matId 8`, `60aa3af5` `matId 26`, `a36c8b66` `matId 27`) from live
+        // `*scene+0x16A0` profiles (`t_CloudShadowParams[450..497]`) + `*scene+0x2C0/+0x300` (`[498..500]`).
+        if ((mat.matId == 17u || mat.matId == 8u || mat.matId == 26u || mat.matId == 27u) && gbufDist < 60.0f)
+        {
+            uint csCount = 0u, csStride = 0u;
+            t_CloudShadowParams.GetDimensions(csCount, csStride);
+            if (csCount >= 512u)
+            {
+                float4 gt0 = t_CloudShadowParams[498u]; // (g_GlintScale, wetT0, wetT1, minFade)
+                float4 gt1 = t_CloudShadowParams[499u]; // (nearStart, nearWidth, farEnd, farWidth)
+                float4 gm  = t_CloudShadowParams[500u]; // (hasProfiles, hasTuning, retroTilt, 0)
+                float logDensity = 0.0f;
+                float flakeRough = 0.06f;
+                float invPiScale = K_1_PI;
+                bool hasValidGlint = false;
+                if (mat.matId == 8u)
+                {
+                    float drynessG = 1.0f - saturate(t_RageExtra3[pixelPos].g);
+                    float4 e4G = t_RageExtra4[pixelPos];
+                    logDensity = 32.0f * lerp(1.0f, saturate(e4G.r), drynessG);
+                    flakeRough = clamp(saturate(e4G.g), 0.01f, 0.5f);
+                    invPiScale = K_1_PI;
+                    hasValidGlint = (logDensity > 0.1f && flakeRough > 0.005f);
+                }
+                else if (gm.x > 0.5f)
+                {
+                    uint glintId = (mat.matId == 17u)
+                        ? (uint)round(saturate(t_RageExtra4[pixelPos].r) * 255.0f)
+                        : ((mat.matId == 26u)
+                            ? (uint)round(saturate(t_RageSpecular[pixelPos].a) * 255.0f)
+                            : ((uint)round(saturate(t_RageSpecular[pixelPos].a) * 255.0f) & 15u));
+                    if (glintId >= 1u && glintId < 16u)
+                    {
+                        uint pBase = 450u + glintId * 3u;
+                        float4 s0 = t_CloudShadowParams[pBase + 0u];
+                        float4 s1 = t_CloudShadowParams[pBase + 1u];
+                        float4 s2 = t_CloudShadowParams[pBase + 2u];
+                        uint glintMode = asuint(s2.y);
+                        float wetRaw = saturate(1.0f - t_RageWetness[pixelPos].a);
+                        bool modeOk = (glintMode == 0u)
+                            || (glintMode == 1u && wetRaw <= 0.3f)
+                            || (glintMode == 2u && (!(gm.y > 0.5f) || wetRaw >= gt0.y));
+                        if (modeOk)
+                        {
+                            float lumaG = saturate(dot(mat.diffuse, float3(0.2125f, 0.7154f, 0.0721f)));
+                            float rForG = saturate(mat.roughness);
+                            // Exact retail `b2b24814:001060` (`0x42000000 = 32.0f`): `*scene+0x16A0` `s0` is
+                            // normalized `[0..1]` (`0.20..0.82`) and scaled by `32.0f` before `exp(logN)`!
+                            logDensity = 32.0f * lerp(lerp(s0.x, s0.y, lumaG), lerp(s0.z, s0.w, lumaG), rForG);
+                            flakeRough = clamp(lerp(lerp(s1.x, s1.y, lumaG), lerp(s1.z, s1.w, lumaG), rForG), 0.01f, 0.5f);
+                            invPiScale = K_1_PI * max(1.0f, s2.x);
+                            hasValidGlint = isfinite(logDensity) && logDensity > 0.1f && isfinite(flakeRough);
+                        }
+                    }
+                }
+                if (hasValidGlint)
+                {
+                    float3 posRx = posW, posRy = posW;
+                    float dRx = 0.0f, dRy = 0.0f;
+                    uint2 pxR = uint2(min(pixelPos.x + 1u, g_Const.ptConsts.imageWidth - 1u), pixelPos.y);
+                    uint2 pxD = uint2(pixelPos.x, min(pixelPos.y + 1u, g_Const.ptConsts.imageHeight - 1u));
+                    bool okX = RageReconstructGBufferPosW(pxR, posRx, dRx) && abs(dRx - gbufDist) < max(0.08f * gbufDist, 0.15f);
+                    bool okY = RageReconstructGBufferPosW(pxD, posRy, dRy) && abs(dRy - gbufDist) < max(0.08f * gbufDist, 0.15f);
+                    float pxStep = max(gbufDist * g_Const.view.viewportSizeInv.y * 1.2f, 1e-4f);
+                    float3 dPdx = okX ? (posRx - posW) : (perp_stark(mat.normalW) * pxStep);
+                    float3 dPdy = okY ? (posRy - posW) : (cross(mat.normalW, perp_stark(mat.normalW)) * pxStep);
+
+                    // World-anchored triplanar projection (`P_world - sharc_origin`) so metallic flakes
+                    // stay 100% locked to the car body under camera motion!
+                    float3 wPos = posW + g_Const.ptConsts.sharc.CameraPosition.xyz;
+                    float3 aN = abs(mat.normalW);
+                    float2 uvP, duvX, duvY;
+                    if (aN.z >= aN.x && aN.z >= aN.y)
+                    {
+                        uvP = wPos.xy; duvX = dPdx.xy; duvY = dPdy.xy;
+                    }
+                    else if (aN.x >= aN.y)
+                    {
+                        uvP = wPos.yz; duvX = dPdx.yz; duvY = dPdy.yz;
+                    }
+                    else
+                    {
+                        uvP = wPos.xz; duvX = dPdx.xz; duvY = dPdy.xz;
+                    }
+                    float gScale = (gm.y > 0.5f && isfinite(gt0.x) && gt0.x > 1e-3f) ? gt0.x : 1.0f;
+                    float a11 = dot(duvX, duvX), a22 = dot(duvY, duvY), a12 = dot(duvX, duvY);
+                    float tr = a11 + a22;
+                    float disc = sqrt(max(0.0f, (a11 - a22) * (a11 - a22) + 4.0f * a12 * a12));
+                    float lamMax = max(0.5f * (tr + disc), 1e-8f);
+                    float lamMin = max(0.5f * (tr - disc), 1e-8f);
+                    // Exact retail `b2b24814:0037f0..0038b4`: `*scene+0x300[+0x668..+0x674]` (`nearStart=0.0001`,
+                    // `nearWidth=0.0005`, `farEnd=0.02`, `farWidth=0.01`) are world-space pixel footprint widths
+                    // (`sqrt(lamMax)` in meters/pixel!), NOT camera distances in meters!
+                    float pxFoot = sqrt(lamMax);
+                    float minFade = (gm.y > 0.5f) ? saturate(gt0.w) : 0.0f;
+                    float nearFade = (gm.y > 0.5f && gt1.y > 1e-6f) ? saturate(((gt1.x + gt1.y) - pxFoot) / gt1.y) : 0.0f;
+                    float farFade = (gm.y > 0.5f && gt1.w > 1e-6f) ? saturate((pxFoot - (gt1.z - gt1.w)) / gt1.w) : saturate((gbufDist - 18.0f) / 14.0f);
+                    float distFade = saturate(max(minFade, max(nearFade, farFade)));
+                    if (distFade < 0.995f)
+                    {
+                        float anisoR = clamp(sqrt(lamMax / lamMin), 1.0f, 32.0f);
+                        float lodF = log2(max(1e-4f, gScale * 0.5f * rsqrt(lamMax)));
+                        float gridScale = exp2(floor(clamp(lodF, -6.0f, 12.0f)));
+                        float2 st = uvP * gridScale;
+
+                        // Deliot-Heitz simplex grid (`-1/sqrt(3)`, `2/sqrt(3)`) + 3-vertex barycentric blend
+                        float2 skew = float2(st.x - 0.57735027f * st.y, 1.15470054f * st.y);
+                        int2 iBase = (int2)floor(skew);
+                        float2 fSkew = frac(skew);
+                        float w0, w1, w2;
+                        int2 c0 = iBase, c1, c2;
+                        if (fSkew.x > fSkew.y)
+                        {
+                            c1 = iBase + int2(1, 0);
+                            c2 = iBase + int2(1, 1);
+                            w0 = 1.0f - fSkew.x;
+                            w1 = fSkew.x - fSkew.y;
+                            w2 = fSkew.y;
+                        }
+                        else
+                        {
+                            c1 = iBase + int2(0, 1);
+                            c2 = iBase + int2(1, 1);
+                            w0 = 1.0f - fSkew.y;
+                            w1 = fSkew.y - fSkew.x;
+                            w2 = fSkew.x;
+                        }
+                        float cellArea = rcp(max(gridScale * gridScale, 1e-6f));
+                        int2 cArr[3] = { c0, c1, c2 };
+                        float nArr[3];
+                        float2 oArr[3];
+                        [unroll]
+                        for (uint ck = 0u; ck < 3u; ++ck)
+                        {
+                            uint hN = RageGlintHash24((uint)cArr[ck].x, (uint)cArr[ck].y, 0x2468ACu);
+                            uint hOx = RageGlintHash24((uint)cArr[ck].x, (uint)cArr[ck].y, 0x55AA33u);
+                            uint hOy = RageGlintHash24((uint)cArr[ck].x, (uint)cArr[ck].y, 0x99CC11u);
+                            float uN = (float)hN * (1.0f / 16777216.0f);
+                            float logN = clamp(logDensity + RageGlintInvNormalCdf(uN) * 0.65f, 0.0f, 50.0f);
+                            nArr[ck] = max(exp(logN) * cellArea, 1e-4f);
+                            oArr[ck] = float2((float)hOx, (float)hOy) * (1.0f / 16777216.0f);
+                        }
+                        g_DarnerGlintActive = true;
+                        g_DarnerGlintFlakeRough = flakeRough;
+                        g_DarnerGlintInvPiScale = invPiScale;
+                        g_DarnerGlintDistFade = distFade;
+                        g_DarnerGlintAnisoAlpha = clamp(anisoR * 0.25f, 0.5f, 2.0f);
+                        g_DarnerGlintCell0 = c0;
+                        g_DarnerGlintCell1 = c1;
+                        g_DarnerGlintCell2 = c2;
+                        g_DarnerGlintW = float3(w0, w1, w2);
+                        g_DarnerGlintN = float3(nArr[0], nArr[1], nArr[2]);
+                        g_DarnerGlintOff0 = oArr[0];
+                        g_DarnerGlintOff1 = oArr[1];
+                        g_DarnerGlintOff2 = oArr[2];
+                    }
+                }
+            }
         }
     }
 #endif

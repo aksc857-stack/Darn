@@ -15,6 +15,10 @@
 #include "PathTracerBridgeDonut.hlsli"
 #include "RageMaterial.hlsli"
 
+// BUG-51: Per-pixel Near `SceneBVH` TLAS instance index (`0..32766`, `0xFFFF` = none/far/sky)
+// bound at `u3` (`RP_UAV_OUT`) when bit 27 (`1u << 27u`) is set.
+RWTexture2D<uint> u_ReflHitInst : register(u3);
+
 inline float WaterHash01(uint2 px, uint salt)
 {
     uint h = px.x * 1973u + px.y * 9277u + salt * 26699u;
@@ -467,7 +471,7 @@ inline void ShadeFarTlasHit(
         float2 uv;
         uint diffSlot = t_RageRouting.Load(routeBase + 52u) & 0x07FFFFFFu;
         bool hasUv = RageComputeUV(routeBase, vbSlot, vbShift, v0, v1, v2, bary, uv);
-        float mip = clamp(log2(max(hitT * 0.25f, 1.0f)), 2.0f, 7.0f);
+        float mip = clamp(log2(max(hitT * 0.12f, 1.0f)), 0.5f, 6.0f);
         if (diffSlot >= 16u && diffSlot < heapLim && hasUv)
         {
             Texture2D<float4> diffTex = ResourceDescriptorHeap[NonUniformResourceIndex(diffSlot)];
@@ -572,8 +576,10 @@ inline void TraceWaterRadianceSample(
     bool glassInMlo,
     bool isRefMode,
     out float3 outRadiance,
-    out float outHitT)
+    out float outHitT,
+    out uint outHitInst)
 {
+    outHitInst = 0xFFFFu;
     float alpha = max(rough * rough, 0.001f);
     // Keep moderate grazing tightening on ocean water (`0.45..1.0` with a `0.022` floor when
     // `alpha >= 0.022`): preserves tight vertical harbor/blimp reflection columns without crushing
@@ -639,6 +645,19 @@ inline void TraceWaterRadianceSample(
     // lamp bases, chrome, and glossy tabletops reflect real specular highlights instead of black!).
     float bvhWaterT = 65504.0f;
     bool reflCrossedPortal = false;
+    // BUG-47 (retail `08e50a38`/`6d7fe774`): sideband-track the nearest non-emissive `0x4000`
+    // architectural/vehicle glass pane crossed by a reflection ray (`!clampHorizon`) without
+    // committing it, so the ray continues to shade the car interior AND composites a crisp
+    // 2nd-bounce Fresnel reflection off the car window!
+    float bestGlassT = 65504.0f;
+    uint bestGlassInstIdx = 0u;
+    uint bestGlassInstContrib = 0u;
+    uint bestGlassGeomIdx = 0u;
+    uint bestGlassPrimIdx = 0u;
+    float2 bestGlassBary = float2(0.0f, 0.0f);
+    float3x4 bestGlassObjToW = (float3x4)0;
+    bool bestGlassFrontFace = true;
+    uint bestGlassRoute = 0u;
     rq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xFFu, ray);
     while (rq.Proceed())
     {
@@ -658,6 +677,22 @@ inline void TraceWaterRadianceSample(
                 {
                     if (candT > 0.05f && candT < bvhWaterT)
                         bvhWaterT = candT;
+                    continue;
+                }
+                if ((cWord0 & 0x4000u) != 0u && (cWord0 & 0x20000u) == 0u)
+                {
+                    if (candT > 0.05f && candT < bestGlassT && candT < 250.0f)
+                    {
+                        bestGlassT = candT;
+                        bestGlassInstIdx = rq.CandidateInstanceIndex();
+                        bestGlassInstContrib = rq.CandidateInstanceContributionToHitGroupIndex();
+                        bestGlassGeomIdx = rq.CandidateGeometryIndex();
+                        bestGlassPrimIdx = rq.CandidatePrimitiveIndex();
+                        bestGlassBary = rq.CandidateTriangleBarycentrics();
+                        bestGlassObjToW = rq.CandidateObjectToWorld3x4();
+                        bestGlassFrontFace = rq.CandidateTriangleFrontFace();
+                        bestGlassRoute = cRoute;
+                    }
                     continue;
                 }
             }
@@ -962,7 +997,7 @@ inline void TraceWaterRadianceSample(
             uint wRouteIdx = RageRouteIndex(wInstContrib, wGeomIdx);
             bool wIsBackFace = !rq.CommittedTriangleFrontFace();
             bool wIsImpostor = (t_RageRouting.Load(wRouteIdx * 116u + 4u) & 0x110u) != 0u;
-            float wMip = clamp(log2(max((tOcean + wHitT) * 0.25f, 1.0f)), 1.5f, 6.0f);
+            float wMip = clamp(log2(max((tOcean + wHitT) * 0.12f, 1.0f)), 0.5f, 5.5f);
             RageDecodedMaterial wMat;
             bool wSampled = false;
             uint wReject = 0u;
@@ -1095,6 +1130,7 @@ inline void TraceWaterRadianceSample(
         outHitT = rq.CommittedRayT();
         float3 hitPos = ray.Origin + R * outHitT;
         uint instIdx = rq.CommittedInstanceIndex();
+        outHitInst = instIdx;
         uint instContrib = rq.CommittedInstanceContributionToHitGroupIndex();
         uint geomIdx = rq.CommittedGeometryIndex();
         uint primIdx = rq.CommittedPrimitiveIndex();
@@ -1113,7 +1149,12 @@ inline void TraceWaterRadianceSample(
         uint routeIdx = RageRouteIndex(instContrib, geomIdx);
         bool isBackFace = !rq.CommittedTriangleFrontFace();
         bool isImpostorHit = (t_RageRouting.Load(routeIdx * 116u + 4u) & 0x110u) != 0u;
-        float waterMip = clamp(log2(max(outHitT * 0.25f, 1.0f)), 1.0f, 6.0f);
+        // BUG-47: True ray-cone mip calculation instead of hard 1.0 floor (Mip 0.0-0.5 on sharp windows!).
+        float glassSpread = max(g_Const.ptConsts.camera.PixelConeSpreadAngle, 0.0005f);
+        float waterMip = clamp(
+            log2(max((waterDist + outHitT) * (glassSpread + rough * 0.35f) * 64.0f, 1.0f)),
+            0.0f,
+            5.0f);
         RageDecodedMaterial secMat;
         bool sampledTex = false;
         uint rejectMask = 0u;
@@ -1139,8 +1180,10 @@ inline void TraceWaterRadianceSample(
             rq.CommittedInstanceID());
         float3 albedo = secMat.diffuse;
         float3 shadeN = secMat.normalW;
+        // BUG-47: Raise SHaRC cache blend threshold (`0.45..0.70`) so smooth/lightly-dusty motel &
+        // car windows preserve crisp high-res BVH textures instead of coarse SHaRC voxels!
         float sharcBlend = (!clampHorizon && ((g_MiniConst.params2.z & 524288u) != 0u) && g_Const.ptConsts.sharc.EntriesNum > 0)
-            ? smoothstep(0.12f, 0.28f, rough) : 0.0f;
+            ? smoothstep(0.45f, 0.70f, rough) : 0.0f;
         float3 sharcCacheRad = float3(0.0f, 0.0f, 0.0f);
         bool hasSharc = false;
         if (sharcBlend > 1e-3f)
@@ -1231,7 +1274,19 @@ inline void TraceWaterRadianceSample(
                         intTint = lerp(float3(1.0f, 1.0f, 1.0f), gt, hitIntW);
                 }
                 float3 envCol = lerp(zenSky, dirSky, 0.25f) * intTint * (hemiVis * canopyAo * skyVis);
-                reflRad += (hitDiffAlb + hitSpecF0 * 0.35f) * envCol;
+                reflRad += hitDiffAlb * envCol;
+                // BUG-47: Directional glossy/metallic sky IBL on reflected car bodies & chrome trim.
+                if (any(hitSpecF0 > 1e-4f))
+                {
+                    float3 r2Dir = reflect(R, shadeN);
+                    float3 specEnv = (hitRough < 0.45f)
+                        ? (env.Eval(r2Dir, hitRough * 4.0f) * intTint * skyVis)
+                        : envCol;
+                    float omV = 1.0f - hitNoV;
+                    float omV2 = omV * omV;
+                    float3 fEnv = hitSpecF0 + (max(1.0f - hitRough, hitSpecF0) - hitSpecF0) * (omV2 * omV2 * omV);
+                    reflRad += fEnv * specEnv * lerp(0.85f, 0.35f, hitRough);
+                }
             }
         }
         if (sunValid)
@@ -1358,14 +1413,19 @@ inline void TraceWaterRadianceSample(
             // and `distSq / (rBulbSq + distSq)`! Do NOT double-multiply `w * w` or `intGate` and
             // do NOT floor `dist2` at `0.04` (which crushed `< 20 cm` nightstand props 4x-8x!).
             float atten;
+            float specAtten;
             if (clipIdx != 0u)
             {
                 atten = coneAtten / max(dist2, 1e-4f);
+                // BUG-29b: Prevent near-bulb GGX specular singularity (`1 / 1e-4 = 10,000x`) on
+                // glossy rims/hoods centimeters from indoor terrarium/lamp bulbs.
+                specAtten = coneAtten / max(dist2, 0.01f);
             }
             else
             {
                 float w = 1.0f - x * x;
                 atten = (w * w * coneAtten * intGate) / max(dist2, 0.04f);
+                specAtten = atten;
             }
             // Full diffuse + GGX specular BRDF on reflected hits (restores golden brass lamp reflections!).
             float3 H = normalize(L + hitV);
@@ -1379,8 +1439,17 @@ inline void TraceWaterRadianceSample(
             float om = 1.0f - VoH;
             float om2 = om * om;
             float3 F = hitSpecF0 + (1.0f - hitSpecF0) * (om2 * om2 * om);
-            float3 lBrdf = hitDiffAlb * (1.0f - F) * 0.318309886f + F * min(D * Vis, 25.0f);
-            reflRad += (lBrdf * NoL + hitDiffAlb * (0.318309886f * backNoL)) * atten * lw1.rgb * clipAtten;
+            float3 diffTerm = (hitDiffAlb * (1.0f - F) * (0.318309886f * NoL) + hitDiffAlb * (0.318309886f * backNoL)) * atten;
+            float3 specTerm = F * (min(D * Vis, 25.0f) * NoL * specAtten);
+            float3 lContrib = (diffTerm + specTerm) * lw1.rgb * clipAtten;
+            if (!isRefMode && !clampHorizon)
+            {
+                float lCap = max(g_Const.ptConsts.preExposedGrayLuminance * 8.0f, 4.0f);
+                float lLum = dot(lContrib, float3(0.2126f, 0.7152f, 0.0722f));
+                if (lLum > lCap)
+                    lContrib *= lCap / lLum;
+            }
+            reflRad += lContrib;
         }
         // Smooth indoor mirror glass 2nd-bounce diffuse indirect GI (cosine-weighted hemisphere):
         // - In `NEE-AT`/`Balanced`/`UltraPerf`: queries Stage-3 SHaRC at Bounce 2 (`b2Pos`), giving
@@ -1546,24 +1615,28 @@ inline void TraceWaterRadianceSample(
                         }
                         if (!skipS2 && !WaterTraceLocalLightVisibility(b2Pos + b2FaceN * 0.02f, L2, d2 * invD2, false, cIdx2))
                             continue;
-                        float att2 = (cIdx2 != 0u) ? (cone2 / max(d2, 1e-4f)) : (((1.0f - x2 * x2) * (1.0f - x2 * x2) * cone2) / max(d2, 0.04f));
+                        // BUG-29b: Floor Bounce-2 random cosine-ray light distance at `0.04` (20 cm)
+                        // instead of `1e-4` (1 cm = 10,000x spike!) so terrarium hood bulbs never inject
+                        // blinding white/orange confetti speckles into smooth glass reflections!
+                        float att2 = (cIdx2 != 0u) ? (cone2 / max(d2, 0.04f)) : (((1.0f - x2 * x2) * (1.0f - x2 * x2) * cone2) / max(d2, 0.04f));
                         giRad += b2Diff * (NoL2 * att2) * lw1.rgb * cAtt2;
                     }
                 }
             }
             else if (giCrossedPortal && Bridge::HasEnvMap())
             {
-                // BUG-29: Clamp isolated 1-bounce indoor window-portal sky escapes relative to
-                // scene exposure so dark undersides (e.g. terrarium glass under blue box) never
-                // receive 50x bright cyan speckles on rare rays escaping through a window portal!
                 float3 gt = t_CloudShadowParams[6].yzw;
-                float3 pSky = env.Eval(giDir, 3.0f) * (any(gt > 1e-4f) ? gt : float3(1.0f, 1.0f, 1.0f));
-                float pSkyCap = max(g_Const.ptConsts.preExposedGrayLuminance * 6.0f, 1.5f);
-                float pSkyLum = dot(pSky, float3(0.2126f, 0.7152f, 0.0722f));
-                if (pSkyLum > pSkyCap)
-                    pSky *= pSkyCap / pSkyLum;
-                giRad = pSky;
+                giRad = env.Eval(giDir, 3.0f) * (any(gt > 1e-4f) ? gt : float3(1.0f, 1.0f, 1.0f));
             }
+            // BUG-29b: Exposure-relative ceiling across ALL Bounce-2 GI paths (SHaRC, emissive,
+            // local-light fallback, and window-portal sky escape) so dark indoor horizontal glass
+            // (terrarium top under blue box) never receives 50x-150x white/orange/cyan dots!
+            float giLumCap = max(
+                g_Const.ptConsts.preExposedGrayLuminance * (isRefMode ? 8.0f : 2.5f),
+                isRefMode ? 1.0f : 0.25f);
+            float giLum = dot(giRad, float3(0.2126f, 0.7152f, 0.0722f));
+            if (giLum > giLumCap)
+                giRad *= giLumCap / giLum;
             reflRad += hitDiffAlb * giRad * (1.0f - sharcBlend);
         }
         if (hasSharc)
@@ -1922,6 +1995,156 @@ inline void TraceWaterRadianceSample(
         }
     }
 
+    // BUG-47 (retail `08e50a38` / `6d7fe774`): Composite physical 2nd-bounce Fresnel reflection &
+    // glass tint/emissive for the nearest sideband-tracked `0x4000` car/building glass pane crossed
+    // BEFORE `outHitT` (e.g. parked sedan windows reflected inside the Starlite Motel window!).
+    if (!clampHorizon && bestGlassT < outHitT && bestGlassT < 250.0f)
+    {
+        float3 gHitPos = ray.Origin + R * bestGlassT;
+        float3 gt0 = gHitPos, gt1 = gHitPos, gt2 = gHitPos;
+        float3 gFaceN = -R;
+        bool gHasVerts = RageLoadTriangleVerticesW(
+            bestGlassInstIdx, bestGlassGeomIdx, bestGlassPrimIdx, bestGlassObjToW, gt0, gt1, gt2, gFaceN);
+        float3 gN = gFaceN;
+        uint gRouteBase = bestGlassRoute * 116u;
+        uint gVbSlot = 0u, gVbShift = 0u, gv0 = 0u, gv1 = 0u, gv2 = 0u;
+        if (RageDecodeTriIndices(gRouteBase, bestGlassPrimIdx, gVbSlot, gVbShift, gv0, gv1, gv2))
+        {
+            float3 gSmoothN;
+            if (RageComputeSmoothNormalFromIndices(gVbSlot, gVbShift, gv0, gv1, gv2, bestGlassBary, bestGlassObjToW, gSmoothN))
+                gN = gSmoothN;
+        }
+        if (dot(gN, -R) < 0.0f)
+            gN = -gN;
+        float gNoV = saturate(dot(gN, -R));
+        float gOm = 1.0f - gNoV;
+        float gOm2 = gOm * gOm;
+        float gFresnel = 0.04f + 0.96f * (gOm2 * gOm2 * gOm);
+
+        // Decode live glass tint & opacity (`R[+0x5C..+0x63]` fp16x4) + optional emissive (`R[+0x40]`).
+        uint gRg = t_RageRouting.Load(gRouteBase + 92u);
+        uint gBa = t_RageRouting.Load(gRouteBase + 96u);
+        float3 gTint = float3(f16tof32(gRg & 0xFFFFu), f16tof32(gRg >> 16u), f16tof32(gBa & 0xFFFFu));
+        float gAlpha = f16tof32(gBa >> 16u);
+        float3 tintTrans = float3(0.68f, 0.68f, 0.68f);
+        if (all(isfinite(gTint)) && isfinite(gAlpha))
+        {
+            float3 gtClamped = any(gTint > 1e-4f) ? clamp(gTint, 0.15f.xxx, 1.0f.xxx) : float3(0.85f, 0.85f, 0.85f);
+            tintTrans = saturate((1.0f - saturate(gAlpha) * 0.75f) * gtClamped);
+        }
+        float3 gEmissive = float3(0.0f, 0.0f, 0.0f);
+        uint gR40 = t_RageRouting.Load(gRouteBase + 64u);
+        float gInt = f16tof32(gR40 & 0xFFFFu);
+        // BUG-61: Require bit 16 (`0x10000`) before treating `R[+0x40]` lo16 as self-emissive!
+        if (((gR40 & 0x10000u) != 0u) && isfinite(gInt) && gInt > 0.01f && all(isfinite(gTint)))
+            gEmissive = max(gTint, 0.0f.xxx) * min(gInt, 8.0f);
+
+        // 2nd-bounce reflection off the car window (`R2 = reflect(R, gN)`): fast Near-BVH hit +
+        // crisp sky cubemap + shadowed direct sun glint!
+        float3 R2 = reflect(R, gN);
+        float3 gRefl = Bridge::HasEnvMap() ? env.Eval(R2, 0.0f) : float3(0.0f, 0.0f, 0.0f);
+        if (glassInMlo)
+            gRefl *= 0.25f;
+        RayDesc g2Ray;
+        g2Ray.Origin = gHitPos + gN * 0.01f;
+        g2Ray.Direction = R2;
+        g2Ray.TMin = 0.02f;
+        g2Ray.TMax = 150.0f;
+#if DARNER_DXR12_OMM
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> gq;
+#else
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> gq;
+#endif
+        gq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xDFu, g2Ray);
+        while (gq.Proceed())
+        {
+            if (gq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            {
+                float c2T = gq.CandidateTriangleRayT();
+                float3 c2Pos = g2Ray.Origin + R2 * c2T;
+                if (RageAlphaTestGlass(
+                    gq.CandidateInstanceID(),
+                    gq.CandidateInstanceContributionToHitGroupIndex(),
+                    gq.CandidateGeometryIndex(),
+                    gq.CandidatePrimitiveIndex(),
+                    gq.CandidateTriangleBarycentrics(),
+                    0.25f,
+                    c2Pos,
+                    c2T))
+                {
+                    gq.CommitNonOpaqueTriangleHit();
+                }
+            }
+        }
+        if (gq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        {
+            float g2HitT = gq.CommittedRayT();
+            float3 g2HitPos = g2Ray.Origin + R2 * g2HitT;
+            uint g2InstContrib = gq.CommittedInstanceContributionToHitGroupIndex();
+            uint g2GeomIdx = gq.CommittedGeometryIndex();
+            uint g2PrimIdx = gq.CommittedPrimitiveIndex();
+            float2 g2Bary = gq.CommittedTriangleBarycentrics();
+            uint g2Route = RageRouteIndex(g2InstContrib, g2GeomIdx);
+            uint g2RouteBase = g2Route * 116u;
+            float3 g2Alb = float3(0.25f, 0.25f, 0.25f);
+            float3 g2ShadeN = normalize(float3(-R2.xy, 0.45f));
+            uint g2Vb = 0u, g2Shift = 0u, g2v0 = 0u, g2v1 = 0u, g2v2 = 0u;
+            if (RageDecodeTriIndices(g2RouteBase, g2PrimIdx, g2Vb, g2Shift, g2v0, g2v1, g2v2))
+            {
+                float3x4 g2ObjToW = gq.CommittedObjectToWorld3x4();
+                float3 g2SmN;
+                if (RageComputeSmoothNormalFromIndices(g2Vb, g2Shift, g2v0, g2v1, g2v2, g2Bary, g2ObjToW, g2SmN))
+                {
+                    if (dot(g2SmN, -R2) < 0.0f)
+                        g2SmN = -g2SmN;
+                    g2ShadeN = g2SmN;
+                }
+                float2 g2Uv;
+                uint g2DiffSlot = t_RageRouting.Load(g2RouteBase + 52u) & 0x07FFFFFFu;
+                uint g2HeapLim = g_MiniConst.params2.x;
+                if (g2DiffSlot >= 16u && g2DiffSlot < g2HeapLim
+                    && RageComputeUV(g2RouteBase, g2Vb, g2Shift, g2v0, g2v1, g2v2, g2Bary, g2Uv))
+                {
+                    float g2Mip = clamp(log2(max((waterDist + bestGlassT + g2HitT) * 0.08f, 1.0f)), 0.5f, 5.0f);
+                    Texture2D<float4> g2Tex = ResourceDescriptorHeap[NonUniformResourceIndex(g2DiffSlot)];
+                    float3 g2S = g2Tex.SampleLevel(s_MaterialSampler, g2Uv, g2Mip).rgb;
+                    if (all(isfinite(g2S)))
+                        g2Alb = saturate(g2S);
+                }
+            }
+            float3 g2Lit = float3(0.0f, 0.0f, 0.0f);
+            if (Bridge::HasEnvMap())
+            {
+                float3 g2Zen = env.Eval(float3(0.0f, 0.0f, 1.0f), 2.0f);
+                float g2Hemi = saturate(0.5f + 0.5f * g2ShadeN.z);
+                g2Lit += g2Alb * g2Zen * (g2Hemi * 0.60f);
+            }
+            if (sunValid)
+            {
+                float g2NoL = saturate(dot(g2ShadeN, sunDir));
+                if (g2NoL > 0.0f)
+                {
+                    float g2Cloud = RageEvalCloudShadow(g2HitPos);
+                    if (g2Cloud > 0.001f && WaterTraceSunVisibility(g2HitPos + g2ShadeN * 0.03f, sunDir, hasFarTlas, 0.02f))
+                        g2Lit += (g2Alb * 0.318309886f) * (g2NoL * g2Cloud) * sunIrradPreExp;
+                }
+            }
+            gRefl = g2Lit;
+        }
+        else if (sunValid && sunDir.z > 0.01f)
+        {
+            float gSunAlign = saturate(dot(R2, sunDir));
+            if (gSunAlign > 0.996f)
+            {
+                float gCloud = RageEvalCloudShadow(gHitPos);
+                if (gCloud > 0.001f && WaterTraceSunVisibility(gHitPos + gN * 0.03f, sunDir, hasFarTlas, 0.02f))
+                    gRefl += min(sunIrradPreExp * (gCloud * pow(gSunAlign, 512.0f) * 2.0f), 40.0f.xxx);
+            }
+        }
+
+        reflRad = reflRad * ((1.0f - gFresnel) * tintTrans) + gRefl * gFresnel + gEmissive;
+    }
+
     // Retail `4be59685cba35bdf` (`CS_ResolveScreenSpace_GBufferSSR`) short-range tabletop/contact
     // reflection pass on smooth glass (`!clampHorizon && hasGlassSsr`, `t23` = opaque depth,
     // `t35` = forward glass layer depth, `t22` = Frame N-1 post-Stage-9 HDR * `ssrExpRatio`):
@@ -1951,6 +2174,9 @@ inline void TraceWaterRadianceSample(
                 originSpx = clamp(int2(float2(oNdc.x * 0.5f + 0.5f, 0.5f - oNdc.y * 0.5f) * g_Const.view.viewportSize), int2(0, 0), maxPx);
             }
             const uint kSsrSteps = 16u;
+            float prevFracT = 0.0f;
+            float2 invVp = rcp(max(g_Const.view.viewportSize, float2(1.0f, 1.0f)));
+            float ssrLumCap = max(g_Const.ptConsts.preExposedGrayLuminance * 4.0f, 1.0f);
             [loop]
             for (uint ss = 1u; ss <= kSsrSteps; ++ss)
             {
@@ -1966,14 +2192,88 @@ inline void TraceWaterRadianceSample(
                     break;
                 int2 spx = clamp(int2(uv * g_Const.view.viewportSize), int2(0, 0), maxPx);
                 if (all(spx == originSpx))
+                {
+                    prevFracT = fracT;
                     continue;
+                }
                 float opD = abs(t_RageDepth.Load(int3(spx, 0)));
                 uint2 glW = t_RageGlassLayer.Load(int3(spx, 0));
-                float glD = ((glW.x & 0xFFFFFFu) != 0u) ? asfloat(glW.y) : 0.0f;
-                float sceneD = max(opD, isfinite(glD) ? glD : 0.0f);
+                float glD = 0.0f;
+                uint glP = glW.x & 0xFFFFFFu;
+                // BUG-29b: Reject coplanar horizontal glass (`abs(dot(spxGlassN, waveN)) >= 0.70`) so a
+                // horizontal terrarium lid NEVER self-reflects its own previous-frame glass sparkles,
+                // while vertical glass bottles/cups sitting ON a tabletop still reflect cleanly!
+                if (glP != 0u)
+                {
+                    float rawGlD = asfloat(glW.y);
+                    if (isfinite(rawGlD) && rawGlD > opD)
+                    {
+                        float2 geS = float2((float)(glP & 0xFFFu), (float)((glP >> 12u) & 0xFFFu)) * (1.0f / 2047.5f) - 1.0f;
+                        float3 gnS = float3(geS, 1.0f - abs(geS.x) - abs(geS.y));
+                        float gtS = saturate(-gnS.z);
+                        gnS.x -= gnS.x >= 0.0f ? gtS : -gtS;
+                        gnS.y -= gnS.y >= 0.0f ? gtS : -gtS;
+                        float gl2S = dot(gnS, gnS);
+                        if (gl2S > 1e-8f && abs(dot(gnS * rsqrt(gl2S), waveN)) < 0.70f)
+                            glD = rawGlD;
+                    }
+                }
+                float sceneD = max(opD, glD);
                 if (sceneD > ndc.z && sceneD > 1e-6f)
                 {
-                    float4 wSurf = mul(float4(ndc.xy, sceneD, 1.0f), g_Const.view.matClipToWorldNoOffset);
+                    // BUG-29b: 3-step binary refinement between `prevFracT` and `fracT` to prevent
+                    // discrete-step salt-and-pepper confetti on thin tabletop props!
+                    float loF = prevFracT;
+                    float hiF = fracT;
+                    float3 bestNdc = ndc;
+                    float bestSceneD = sceneD;
+                    float bestFrac = fracT;
+                    [unroll]
+                    for (uint bi = 0u; bi < 3u; ++bi)
+                    {
+                        float midF = 0.5f * (loF + hiF);
+                        float4 mc = lerp(ssrStartClip, ssrEndClip, midF);
+                        if (mc.w <= 0.05f)
+                            break;
+                        float3 mNdc = mc.xyz / mc.w;
+                        float2 mUv = float2(mNdc.x * 0.5f + 0.5f, 0.5f - mNdc.y * 0.5f);
+                        if (mUv.x <= 0.002f || mUv.x >= 0.998f || mUv.y <= 0.002f || mUv.y >= 0.998f)
+                            break;
+                        int2 mPx = clamp(int2(mUv * g_Const.view.viewportSize), int2(0, 0), maxPx);
+                        float mOpD = abs(t_RageDepth.Load(int3(mPx, 0)));
+                        uint2 mGlW = t_RageGlassLayer.Load(int3(mPx, 0));
+                        float mGlD = 0.0f;
+                        uint mGlP = mGlW.x & 0xFFFFFFu;
+                        if (mGlP != 0u)
+                        {
+                            float mRawD = asfloat(mGlW.y);
+                            if (isfinite(mRawD) && mRawD > mOpD)
+                            {
+                                float2 me = float2((float)(mGlP & 0xFFFu), (float)((mGlP >> 12u) & 0xFFFu)) * (1.0f / 2047.5f) - 1.0f;
+                                float3 mn = float3(me, 1.0f - abs(me.x) - abs(me.y));
+                                float mt = saturate(-mn.z);
+                                mn.x -= mn.x >= 0.0f ? mt : -mt;
+                                mn.y -= mn.y >= 0.0f ? mt : -mt;
+                                float ml2 = dot(mn, mn);
+                                if (ml2 > 1e-8f && abs(dot(mn * rsqrt(ml2), waveN)) < 0.70f)
+                                    mGlD = mRawD;
+                            }
+                        }
+                        float mSceneD = max(mOpD, mGlD);
+                        if (mSceneD > mNdc.z && mSceneD > 1e-6f)
+                        {
+                            hiF = midF;
+                            bestNdc = mNdc;
+                            bestSceneD = mSceneD;
+                            bestFrac = midF;
+                        }
+                        else
+                        {
+                            loF = midF;
+                        }
+                    }
+                    curT = ssrMaxDist * bestFrac;
+                    float4 wSurf = mul(float4(bestNdc.xy, bestSceneD, 1.0f), g_Const.view.matClipToWorldNoOffset);
                     if (abs(wSurf.w) > 1e-6f)
                     {
                         float3 surfW = wSurf.xyz / wSurf.w;
@@ -1983,7 +2283,9 @@ inline void TraceWaterRadianceSample(
                         float thick = zRay - zSurf;
                         if (thick > 0.002f && thick < 0.12f)
                         {
-                            // Reproject matched 3D contact point into Frame N-1 HDR (`t_RageSpecular`).
+                            // Reproject matched 3D contact point into Frame N-1 HDR (`t_RageSpecular`)
+                            // using 4-tap +/-0.5 px clamped gather so raw pre-DLSS-RR 1-spp HDR
+                            // fireflies never transfer as bright confetti dots onto tabletop glass!
                             float4 pClip = mul(float4(surfW, 1.0f), g_Const.previousView.matWorldToClip);
                             if (pClip.w > 1e-4f)
                             {
@@ -1991,13 +2293,27 @@ inline void TraceWaterRadianceSample(
                                 float2 pUv = float2(pNdc.x * 0.5f + 0.5f, 0.5f - pNdc.y * 0.5f);
                                 if (all(pUv > 0.002f) && all(pUv < 0.998f))
                                 {
-                                    float3 ssrCol = max(t_RageSpecular.SampleLevel(s_LinearClampSampler, pUv, 0.0f).rgb * ssrExpRatio, 0.0f.xxx);
+                                    float2 hOff = invVp * 0.5f;
+                                    float3 s0 = max(t_RageSpecular.SampleLevel(s_LinearClampSampler, pUv + float2(-hOff.x, -hOff.y), 0.0f).rgb * ssrExpRatio, 0.0f.xxx);
+                                    float3 s1 = max(t_RageSpecular.SampleLevel(s_LinearClampSampler, pUv + float2( hOff.x, -hOff.y), 0.0f).rgb * ssrExpRatio, 0.0f.xxx);
+                                    float3 s2 = max(t_RageSpecular.SampleLevel(s_LinearClampSampler, pUv + float2(-hOff.x,  hOff.y), 0.0f).rgb * ssrExpRatio, 0.0f.xxx);
+                                    float3 s3 = max(t_RageSpecular.SampleLevel(s_LinearClampSampler, pUv + float2( hOff.x,  hOff.y), 0.0f).rgb * ssrExpRatio, 0.0f.xxx);
+                                    float l0 = dot(s0, float3(0.2126f, 0.7152f, 0.0722f));
+                                    float l1 = dot(s1, float3(0.2126f, 0.7152f, 0.0722f));
+                                    float l2 = dot(s2, float3(0.2126f, 0.7152f, 0.0722f));
+                                    float l3 = dot(s3, float3(0.2126f, 0.7152f, 0.0722f));
+                                    if (l0 > ssrLumCap) s0 *= ssrLumCap / l0;
+                                    if (l1 > ssrLumCap) s1 *= ssrLumCap / l1;
+                                    if (l2 > ssrLumCap) s2 *= ssrLumCap / l2;
+                                    if (l3 > ssrLumCap) s3 *= ssrLumCap / l3;
+                                    float3 ssrCol = 0.25f * (s0 + s1 + s2 + s3);
                                     if (all(isfinite(ssrCol)))
                                     {
                                         float edgeW = saturate(min(pUv.x, 1.0f - pUv.x) * 16.0f) * saturate(min(pUv.y, 1.0f - pUv.y) * 16.0f);
                                         float roughFade = saturate((0.25f - rough) * 6.0f);
                                         reflRad = lerp(reflRad, ssrCol, edgeW * roughFade);
-                                        outHitT = min(curT, outHitT);
+                                        if (abs(curT - outHitT) <= 0.35f)
+                                            outHitT = min(curT, outHitT);
                                     }
                                 }
                             }
@@ -2005,6 +2321,7 @@ inline void TraceWaterRadianceSample(
                         }
                     }
                 }
+                prevFracT = fracT;
             }
         }
     }
@@ -2023,10 +2340,12 @@ void V2WaterReflCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     float waterDepth = t_RageWaterDepth[px];
     uint waterAlpha = (uint)round(saturate(water.a) * 255.0f);
     uint waterMask = waterAlpha & 63u;
+    bool writeHitInst = (g_MiniConst.params2.z & (1u << 27u)) != 0u;
     if (!any(water.rgb > 0.0f) || (waterAlpha & 0xC0u) == 0u || !(waterDepth > 0.0f) || !isfinite(waterDepth))
     {
         u_WaterReflRgb9e5[px] = 0u;
         u_WaterHitTOut[px] = 65504.0f;
+        if (writeHitInst) u_ReflHitInst[px] = 0xFFFFu;
         u_SecondarySurfacePositionNormal[px] = float4(0.0f, 0.0f, 0.0f, 65504.0f);
         u_GlassDepthHistOut[px] = 0.0f;
         return;
@@ -2038,6 +2357,7 @@ void V2WaterReflCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     {
         u_WaterReflRgb9e5[px] = 0u;
         u_WaterHitTOut[px] = 65504.0f;
+        if (writeHitInst) u_ReflHitInst[px] = 0xFFFFu;
         u_SecondarySurfacePositionNormal[px] = float4(0.0f, 0.0f, 0.0f, 65504.0f);
         u_GlassDepthHistOut[px] = 0.0f;
         return;
@@ -2110,6 +2430,7 @@ void V2WaterReflCS(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     float3 reflSum = float3(0.0f, 0.0f, 0.0f);
     float minHitT = 65504.0f;
+    uint minHitInst = 0xFFFFu;
 
     [loop]
     for (uint s = 0u; s < spp; ++s)
@@ -2118,12 +2439,17 @@ void V2WaterReflCS(uint3 dispatchThreadID : SV_DispatchThreadID)
         float u2 = frac(baseU2 + float(s) * 0.61803399f);
         float3 sampleRad;
         float sampleHitT;
+        uint sampleHitInst;
         TraceWaterRadianceSample(
             waterPosW, waterDepth, waterDist, waveN, V, rough, float2(u1, u2),
             sunDir, sunIrradPreExp, sunValid, hasFarTlas, true, 0.0f, false, isRefMode,
-            sampleRad, sampleHitT);
+            sampleRad, sampleHitT, sampleHitInst);
         reflSum += sampleRad;
-        minHitT = min(minHitT, sampleHitT);
+        if (sampleHitT < minHitT)
+        {
+            minHitT = sampleHitT;
+            minHitInst = sampleHitInst;
+        }
     }
 
     float3 avgRad = reflSum * (1.0f / float(spp));
@@ -2134,12 +2460,12 @@ void V2WaterReflCS(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     // Virtual-point reprojected temporal EMA for water reflections along unjittered center ray
     // (`unjitWaterDir`), matching DLSS-RR `SpecularMvec` parallax with ZERO static +/-0.5 px blur!
+    // BUG-51: Use direction-only `w = 0` reprojection on sky hits instead of finite `50000 m`.
     if (hasWaterHist && surfHistValid)
     {
-        float3 virtWaterPosW = (minHitT > 0.0f && minHitT < 65000.0f)
-            ? (camRay.origin + unjitWaterDir * (waterDist + minHitT))
-            : (camRay.origin + unjitWaterDir * 50000.0f);
-        float4 prevClip = mul(float4(virtWaterPosW, 1.0f), g_Const.previousView.matWorldToClipNoOffset);
+        float4 prevClip = (minHitT > 0.0f && minHitT < 65000.0f)
+            ? mul(float4(camRay.origin + unjitWaterDir * (waterDist + minHitT), 1.0f), g_Const.previousView.matWorldToClipNoOffset)
+            : mul(float4(unjitWaterDir, 0.0f), g_Const.previousView.matWorldToClipNoOffset);
         if (prevClip.w > 1e-4f)
         {
             float3 prevNdc = prevClip.xyz / prevClip.w;
@@ -2262,6 +2588,7 @@ void V2WaterReflCS(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     u_WaterReflRgb9e5[px] = EncodeRageRgb9e5(avgRad);
     u_WaterHitTOut[px] = minHitT;
+    if (writeHitInst) u_ReflHitInst[px] = minHitInst;
 }
 
 // Populates GTA VI's native half-res `t81` (`960x544 R8G8_UNORM`, bound at `u65` = `u_NativeHdrSync`)
@@ -2341,7 +2668,9 @@ void V2WaterSunShadowCS(uint3 dispatchThreadID : SV_DispatchThreadID)
 
 // Unified hardware `RAY_FLAG_NONE` sealed-MLO shell probe shared by `V2CamMloProbeCS`
 // and `V2GlassReflCS`: opaque `roomId != 0` MLO shells commit directly via `CommittedInstanceID()`,
-// stepping past at most `maxSteps - 1` `roomId == 0` small obstructions (lamps, beams, pitchers).
+// stepping past at most `maxSteps - 1` `roomId == 0` small props (lamps, beams, pitchers), while
+// STOPPING immediately on solid static exterior architecture (`(hitMask & 0x80) != 0 && roomId == 0`)
+// so outdoor porch soffits & stucco walls NEVER punch through into adjacent/upstairs MLO rooms (BUG-46)!
 inline bool CamProbeRayHitsMloShellEx(float3 originW, float3 dir, float maxT, bool allowPortal, uint maxSteps)
 {
     uint rejectMask = allowPortal ? 0x4100u : 0x5100u;
@@ -2395,6 +2724,11 @@ inline bool CamProbeRayHitsMloShellEx(float3 originW, float3 dir, float maxT, bo
             return false;
         if (RageReadSecondaryRoomIdFromInstId(cq.CommittedInstanceID()) != 0u)
             return true;
+        // BUG-46: Stop immediately on solid static exterior building architecture (`0x80` OR `0x40`/`0x60`
+        // overhangs/walls when `roomId == 0`) — never step through motel walkway overhangs or stucco walls!
+        uint hitMask = (t_RageInstances.Load(cq.CommittedInstanceIndex() * 64u + 48u) >> 24u) & 0xFFu;
+        if ((hitMask & 0xC0u) != 0u)
+            return false;
         tMin = cq.CommittedRayT() + 0.01f;
     }
     return false;
@@ -2405,34 +2739,42 @@ inline bool CamProbeRayHitsMloShell(float3 originW, float3 dir, float maxT, bool
     return CamProbeRayHitsMloShellEx(originW, dir, maxT, allowPortal, 4u);
 }
 
-// BUG-27: True 3D MLO room enclosure check. Walking outdoors under a stilt house wooden deck
-// (`bridge-water`) has `roomId == 0` dirt below and open air horizontally on all sides, whereas
-// every genuine MLO interior room has an MLO floor directly below (`-Z`, `roomId != 0` with ZERO
-// stepping through solid `roomId == 0` floors!) OR >= 2/4 horizontal MLO walls/portals!
-inline bool CamProbeHasMloEnclosure(float3 posW)
+// BUG-27 + BUG-46: True 3D MLO room enclosure check. Walking outdoors under a stilt house wooden
+// deck (`bridge-water`) or L-shaped 2-story motel walkway overhang (`ch2-sarc0006`) has `roomId == 0`
+// ground below and open air on at least two sides, whereas every genuine MLO interior room has an
+// MLO floor directly below (`-Z`, `roomId != 0`) OR camera-aligned forward + >= 3/4 horizontal
+// MLO walls/portals surrounding the camera!
+inline bool CamProbeHasMloEnclosure(float3 posW, float3 fwdN, float3 rightN)
 {
     // 1. Direct downward floor check (max 1 step past a small rug/prop, never punching through decks):
     if (CamProbeRayHitsMloShellEx(posW, float3(0.0f, 0.0f, -1.0f), 6.0f, false, 2u))
         return true;
-    // 2. Horizontal wall/portal enclosure: inside an MLO room at least 2 of 4 cardinal walls/portals
-    // surround the camera (even if 1-2 behind-camera walls are frustum-culled).
-    uint hHits = 0u;
+    // 2. Camera-aligned horizontal wall/portal enclosure: inside an MLO room, forward MUST hit an
+    //    MLO wall/portal and at least 3 of 4 horizontal directions (`fwd, +right, -right, -fwd`)
+    //    must hit MLO walls/portals (even if 1 behind-camera wall is frustum-culled!).
+    float3 hDirs[4] = {
+        normalize(float3(fwdN.xy, 0.05f)),
+        normalize(float3(rightN.xy, 0.05f)),
+        normalize(float3(-rightN.xy, 0.05f)),
+        normalize(float3(-fwdN.xy, 0.05f))
+    };
+    if (!CamProbeRayHitsMloShellEx(posW, hDirs[0], 20.0f, true, 2u))
+        return false;
+    uint hHits = 1u;
     [loop]
-    for (uint hi = 0u; hi < 4u; ++hi)
+    for (uint hi = 1u; hi < 4u; ++hi)
     {
-        float ang = float(hi) * 1.57079633f;
-        float3 hd = normalize(float3(cos(ang), sin(ang), 0.05f));
-        if (CamProbeRayHitsMloShellEx(posW, hd, 16.0f, true, 2u))
+        if (CamProbeRayHitsMloShellEx(posW, hDirs[hi], 20.0f, true, 2u))
         {
             hHits++;
-            if (hHits >= 2u)
+            if (hHits >= 3u)
                 return true;
         }
     }
     return false;
 }
 
-inline bool CamProbePointInSealedMloCanopy(float3 posW, out bool outHitCeil)
+inline bool CamProbePointInSealedMloCanopy(float3 posW, out bool outHitCeil, float3 fwdN, float3 rightN)
 {
     outHitCeil = false;
     uint hits = 0u;
@@ -2461,21 +2803,34 @@ inline bool CamProbePointInSealedMloCanopy(float3 posW, out bool outHitCeil)
         }
         else
         {
-            // Inside an MLO room (e.g. `ch2-sarc0001`), the wall behind the camera can be
-            // frustum-culled in `SceneBVH`, leaving 3/4 canopy rays hitting the MLO shell/portals.
-            // Keep `hits >= 3u` AND verify 3D floor/wall enclosure so walking outdoors underneath
-            // an elevated stilt-house MLO (`bridge-water`) NEVER false-triggers sealed MLO!
             if (hit)
             {
                 hits++;
                 if (hits >= 3u)
-                    return CamProbeHasMloEnclosure(posW);
+                    return CamProbeHasMloEnclosure(posW, fwdN, rightN);
             }
             if (hits + (4u - di) < 3u)
                 return false;
         }
     }
-    return (hits >= 3u) && CamProbeHasMloEnclosure(posW);
+    return (hits >= 3u) && CamProbeHasMloEnclosure(posW, fwdN, rightN);
+}
+
+inline bool CamProbePointInSealedMloCanopy(float3 posW, out bool outHitCeil)
+{
+    float3 right = float3(
+        g_Const.view.matWorldToView[0][0],
+        g_Const.view.matWorldToView[1][0],
+        g_Const.view.matWorldToView[2][0]);
+    float rl = length(right);
+    float3 rightN = (rl > 1e-4f) ? (right / rl) : float3(1.0f, 0.0f, 0.0f);
+    float3 fwd = -float3(
+        g_Const.view.matWorldToView[0][2],
+        g_Const.view.matWorldToView[1][2],
+        g_Const.view.matWorldToView[2][2]);
+    float fl = length(fwd);
+    float3 fwdN = (fl > 1e-4f) ? (fwd / fl) : float3(0.0f, 1.0f, 0.0f);
+    return CamProbePointInSealedMloCanopy(posW, outHitCeil, fwdN, rightN);
 }
 
 inline bool CamOffsetCrossesMloPortal(float3 a, float3 b)
@@ -2494,7 +2849,8 @@ inline bool CamOffsetCrossesMloPortal(float3 a, float3 b)
 #else
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> pq;
 #endif
-    pq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xCAu, pr);
+    // BUG-46: Widen mask `0xCAu -> 0xCEu` to also block stepping through dynamic exterior doors (`0x04`).
+    pq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xCEu, pr);
     while (pq.Proceed())
     {
         if (pq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
@@ -2517,6 +2873,45 @@ inline bool CamOffsetCrossesMloPortal(float3 a, float3 b)
     return (pq.CommittedStatus() == COMMITTED_TRIANGLE_HIT);
 }
 
+inline bool CamProbeRayEscapesOpenSky(float3 originW, float3 dir)
+{
+    RayDesc sr;
+    sr.Origin = originW;
+    sr.Direction = dir;
+    sr.TMin = 0.02f;
+    sr.TMax = 40.0f;
+#if DARNER_DXR12_OMM
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS> sq;
+#else
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> sq;
+#endif
+    sq.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0xCAu, sr);
+    bool hitPortal = false;
+    while (sq.Proceed())
+    {
+        if (sq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            uint cRoute = RageRouteIndex(
+                sq.CandidateInstanceContributionToHitGroupIndex(),
+                sq.CandidateGeometryIndex());
+            uint w0 = t_RageRouting.Load(cRoute * 116u);
+            if ((w0 & 0x1000u) != 0u)
+            {
+                hitPortal = true;
+                sq.Abort();
+                break;
+            }
+            if ((w0 & 0x5100u) == 0u && RageReadSecondaryRoomIdFromInstId(sq.CandidateInstanceID()) != 0u)
+            {
+                sq.CommitNonOpaqueTriangleHit();
+                sq.Abort();
+                break;
+            }
+        }
+    }
+    return !hitPortal && (sq.CommittedStatus() == COMMITTED_NOTHING);
+}
+
 inline bool CamIsInSealedMloRoom()
 {
     float3 camP = g_Const.ptConsts.camera.PosW;
@@ -2533,32 +2928,51 @@ inline bool CamIsInSealedMloRoom()
     float fl = length(fwd);
     float3 fwdN = (fl > 1e-4f) ? (fwd / fl) : float3(0.0f, 1.0f, 0.0f);
 
-    // BUG-20: Probe forward along the camera's unobstructed sightline (`0.60 / 1.10 / 1.60 m`)
+    // BUG-46: Topological in-frustum open-sky early-out: if the camera is NOT standing over an MLO
+    // floor (`-Z`) AND >= 2/3 forward-upward in-frustum sightlines escape cleanly to open sky with
+    // zero MLO hits & zero `0x1000` portals, the camera is provably OUTDOORS (e.g. orbiting under
+    // the 2-story Starlite Motel walkway overhang in `ch2-sarc0006`!) -> immediately return false!
+    if (!CamProbeRayHitsMloShellEx(camP, float3(0.0f, 0.0f, -1.0f), 6.0f, false, 2u))
+    {
+        uint openCnt = 0u;
+        float3 skyDirs[3] = {
+            normalize(fwdN + float3(0.0f, 0.0f, 0.15f)),
+            normalize(fwdN + rightN * 0.35f + float3(0.0f, 0.0f, 0.15f)),
+            normalize(fwdN - rightN * 0.35f + float3(0.0f, 0.0f, 0.15f))
+        };
+        [unroll]
+        for (uint si = 0u; si < 3u; ++si)
+        {
+            if (CamProbeRayEscapesOpenSky(camP, skyDirs[si]))
+                openCnt++;
+        }
+        if (openCnt >= 2u)
+            return false;
+    }
+
+    // BUG-20 + BUG-46: Probe forward along the camera's unobstructed sightline (`0.60 / 1.10 / 1.60 m`)
     // even when the ceiling directly above `camera.PosW` is frustum-culled behind the near plane
-    // (e.g. `ch1-sarc0010` kitchen corner!). `CamOffsetCrossesMloPortal` guarantees an outdoor
-    // camera NEVER crosses a `0x1000` doorway/window portal into an interior room!
-    float3 offsets[8] = {
+    // (e.g. `ch1-sarc0010` kitchen corner!). Dropped backward `-fwdN * 0.25f` probe that backed into
+    // exterior motel walls during 360-degree camera orbits!
+    float3 offsets[7] = {
         float3(0.0f, 0.0f, 0.0f),
         rightN * 0.25f,
         -rightN * 0.25f,
         fwdN * 0.25f,
-        -fwdN * 0.25f,
         fwdN * 0.60f,
         fwdN * 1.10f,
         fwdN * 1.60f
     };
     [loop]
-    for (uint attempt = 0u; attempt < 8u; ++attempt)
+    for (uint attempt = 0u; attempt < 7u; ++attempt)
     {
-        if (attempt >= 5u && fl <= 1e-4f)
+        if (attempt >= 4u && fl <= 1e-4f)
             break;
         float3 probeP = camP + offsets[attempt];
-        // BUG-14: Never allow offset probes (`-fwdN * 0.25f`, `fwdN * 1.10f`, etc.) to reach across a
-        // `0x1000` doorway/window portal!
         if (attempt > 0u && CamOffsetCrossesMloPortal(camP, probeP))
             continue;
         bool hitCeil = false;
-        if (CamProbePointInSealedMloCanopy(probeP, hitCeil))
+        if (CamProbePointInSealedMloCanopy(probeP, hitCeil, fwdN, rightN))
             return true;
     }
     return false;
@@ -2619,9 +3033,10 @@ inline bool GlassFrontSideIsInsideMlo(float3 glassPosW, float3 V, bool camInMlo)
 // forward glass pixel shaders composite crisp 3D reflections + refraction + tint + smudges 1:1!
 groupshared uint gs_GlassTileHasGlass;
 groupshared uint gs_GlassTileCamInMlo;
+groupshared float4 gs_GlassRadDepth[64];
 
 [numthreads(8, 8, 1)]
-void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
+void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV_GroupThreadID, uint groupIndex : SV_GroupIndex)
 {
     uint2 px = dispatchThreadID.xy;
     bool inBounds = (px.x < g_Const.ptConsts.imageWidth && px.y < g_Const.ptConsts.imageHeight);
@@ -2641,153 +3056,295 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex
     if (hasGlassPx)
         InterlockedOr(gs_GlassTileHasGlass, 1u);
     GroupMemoryBarrierWithGroupSync();
-    if (groupIndex == 0u && gs_GlassTileHasGlass != 0u)
+    bool writeHitInst = (g_MiniConst.params2.z & (1u << 27u)) != 0u;
+    if (gs_GlassTileHasGlass == 0u)
     {
-        bool hasStage3CamMlo = (g_MiniConst.params2.z & 16777216u) != 0u;
-        gs_GlassTileCamInMlo = hasStage3CamMlo
-            ? ((u_ProbeBuffer.Load(252u) != 0u) ? 1u : 0u)
-            : (CamIsInSealedMloRoom() ? 1u : 0u);
+        if (inBounds)
+        {
+            u_WaterReflRgb9e5[px] = 0u;
+            u_WaterHitTOut[px] = 0.0f;
+            if (writeHitInst) u_ReflHitInst[px] = 0xFFFFu;
+            u_SecondarySurfacePositionNormal[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+            u_GlassDepthHistOut[px] = 0.0f;
+        }
+        return;
+    }
+    if (groupIndex == 0u)
+    {
+        if ((g_MiniConst.params2.z & 33554432u) != 0u)
+        {
+            gs_GlassTileCamInMlo = ((g_MiniConst.params2.z & 67108864u) != 0u) ? 1u : 0u;
+        }
+        else
+        {
+            bool hasStage3CamMlo = (g_MiniConst.params2.z & 16777216u) != 0u;
+            gs_GlassTileCamInMlo = hasStage3CamMlo
+                ? ((u_ProbeBuffer.Load(252u) != 0u) ? 1u : 0u)
+                : (CamIsInSealedMloRoom() ? 1u : 0u);
+        }
     }
     GroupMemoryBarrierWithGroupSync();
 
-    if (!inBounds)
-        return;
-
-    if (!hasGlassPx)
-    {
-        u_WaterReflRgb9e5[px] = 0u;
-        u_WaterHitTOut[px] = 0.0f;
-        u_SecondarySurfacePositionNormal[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
-        u_GlassDepthHistOut[px] = 0.0f;
-        return;
-    }
-
-    float3 glassPosW;
-    float glassDist;
-    if (!ReconstructWaterPosW(px, glassDepth, glassPosW, glassDist))
-    {
-        u_WaterReflRgb9e5[px] = 0u;
-        u_WaterHitTOut[px] = 0.0f;
-        u_SecondarySurfacePositionNormal[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
-        u_GlassDepthHistOut[px] = 0.0f;
-        return;
-    }
-
-    float2 ge = float2((float)(gp & 0xFFFu), (float)((gp >> 12u) & 0xFFFu)) * (1.0f / 2047.5f) - 1.0f;
-    float3 gn = float3(ge, 1.0f - abs(ge.x) - abs(ge.y));
-    float gt = saturate(-gn.z);
-    gn.x -= gn.x >= 0.0f ? gt : -gt;
-    gn.y -= gn.y >= 0.0f ? gt : -gt;
-    float gl2 = dot(gn, gn);
-    float3 glassN = (gl2 > 1e-8f) ? (gn * rsqrt(gl2)) : float3(0.0f, 0.0f, 1.0f);
-    float glassRough = clamp(float((gw.x >> 24u) & 31u) * (1.0f / 31.0f), 0.02f, 1.0f);
-
-    Ray camRay = Bridge::computeCameraRay(px);
-    float3 V = -camRay.dir;
-    if (dot(glassN, V) < 0.0f)
-        glassN = -glassN;
-    float nDotV = dot(glassN, V);
-    if (nDotV < 0.02f)
-        glassN = normalize(glassN - V * (nDotV - 0.02f));
-
-    float4 sunDirParam = t_CloudShadowParams[4];
-    float4 sunIrradParam = t_CloudShadowParams[5];
-    float3 sunDir = sunDirParam.xyz;
-    float3 sunIrradPreExp = sunIrradParam.rgb;
-    bool sunValid = sunIrradParam.w > 0.5f;
+    float3 glassPosW = float3(0.0f, 0.0f, 0.0f);
+    float glassDist = 0.0f;
+    bool validGlass = hasGlassPx && ReconstructWaterPosW(px, glassDepth, glassPosW, glassDist);
 
     uint flags = g_MiniConst.params2.z;
     bool isRefMode = (flags & 16u) != 0u;
     bool hasFarTlas = (flags & 8192u) != 0u;
     bool hasGlassHist = !isRefMode && ((flags & 1048576u) != 0u);
-    // NEVER read behind-glass opaque `t_RageStencil[px]` / `t_RageInteriorMask[px]` to classify
-    // exterior-facing MLO windows (on `ch1-sarc0000` the indoor room behind the sliding glass door
-    // has stencil bit 3 = 1, and an exterior roof eave hangs right above the door frame!).
-    bool glassInMlo = GlassFrontSideIsInsideMlo(glassPosW, V, gs_GlassTileCamInMlo != 0u);
-    float glassIntW = glassInMlo ? 1.0f : 0.0f;
-    // BUG-29: Use 4 stratified R2 samples on rough glass AND smooth indoor glass (`glassInMlo`,
-    // e.g. terrarium & round glass dining table — tiny screen fraction, ~0.25 ms total) so
-    // indoor Bounce-2 indirect GI reflections are whisper-smooth with zero cyan/ceiling speckles!
-    uint spp = isRefMode ? 16u : ((glassRough > 0.06f || glassInMlo) ? 4u : 1u);
-    uint frameIdx = g_Const.ptConsts.frameIndex;
-    float baseU1 = frac(WaterHash01(px, 97532u) + float(frameIdx & 31u) * 0.754877666f);
-    float baseU2 = frac(WaterHash01(px, 97533u) + float(frameIdx & 31u) * 0.569840291f);
+    uint2 maxPx = uint2(max(g_Const.ptConsts.imageWidth, 1u) - 1u, max(g_Const.ptConsts.imageHeight, 1u) - 1u);
 
-    float3 reflSum = float3(0.0f, 0.0f, 0.0f);
-    float hitTSum = 0.0f;
-    float hitTCnt = 0.0f;
-    [loop]
-    for (uint s = 0u; s < spp; ++s)
+    Ray camRay = (Ray)0;
+    float glassRough = 0.04f;
+    bool isCurvedLens = false;
+    float3 sampleRad = float3(0.0f, 0.0f, 0.0f);
+    float curHitT = 65504.0f;
+    uint curHitInst = 0xFFFFu;
+
+    if (validGlass)
     {
-        float u1 = frac(baseU1 + (float(s) + 0.5f) / float(spp));
-        float u2 = frac(baseU2 + float(s) * 0.61803399f);
-        float3 sRad;
-        float sHitT;
-        TraceWaterRadianceSample(
-            glassPosW, glassDepth, glassDist, glassN, V, glassRough, float2(u1, u2),
-            sunDir, sunIrradPreExp, sunValid, hasFarTlas, false, glassIntW, glassInMlo, isRefMode,
-            sRad, sHitT);
-        reflSum += sRad;
-        if (isfinite(sHitT) && sHitT > 1e-3f && sHitT < 65000.0f)
+        float2 ge = float2((float)(gp & 0xFFFu), (float)((gp >> 12u) & 0xFFFu)) * (1.0f / 2047.5f) - 1.0f;
+        float3 gn = float3(ge, 1.0f - abs(ge.x) - abs(ge.y));
+        float gt = saturate(-gn.z);
+        gn.x -= gn.x >= 0.0f ? gt : -gt;
+        gn.y -= gn.y >= 0.0f ? gt : -gt;
+        float gl2 = dot(gn, gn);
+        float3 glassN = (gl2 > 1e-8f) ? (gn * rsqrt(gl2)) : float3(0.0f, 0.0f, 1.0f);
+        glassRough = clamp(float((gw.x >> 24u) & 31u) * (1.0f / 31.0f), 0.02f, 1.0f);
+
+        camRay = Bridge::computeCameraRay(px);
+        float3 V = -camRay.dir;
+        if (dot(glassN, V) < 0.0f)
+            glassN = -glassN;
+        float nDotV = dot(glassN, V);
+        if (nDotV < 0.02f)
+            glassN = normalize(glassN - V * (nDotV - 0.02f));
+
+        float4 sunDirParam = t_CloudShadowParams[4];
+        float4 sunIrradParam = t_CloudShadowParams[5];
+        float3 sunDir = sunDirParam.xyz;
+        float3 sunIrradPreExp = sunIrradParam.rgb;
+        bool sunValid = sunIrradParam.w > 0.5f;
+
+        // NEVER read behind-glass opaque `t_RageStencil[px]` / `t_RageInteriorMask[px]` to classify
+        // exterior-facing MLO windows (on `ch1-sarc0000` the indoor room behind the sliding glass door
+        // has stencil bit 3 = 1, and an exterior roof eave hangs right above the door frame!).
+        bool glassInMlo = GlassFrontSideIsInsideMlo(glassPosW, V, gs_GlassTileCamInMlo != 0u);
+        float glassIntW = glassInMlo ? 1.0f : 0.0f;
+        // BUG-45: Measure local glass normal curvature so curved car taillight/headlight lenses use
+        // multi-spp + stable surface-pane reprojection + 2x2 depth-gated gather (eliminating boiling!).
+        float glassCurv = 0.0f;
         {
-            hitTSum += sHitT;
-            hitTCnt += 1.0f;
+            uint2 gwR = t_RageGlassLayer[min(px + uint2(1u, 0u), maxPx)];
+            uint2 gwD = t_RageGlassLayer[min(px + uint2(0u, 1u), maxPx)];
+            uint pR = gwR.x & 0xFFFFFFu;
+            if (pR != 0u && abs(asfloat(gwR.y) - glassDepth) <= max(glassDepth * 0.03f, 1e-4f))
+            {
+                float2 eR = float2((float)(pR & 0xFFFu), (float)((pR >> 12u) & 0xFFFu)) * (1.0f / 2047.5f) - 1.0f;
+                float3 nR = float3(eR, 1.0f - abs(eR.x) - abs(eR.y));
+                float tR = saturate(-nR.z);
+                nR.x -= nR.x >= 0.0f ? tR : -tR;
+                nR.y -= nR.y >= 0.0f ? tR : -tR;
+                float lR = dot(nR, nR);
+                if (lR > 1e-8f)
+                    glassCurv = max(glassCurv, 1.0f - abs(dot(glassN, nR * rsqrt(lR))));
+            }
+            uint pD = gwD.x & 0xFFFFFFu;
+            if (pD != 0u && abs(asfloat(gwD.y) - glassDepth) <= max(glassDepth * 0.03f, 1e-4f))
+            {
+                float2 eD = float2((float)(pD & 0xFFFu), (float)((pD >> 12u) & 0xFFFu)) * (1.0f / 2047.5f) - 1.0f;
+                float3 nD = float3(eD, 1.0f - abs(eD.x) - abs(eD.y));
+                float tD = saturate(-nD.z);
+                nD.x -= nD.x >= 0.0f ? tD : -tD;
+                nD.y -= nD.y >= 0.0f ? tD : -tD;
+                float lD = dot(nD, nD);
+                if (lD > 1e-8f)
+                    glassCurv = max(glassCurv, 1.0f - abs(dot(glassN, nD * rsqrt(lD))));
+            }
+        }
+        isCurvedLens = (glassCurv > 0.015f);
+
+        // BUG-29 + BUG-45: Use 4 stratified R2 samples on rough/indoor glass and 2 spp on curved car
+        // lenses (taillights/headlights) so tiny lens reflections converge smoothly with zero boiling!
+        uint spp = isRefMode ? 16u : ((glassRough > 0.06f || glassInMlo) ? 4u : (isCurvedLens ? 2u : 1u));
+        uint frameIdx = g_Const.ptConsts.frameIndex;
+        float baseU1 = frac(WaterHash01(px, 97532u) + float(frameIdx & 31u) * 0.754877666f);
+        float baseU2 = frac(WaterHash01(px, 97533u) + float(frameIdx & 31u) * 0.569840291f);
+
+        float3 reflSum = float3(0.0f, 0.0f, 0.0f);
+        float hitTSum = 0.0f;
+        float hitTCnt = 0.0f;
+        float bestNearT = 65504.0f;
+        [loop]
+        for (uint s = 0u; s < spp; ++s)
+        {
+            float u1 = frac(baseU1 + (float(s) + 0.5f) / float(spp));
+            float u2 = frac(baseU2 + float(s) * 0.61803399f);
+            float3 sRad;
+            float sHitT;
+            uint sHitInst;
+            TraceWaterRadianceSample(
+                glassPosW, glassDepth, glassDist, glassN, V, glassRough, float2(u1, u2),
+                sunDir, sunIrradPreExp, sunValid, hasFarTlas, false, glassIntW, glassInMlo, isRefMode,
+                sRad, sHitT, sHitInst);
+            reflSum += sRad;
+            if (isfinite(sHitT) && sHitT > 1e-3f && sHitT < 65000.0f)
+            {
+                hitTSum += sHitT;
+                hitTCnt += 1.0f;
+                if (sHitInst != 0xFFFFu && sHitT < bestNearT)
+                {
+                    bestNearT = sHitT;
+                    curHitInst = sHitInst;
+                }
+            }
+        }
+        sampleRad = reflSum * (1.0f / float(spp));
+
+        float ffCap = max(g_Const.ptConsts.fireflyFilterThreshold, 10.0f);
+        if (!isRefMode && glassInMlo)
+            ffCap = min(ffCap, max(g_Const.ptConsts.preExposedGrayLuminance * 12.0f, 8.0f));
+        float maxC = max(sampleRad.r, max(sampleRad.g, sampleRad.b));
+        if (maxC > ffCap)
+            sampleRad *= ffCap / maxC;
+
+        curHitT = (hitTCnt > 0.0f) ? (hitTSum / hitTCnt) : 65504.0f;
+    }
+
+    // BUG-29b: Uniform 8x8 groupshared 3x3 depth-matched spatial firefly rejection BEFORE temporal
+    // EMA so isolated 1-px white/cyan/orange glass sparks are never baked into history!
+    gs_GlassRadDepth[groupIndex] = validGlass ? float4(sampleRad, glassDepth) : float4(0.0f, 0.0f, 0.0f, 0.0f);
+    GroupMemoryBarrierWithGroupSync();
+
+    if (!validGlass)
+    {
+        if (inBounds)
+        {
+            u_WaterReflRgb9e5[px] = 0u;
+            u_WaterHitTOut[px] = 0.0f;
+            if (writeHitInst) u_ReflHitInst[px] = 0xFFFFu;
+            u_SecondarySurfacePositionNormal[px] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+            u_GlassDepthHistOut[px] = 0.0f;
+        }
+        return;
+    }
+
+    if (!isRefMode)
+    {
+        int2 lt = int2(groupThreadID.xy);
+        float dTol = max(glassDepth * 0.05f, 1e-4f);
+        float top1Lum = 0.0f;
+        float top2Lum = 0.0f;
+        uint validNbrs = 0u;
+        [unroll]
+        for (int dy = -1; dy <= 1; ++dy)
+        {
+            int ny = lt.y + dy;
+            if (ny < 0 || ny > 7) continue;
+            [unroll]
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                if (dx == 0 && dy == 0) continue;
+                int nx = lt.x + dx;
+                if (nx < 0 || nx > 7) continue;
+                float4 nr = gs_GlassRadDepth[uint(ny * 8 + nx)];
+                if (nr.a > 0.0f && abs(nr.a - glassDepth) <= dTol)
+                {
+                    float nl = dot(nr.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+                    if (nl > top1Lum) { top2Lum = top1Lum; top1Lum = nl; }
+                    else if (nl > top2Lum) { top2Lum = nl; }
+                    validNbrs++;
+                }
+            }
+        }
+        if (validNbrs >= 3u)
+        {
+            float cLum = dot(sampleRad, float3(0.2126f, 0.7152f, 0.0722f));
+            float spatialCap = max(top2Lum * 2.2f + g_Const.ptConsts.preExposedGrayLuminance * 0.25f, 0.10f);
+            if (cLum > spatialCap)
+                sampleRad *= spatialCap / max(cLum, 1e-5f);
         }
     }
-    float3 sampleRad = reflSum * (1.0f / float(spp));
-
-    float ffCap = max(g_Const.ptConsts.fireflyFilterThreshold, 10.0f);
-    float maxC = max(sampleRad.r, max(sampleRad.g, sampleRad.b));
-    if (maxC > ffCap)
-        sampleRad *= ffCap / maxC;
-
-    float curHitT = (hitTCnt > 0.0f) ? (hitTSum / hitTCnt) : 65504.0f;
 
     // Virtual-point reprojected temporal EMA along unjittered center ray (`unjitGlassDir`),
     // matching DLSS-RR `SpecularMvec` parallax with ZERO static +/-0.5 px recursive bilinear blur!
+    // BUG-51: Use direction-only `w = 0` sky reprojection AND ramp `alpha -> 1.0` smoothly on
+    // moving glass (`pxMove >= 1.5 px`, matching Stock `rr_own.hlsl`) so DLSS-RR is the sole
+    // temporal denoiser on moving car windows & panning building windows (zero double-EMA lag!),
+    // while preserving speckle-free temporal stability on static indoor glass (terrarium/tables)!
     if (hasGlassHist)
     {
         float3 unjitGlassDir = camRay.dir;
         float3 unjitGlassPosW = glassPosW;
         ReconstructUnjitteredRayAndPos(px, glassDepth, unjitGlassDir, unjitGlassPosW);
-        float3 virtGlassPosW = (curHitT < 65000.0f)
-            ? (camRay.origin + unjitGlassDir * (glassDist + curHitT))
-            : (camRay.origin + unjitGlassDir * 50000.0f);
-        float4 prevClip = mul(float4(virtGlassPosW, 1.0f), g_Const.previousView.matWorldToClipNoOffset);
+        float4 prevClip = (!isCurvedLens && curHitT >= 65000.0f)
+            ? mul(float4(unjitGlassDir, 0.0f), g_Const.previousView.matWorldToClipNoOffset)
+            : mul(float4(isCurvedLens ? unjitGlassPosW : (camRay.origin + unjitGlassDir * (glassDist + curHitT)), 1.0f),
+                g_Const.previousView.matWorldToClipNoOffset);
         if (prevClip.w > 1e-4f)
         {
             float3 prevNdc = prevClip.xyz / prevClip.w;
             float2 prevUv = float2(prevNdc.x * 0.5f + 0.5f, 0.5f - prevNdc.y * 0.5f);
             if (all(prevUv >= 0.0f) && all(prevUv < 1.0f))
             {
-                uint2 maxPx = uint2(max(g_Const.ptConsts.imageWidth, 1u) - 1u, max(g_Const.ptConsts.imageHeight, 1u) - 1u);
-                uint2 prevPx = min(uint2(prevUv * g_Const.view.viewportSize), maxPx);
-                float prevD = t_RageWaterDepth[prevPx];
-                float4 prevHist = t_RageStockColor.SampleLevel(s_LinearClampSampler, prevUv, 0.0f);
-                float expRatio = asfloat(g_MiniConst.params1.x);
-                if (!isfinite(expRatio) || expRatio <= 1e-4f || expRatio > 1e4f)
-                    expRatio = 1.0f;
-                // Require previous pixel to be a glass surface at a compatible pane depth (loose 12%
-                // tolerance accounts for parallax walking across a slanted pane) & similar roughness.
-                if (prevD > 0.0f && isfinite(prevD)
-                    && abs(prevD - glassDepth) <= max(glassDepth * 0.12f, 1e-4f)
-                    && all(isfinite(prevHist))
-                    && abs(prevHist.a - glassRough) < 0.15f)
+                float2 pxMove = abs(prevUv * g_Const.view.viewportSize - (float2(px) + 0.5f.xx));
+                float moveRamp = smoothstep(0.35f, 1.50f, pxMove.x + pxMove.y);
+                if (moveRamp < 0.999f)
                 {
-                    float3 prevRad = max(prevHist.rgb * expRatio, 0.0f.xxx);
-                    float prevLum = dot(prevRad, float3(0.2126f, 0.7152f, 0.0722f));
-                    float curLum = dot(sampleRad, float3(0.2126f, 0.7152f, 0.0722f));
-                    // BUG-29: Tighten EMA firefly clamp (removed 8.0 floor that let 50x cyan speckles
-                    // through onto dark indoor glass reflections!).
-                    float softCap = max(prevLum * 3.5f + 0.15f, 1.2f);
-                    if (curLum > softCap)
-                        sampleRad *= softCap / max(curLum, 1e-5f);
-                    float2 pxMove = abs(prevUv * g_Const.view.viewportSize - (float2(px) + 0.5f.xx));
-                    bool moving = (pxMove.x + pxMove.y) > 0.35f;
-                    float alpha = (glassRough > 0.06f)
-                        ? (moving ? 0.45f : 0.12f)
-                        : (moving ? 0.50f : 0.16f);
-                    sampleRad = lerp(prevRad, sampleRad, alpha);
+                    float2 fCoord = prevUv * g_Const.view.viewportSize - 0.5f.xx;
+                    int2 baseI = int2(floor(fCoord));
+                    float2 fracC = saturate(fCoord - float2(baseI));
+                    float w00 = (1.0f - fracC.x) * (1.0f - fracC.y);
+                    float w10 = fracC.x * (1.0f - fracC.y);
+                    float w01 = (1.0f - fracC.x) * fracC.y;
+                    float w11 = fracC.x * fracC.y;
+                    int2 maxI = int2(maxPx);
+                    float depthTol = max(glassDepth * 0.12f, 1e-4f);
+                    float3 histSum = float3(0.0f, 0.0f, 0.0f);
+                    float histW = 0.0f;
+                    [unroll]
+                    for (int cy = 0; cy <= 1; ++cy)
+                    {
+                        [unroll]
+                        for (int cx = 0; cx <= 1; ++cx)
+                        {
+                            int2 cp = clamp(baseI + int2(cx, cy), int2(0, 0), maxI);
+                            float cD = t_RageWaterDepth.Load(int3(cp, 0));
+                            if (cD > 0.0f && isfinite(cD) && abs(cD - glassDepth) <= depthTol)
+                            {
+                                float4 cH = t_RageStockColor.Load(int3(cp, 0));
+                                if (all(isfinite(cH)) && abs(cH.a - glassRough) < 0.15f)
+                                {
+                                    float cw = (cy == 0) ? ((cx == 0) ? w00 : w10) : ((cx == 0) ? w01 : w11);
+                                    histSum += max(cH.rgb, 0.0f.xxx) * cw;
+                                    histW += cw;
+                                }
+                            }
+                        }
+                    }
+                    if (histW > 0.05f)
+                    {
+                        float expRatio = asfloat(g_MiniConst.params1.x);
+                        if (!isfinite(expRatio) || expRatio <= 1e-4f || expRatio > 1e4f)
+                            expRatio = 1.0f;
+                        uint glassHistAge = g_MiniConst.params1.z;
+                        float3 prevRad = max((histSum / histW) * expRatio, 0.0f.xxx);
+                        float prevLum = dot(prevRad, float3(0.2126f, 0.7152f, 0.0722f));
+                        float curLum = dot(sampleRad, float3(0.2126f, 0.7152f, 0.0722f));
+                        // BUG-29b: Exposure-relative EMA clamp active from `glassHistAge >= 2u` (prevents
+                        // initial frames from baking 40+ spikes into history on dark indoor terrarium glass!).
+                        if (glassHistAge >= 2u)
+                        {
+                            float softCap = max(prevLum * 2.5f + g_Const.ptConsts.preExposedGrayLuminance * 0.5f, 0.12f);
+                            if (curLum > softCap)
+                                sampleRad *= softCap / max(curLum, 1e-5f);
+                        }
+                        float baseStaticAlpha = (glassRough > 0.06f) ? 0.12f : 0.16f;
+                        float ageAlpha = rcp(float(min(glassHistAge, 16u)) + 1.0f);
+                        float alpha = lerp(max(baseStaticAlpha, ageAlpha), 1.0f, moveRamp);
+                        sampleRad = lerp(prevRad, sampleRad, alpha);
+                    }
                 }
             }
         }
@@ -2797,6 +3354,7 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex
     u_GlassDepthHistOut[px] = glassDepth;
     u_WaterReflRgb9e5[px] = EncodeRageRgb9e5(sampleRad);
     u_WaterHitTOut[px] = curHitT;
+    if (writeHitInst) u_ReflHitInst[px] = curHitInst;
 }
 
 // 1-thread per-frame camera sealed-MLO canopy probe (`u_ProbeBuffer[252]` = 0 or 1):
@@ -2806,5 +3364,11 @@ void V2GlassReflCS(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex
 [numthreads(1, 1, 1)]
 void V2CamMloProbeCS(uint3 dtid : SV_DispatchThreadID)
 {
-    u_ProbeBuffer.Store(252u, CamIsInSealedMloRoom() ? 1u : 0u);
+    // BUG-46: Use GTA VI's exact `CPortalTracker` ground truth (`roomIdx > 0 && CInteriorInst != NULL`)
+    // when available (bit 25 = valid, bit 26 = in MLO room; 0 BVH rays, 0% false positives under
+    // outdoor motel overhangs & stilt decks!), falling back to `CamIsInSealedMloRoom()` otherwise.
+    bool inMlo = ((g_MiniConst.params2.z & 33554432u) != 0u)
+        ? ((g_MiniConst.params2.z & 67108864u) != 0u)
+        : CamIsInSealedMloRoom();
+    u_ProbeBuffer.Store(252u, inMlo ? 1u : 0u);
 }
