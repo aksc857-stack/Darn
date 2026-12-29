@@ -276,6 +276,64 @@ fn rays_hit_what_was_described() {
     s.d.quiet();
 }
 
+// Compare a weighted estimate to the exact CPU sum over a population of
+// world cells. The blue lamp is occluded. Drawing it contributes zero.
+#[cfg(feature = "vipt")]
+#[test]
+fn weighted_lamp_races_keep_the_visible_energy_and_ignore_compaction_order() {
+    use crate::render::{passes, rays, testgpu::Gpu};
+    let Some(gpu) = Gpu::get() else { return };
+    let shader = concat!(
+        "#define WEIGHTED_LAMPS\n",
+        include_str!("../../shaders/vipt_weights.hlsli"),
+        r#"
+        RWByteAddressBuffer output : register(u0, space1);
+        [numthreads(64,1,1)] void main(uint i : SV_DispatchThreadID) {
+            uint seed = lampSeed(int3(i-16384,3,-7));
+            Draw forward = (Draw)0, reverse = (Draw)0;
+            [unroll] for (uint j=0; j<3; ++j) {
+                Candidate q = (Candidate)0;
+                q.number = 2*j;
+                q.score = float(1u << j);
+                offer(forward,q,seed);
+                q.number = 4-2*j;
+                q.score = float(4u >> j);
+                offer(reverse,q,seed);
+            }
+            output.Store4(16*i,uint4(forward.lamp.number, reverse.lamp.number,
+                asuint(forward.sum / forward.lamp.score), asuint(reverse.sum / reverse.lamp.score)));
+        }"#,
+    );
+    let Some(code) = compiled("cs_6_6", shader) else { return };
+    let mut pass = passes::Pass::with_buffers(&gpu.device, &code, 1, 0, 0, [0, 1]).unwrap();
+    const N: usize = 32768;
+    let out = rays::own_buffer(&gpu.device, (16 * N) as u64).unwrap();
+    // SAFETY: the test owns the UAV until its queue fence completes.
+    let address = unsafe { out.GetGPUVirtualAddress() };
+    gpu.run(|list| {
+        pass.run_with(&gpu.device, list, &[0], &[], &[], &[address], [N as u32 / 64, 1]);
+        rays::barrier(list);
+    });
+    let bytes = gpu.read_buffer(&out, 0, (16 * N) as u64);
+    let mut seen = [0; 3];
+    let mut mean = [0.; 3];
+    let full = [1., 2., 0.];
+    for record in bytes.chunks_exact(16) {
+        let word = |i: usize| u32::from_le_bytes(record[i..i + 4].try_into().unwrap());
+        assert_eq!(word(0), word(4));
+        assert_eq!(word(8), word(12));
+        let pick = word(0) as usize / 2;
+        seen[pick] += 1;
+        mean[pick] += full[pick] * f32::from_bits(word(8)) / N as f32;
+    }
+    eprintln!("VIPT weighted 32768 cells {seen:?}, RGB {mean:?} vs {full:?}");
+    for i in 0..3 {
+        assert!((seen[i] as f32 / N as f32 - (1 << i) as f32 / 7.).abs() < 0.01);
+        assert!((mean[i] - full[i]).abs() < 0.06);
+    }
+    assert!(gpu.complaints().is_empty());
+}
+
 // Real DXR, one receiver and two different near structures. With the
 // camera looking down -X the first diffuse sample (+X at tick zero)
 // hits the small plane at x=2 behind the camera. The continuation hits
@@ -376,6 +434,10 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     let writes = [(&diffuse, full), (&mirror, full)];
     let code = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SECOND_TRACE.dxil"));
     let mut pass = passes::Pass::with_buffers(device, code, 24, 7, 2, [3, 2]).unwrap();
+    let weighted = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_WEIGHTED_TRACE.dxil"));
+    let mut spatial = passes::Pass::with_buffers(device, weighted, 24, 7, 2, [3, 2]).unwrap();
+    let weighted_proof = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_WEIGHTED_PROOF.dxil"));
+    let mut check = passes::Pass::with_buffers(device, weighted_proof, 24, 7, 2, [3, 2]).unwrap();
     let code = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_MIRROR_TRACE.dxil"));
     let mut shiny = passes::Pass::with_buffers(device, code, 24, 7, 2, [3, 2]).unwrap();
     let surface = [0, 48, 85, 125].map(|r| (pixel(rgba, &[255, 0, 0, r]), pixel(rgba, &[255 - r, 255, 15, 128])));
@@ -385,7 +447,8 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     let endpoint = std::cell::Cell::new(0x80010400 | 98);
     let start = secondary::MEASURED / 4;
     let lamp = start + 32768 * 4 + 16400 / 4;
-    let mut header = vec![0u32; lamp + 16 + 248 * 64 + 512 * 8];
+    let mut header = vec![0u32; lamp + 16 + 248 * 64 + 512 * 8 + 4];
+    assert_eq!(header.len() * 4, secondary::COMPARE_START as usize + 16);
     header[lamp + 8] = 1;
     header[lamp + 16..lamp + 20].copy_from_slice(&[-3., 0., 0., 0.01].map(f32::to_bits));
     header[lamp + 20..lamp + 24].copy_from_slice(&[8., 16., 4., 1.].map(f32::to_bits));
@@ -397,6 +460,7 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     enum Emitter {
         Point,
         Cells(bool),
+        Weighted { eye: f32, power: f32, frame: u32 },
         Retry(bool),
         Later(f32),
         Tube,
@@ -408,10 +472,13 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     let source = std::cell::Cell::new(Emitter::Point);
     let mut trace = |[left, right]: [u64; 2], mode: u32, tag: u32, valid: u32, frame: u32, light: [f32; 3]| {
         let place = |top| r.beside(top).unwrap() as u32;
+        let eye = if let Emitter::Weighted { eye, .. } = source.get() { eye } else { 0. };
+        gpu.write_buffer(&gate, 32, &eye.to_le_bytes());
         gpu.write_buffer(&gate, 0, &words(&[valid, 42, 43, 0, place(left), place(right), 1, 1]));
         header[lamp + 8] = 1;
         header[lamp + 9] = 0;
         header[lamp + 10] = 0;
+        header[lamp + 12] = 0;
         header[lamp + 17] = 0;
         header[lamp + 27..lamp + 32].fill(0);
         let bounds = lamp + 16 + 248 * 16;
@@ -425,6 +492,24 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
                 for mask in header[lamp + 16 + 248 * 64..].chunks_exact_mut(8) {
                     mask[7] = u32::from(included) << 23;
                 }
+            }
+            Emitter::Weighted { eye, power, frame } => {
+                // Three visible lamps of unequal strength, one room-clipped.
+                // The strongest sits behind the optional wall. Hit X=2.
+                header[lamp + 8..lamp + 13].copy_from_slice(&[4, 7, frame, 0, eye.to_bits()]);
+                for i in 1..4 {
+                    let pos = lamp + 16 + i * 16;
+                    header.copy_within(lamp + 16..lamp + 32, pos);
+                    header[pos] = (-1.5f32).to_bits();
+                    header[pos + 4..pos + 7].fill([0., power, 0.25, 100.][i].to_bits());
+                    header[pos + 10] = i as u32;
+                }
+                header[lamp + 16 + 3 * 16 + 11] = 1 << 8;
+                header[bounds + 3 * 48 + 4..bounds + 3 * 48 + 8].fill(0);
+                let x = ((eye + 2.) / 8.).floor() - (eye / 8.).floor();
+                let cells = &mut header[lamp + 16 + 248 * 64..];
+                cells.fill(0);
+                cells[(4 + x as usize + 8 * 4 + 64 * 4) * 8] = 15;
             }
             Emitter::Retry(enabled) => {
                 // Dimmer source between the wall at -2 and the receiver.
@@ -484,7 +569,8 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
         constants[20..].copy_from_slice(&[11, r.pool_end(), 0, mode]);
         // SAFETY: the desk owns both TLAS and the pool through completion.
         let buffers = unsafe { [left, right, gate.GetGPUVirtualAddress(), snapshot.GetGPUVirtualAddress(), r.pool()] };
-        let shiny_ray = (mode >> 5) == 5;
+        let inspect = matches!(source.get(), Emitter::Weighted { .. }) && mode & 1 != 0;
+        let shiny_ray = (mode >> 5) == 5 && !inspect;
         let mut reads = reads;
         let pass = if shiny_ray {
             let (index, f0) = receiver.get();
@@ -494,6 +580,10 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
             reads[5] = Some((&raw[f0], rgba));
             reads[6] = Some((face, rgba));
             &mut shiny
+        } else if inspect {
+            &mut check
+        } else if matches!(source.get(), Emitter::Weighted { .. }) {
+            &mut spatial
         } else {
             &mut pass
         };
@@ -608,6 +698,38 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     let next = (1.0f32 - 0.1225 * 0.1225).powi(2) / ((12.26 + (0.08f32 * 2.9834).powi(2)) * std::f32::consts::PI);
     for (i, power) in [0.5, 2., 0.125].into_iter().enumerate() {
         assert!((alternative[i] - next * power / 8.).abs() < 1e-5);
+    }
+    let mut weighted = |eye, power, frame, wall| {
+        source.set(Emitter::Weighted { eye, power, frame });
+        trace([a, wall], 102, 0, 1, 0, sun)
+    };
+    let all = weighted(0., 1., 0, b);
+    let shadowed = weighted(0., 1., 0, blocker);
+    let changed = weighted(0., 0.5, 0, b);
+    eprintln!("VIPT weighted all {all:?}, blocked {shadowed:?}, changed {changed:?}");
+    // Full CPU enumeration, including Final Gather exposure. Neither
+    // shadow nor zero room weight may transfer energy to another lamp.
+    for (i, rho) in [0.25, 0.5, 0.125].into_iter().enumerate() {
+        let residual = next * 1.25 * rho * 0.25;
+        assert!((all[i] - point[i] - residual).abs() < 1e-5);
+        assert!((shadowed[i] - residual).abs() < 1e-5);
+        assert!((changed[i] - point[i] - residual * 0.6).abs() < 1e-5);
+    }
+    assert_eq!(weighted(-1., 1., 0, b), all);
+    assert_eq!(weighted(7., 1., 0, b), all);
+    assert_eq!(weighted(7., 1., 1, b), [0.; 4]);
+    assert_eq!(weighted(0., 1., 0, b), all);
+    // Proof must compare the same pixel against the strongest lamp alone.
+    // Quantization in this row is FP16. All three values are positive normals.
+    let measured = trace([a, b], 171, 0, 1, 0, sun);
+    assert_eq!(measured, all);
+    let row = gpu.read_buffer(&snapshot, secondary::COMPARE_START, 16);
+    assert_eq!(row[..4], 0x80000000u32.to_le_bytes());
+    for (bytes, expected) in row[4..].chunks_exact(4).zip(point) {
+        assert_eq!(bytes[..2], bytes[2..]);
+        let half = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let value = f32::from_bits((u32::from(half) << 13) + (112 << 23));
+        assert!((value - expected).abs() < 0.001 * expected, "control {value} vs {expected}");
     }
     source.set(Emitter::Tube);
     assert_eq!(trace([a, b], 102, 0, 1, 0, sun), point);
@@ -737,6 +859,7 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     for shader in [
         include_bytes!(concat!(env!("OUT_DIR"), "/vipt_FOUR_TRACE.dxil")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/vipt_MIRROR_FOUR.dxil")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/vipt_WEIGHTED_FOUR.dxil")).as_slice(),
     ] {
         let mut wide = passes::Pass::with_buffers(device, shader, 24, 7, 2, [3, 2]).unwrap();
         for (flag, count) in [(0, 4.), (2, 2.), (3, 2.)] {

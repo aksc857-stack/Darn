@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Experimental one-lamp estimate on a diffuse path. See
+// Experimental lighting at a secondary hit. See
 // VIPT v0.3.4 full_pt/trace.hlsl::lampLight and path.hlsl::onward.
 struct LocalLight {
     float3 value;
 #ifdef PROOF_TRACE
+#ifdef WEIGHTED_LAMPS
+    float3 dominant;
+#endif
     float3 source, direction;
     float factor, distance;
     uint number;
@@ -45,15 +48,22 @@ float lampFactor(float d2, float distanceTerm, float inv, float r2, float2 fade,
         ((distanceTerm+0.01+close)*3.14159265);
 }
 
-struct Candidate {
-    float3 direction, energy;
-    float distance, score, factor;
-    uint number;
-};
+#include "vipt_weights.hlsli"
 
-bool preferred(Candidate a, Candidate b) {
-    return a.score > b.score || (a.score == b.score && (a.number&255) < (b.number&255));
+#ifdef WEIGHTED_LAMPS
+float3 visibleDraw(float3 origin, float3 rho, Candidate q, float sum, inout uint blocked) {
+    if (!q.score) return 0;
+    RayDesc shadow = {origin,0.004,q.direction,max(q.distance-0.35,0.01)};
+    if (viptSkyBlocked(scene,shadow) || viptSkyBlocked(scene1,shadow)) {
+        ++blocked;
+        return 0;
+    }
+    // A shadow contributes zero. Do not retry it or redistribute its mass.
+    float3 term = rho * q.energy * q.factor;
+    if (sum != q.score) term = (term / q.score) * sum;
+    return viptSkyFinite(term) ? term : 0;
 }
+#endif
 
 LocalLight directLamp(float3 p, SurfaceHit h, bool later, bool replay) {
     LocalLight result = (LocalLight)0;
@@ -70,7 +80,17 @@ LocalLight directLamp(float3 p, SurfaceHit h, bool later, bool replay) {
     // These private cells are in the producer's camera space, including
     // positions behind the trace camera. Outside, visit every lamp.
     float3 location = (p-delta)/CELL_SIZE + 4;
+#ifdef WEIGHTED_LAMPS
+    float3 eye = asfloat(snapshot.Load3(LAMP_DATA+48));
+    location += cellShift(eye);
+    bool useCell = header.y == 7 && all(location >= 0) && all(location < 8);
+    int3 world = int3(floor(eye / CELL_SIZE)) + int3(floor(clamp(location,0,7))) - 4;
+    uint seed = lampSeed(world);
+    Draw even = (Draw)0, odd = (Draw)0;
+    uint eligible = 0;
+#else
     bool useCell = (header.y & 1) != 0 && all(location >= 0) && all(location < 8);
+#endif
     uint address = useCell ? cellAddress(uint3(clamp(location,0,7))) : 0;
     uint word = 0, bits = 0;
 #ifdef PROOF_TRACE
@@ -105,6 +125,9 @@ LocalLight directLamp(float3 p, SurfaceHit h, bool later, bool replay) {
         if (!(d2>0.0001 && d2*lamp.w<1)) continue;
 #ifdef PROOF_TRACE
         missing += uint(!listed);
+#ifdef WEIGHTED_LAMPS
+        if (!listed) continue;
+#endif
 #endif
         float4 rgb = asfloat(snapshot.Load4(at+16));
         uint4 params = snapshot.Load4(at+32);
@@ -121,6 +144,22 @@ LocalLight directLamp(float3 p, SurfaceHit h, bool later, bool replay) {
         float score = dot(rgb.rgb*h.reflectance,float3(.2126,.7152,.0722))*gain;
         if (!(score > 0 && isfinite(score))) continue;
         Candidate q = {l, rgb.rgb, sqrt(d2), score, gain, params.z | (type<<8)};
+#ifdef WEIGHTED_LAMPS
+        if (useCell) {
+            // Evict the previous leader into its own set just once.
+            ++eligible;
+            if (preferred(q,best)) {
+                Candidate old = best;
+                best = q;
+                q = old;
+            }
+            if (q.score > 0) {
+                if (q.number & 1u) offer(odd,q,seed);
+                else offer(even,q,seed);
+            }
+            continue;
+        }
+#endif
         if (preferred(q,best)) {
             runner = best;
             best = q;
@@ -139,6 +178,29 @@ LocalLight directLamp(float3 p, SurfaceHit h, bool later, bool replay) {
     if (best.score == 0) return result;
 #ifdef PROOF_TRACE
     if (!later && !replay) snapshot.InterlockedAdd(LAMP_STATS+36,1,ignored);
+#endif
+#ifdef WEIGHTED_LAMPS
+    [branch] if (useCell) {
+        float3 origin = p + h.geometric*0.012;
+        uint blocked = 0;
+        float3 first = visibleDraw(origin,h.reflectance,best,best.score,blocked);
+        float3 extra = visibleDraw(origin,h.reflectance,even.lamp,even.sum,blocked);
+        extra += visibleDraw(origin,h.reflectance,odd.lamp,odd.sum,blocked);
+        result.value = viptSkyFinite(first+extra) ? first+extra : first;
+#ifdef PROOF_TRACE
+        result.dominant = first;
+        if (!replay) {
+            uint draws = 1 + uint(even.sum>0) + uint(odd.sum>0);
+            snapshot.InterlockedAdd(WEIGHT_STATS,1,ignored);
+            if (draws>1) snapshot.InterlockedAdd(WEIGHT_STATS+4,1,ignored);
+            if (eligible>draws) snapshot.InterlockedAdd(WEIGHT_STATS+8,1,ignored);
+            snapshot.InterlockedAdd(WEIGHT_STATS+12,draws,ignored);
+            snapshot.InterlockedAdd(WEIGHT_STATS+16,blocked,ignored);
+            if (any(extra>0)) snapshot.InterlockedAdd(WEIGHT_STATS+20,1,ignored);
+        }
+#endif
+        return result;
+    }
 #endif
     RayDesc shadow={p + h.geometric*0.012,0.004,best.direction,max(best.distance-0.35,0.01)};
     if (viptSkyBlocked(scene,shadow) || viptSkyBlocked(scene1,shadow)) {

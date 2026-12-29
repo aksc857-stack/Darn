@@ -12,6 +12,17 @@
 #define LOCAL_SUN
 #endif
 #endif
+// Separate PSOs keep the ordinary trace's resource and register costs.
+#if defined(WEIGHTED_TRACE) || defined(WEIGHTED_PROOF) || defined(WEIGHTED_FOUR) || defined(WEIGHTED_FOUR_PROOF)
+#define WEIGHTED_LAMPS
+#define MIRROR_TRACE
+#endif
+#if defined(WEIGHTED_FOUR) || defined(WEIGHTED_FOUR_PROOF)
+#define FOUR_TRACE
+#endif
+#if defined(WEIGHTED_PROOF) || defined(WEIGHTED_FOUR_PROOF)
+#define PROOF_TRACE
+#endif
 #if defined(MIRROR_TRACE) || defined(MIRROR_PROOF) || defined(MIRROR_FOUR) || defined(MIRROR_FOUR_PROOF)
 #define REFLECTION_TRACE
 #define SECOND_TRACE
@@ -274,7 +285,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         if (index >= min(MAX_COMPARE,snapshot.Load(COMPARE))) return;
         row = compareRow(index);
         uint4 data = snapshot.Load4(row);
-        id = uint2(data.x & 65535, data.x >> 16);
+        id = uint2(data.x & 65535, (data.x & ~WEIGHT_ROW) >> 16);
         terms = data.yzw;
     } else {
         // The first group keeps the selected ray and 24 neighbours.

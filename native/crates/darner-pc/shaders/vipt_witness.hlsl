@@ -20,7 +20,8 @@ RWByteAddressBuffer snapshot : register(u0, space1);
 void compareDepths(uint index) {
     if (index >= min(MAX_COMPARE,snapshot.Load(COMPARE))) return;
     uint4 data = snapshot.Load4(compareRow(index));
-    uint2 pixel = uint2(data.x & 65535, data.x >> 16);
+    bool weighted = (data.x & WEIGHT_ROW) != 0;
+    uint2 pixel = uint2(data.x & 65535, (data.x & ~WEIGHT_ROW) >> 16);
     bool mirror = (data.y & 65535) == MIRROR_ROW;
     float3 two = secondRGB(data.yzw);
     float3 one = mirror ? two : firstRGB(data.yzw);
@@ -30,9 +31,11 @@ void compareDepths(uint index) {
     if ((mirror && f32tof16(resultDistance[pixel]) != (data.w & 65535)) ||
         !all(isfinite(one)) || !all(isfinite(two)) || !all(isfinite(actual)) ||
         any(a > b + 2) || any(b > c + 2)) {
+        if (weighted) snapshot.InterlockedAdd(WEIGHT_RR+12,1,unused);
         snapshot.InterlockedAdd(COMPARE+24,1,unused);
         return;
     }
+    if (weighted) snapshot.InterlockedAdd(WEIGHT_RR,1,unused);
     snapshot.InterlockedAdd(COMPARE+4,1,unused);
     if (any(b > a + 2)) snapshot.InterlockedAdd(COMPARE+8,1,unused);
     if (any(c > b + 2)) {
@@ -43,6 +46,10 @@ void compareDepths(uint index) {
         }
         const float3 weights = float3(0.2126,0.7152,0.0722);
         float relative = dot(actual-two,weights) / max(0.001,dot(two,weights));
+        if (weighted) {
+            snapshot.InterlockedAdd(WEIGHT_RR+4,1,unused);
+            if (relative > 0.01) snapshot.InterlockedAdd(WEIGHT_RR+8,1,unused);
+        }
         if (relative > 0.01) snapshot.InterlockedAdd(COMPARE+16,1,unused);
         if (relative > 0.10) snapshot.InterlockedAdd(COMPARE+20,1,unused);
     }

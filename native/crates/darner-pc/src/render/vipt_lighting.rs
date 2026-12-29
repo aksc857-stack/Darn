@@ -288,8 +288,11 @@ impl Lighting {
         if pool.len() == SLOTS {
             return Ok(None);
         }
-        let reflections = self.secondary.as_ref().is_some_and(|s| s.lock().unwrap_or_else(|e| e.into_inner()).reflections());
-        let slot = Arc::new(Mutex::new(Slot::new(device, size, self.secondary.is_some(), reflections)?));
+        let (reflections, weighted) = self.secondary.as_ref().map_or((false, false), |s| {
+            let state = s.lock().unwrap_or_else(|e| e.into_inner());
+            (state.reflections(), state.weighted())
+        });
+        let slot = Arc::new(Mutex::new(Slot::new(device, size, self.secondary.is_some(), reflections, weighted)?));
         pool.push(slot.clone());
         Ok(Some(slot))
     }
@@ -441,6 +444,7 @@ pub(in crate::render) struct Output {
 pub(crate) struct Slot {
     history: Option<Box<temporal::History>>,
     reflections: bool,
+    weighted: bool,
     control: Option<Control>,
     size: [u32; 2],
     trace: passes::Pass,
@@ -450,7 +454,7 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
-    fn new(device: &ID3D12Device, size: [u32; 2], secondary: bool, reflections: bool) -> Result<Self, String> {
+    fn new(device: &ID3D12Device, size: [u32; 2], secondary: bool, reflections: bool, weighted: bool) -> Result<Self, String> {
         const LOCAL_SUN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_LOCAL_SUN.dxil"));
         let trace = if secondary {
             const HIT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SECOND_TRACE.dxil"));
@@ -458,6 +462,8 @@ impl Slot {
             const MIRROR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_MIRROR_TRACE.dxil"));
             const WIDE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_MIRROR_FOUR.dxil"));
             let code = match (reflections, samples() > 1) {
+                (true, true) if weighted => include_bytes!(concat!(env!("OUT_DIR"), "/vipt_WEIGHTED_FOUR.dxil")).as_slice(),
+                (true, false) if weighted => include_bytes!(concat!(env!("OUT_DIR"), "/vipt_WEIGHTED_TRACE.dxil")).as_slice(),
                 (true, true) => WIDE,
                 (true, false) => MIRROR,
                 (false, true) => FOUR,
@@ -470,6 +476,7 @@ impl Slot {
         let rgba = || texture(device, size, FLOAT);
         Ok(Self {
             reflections,
+            weighted,
             control: None,
             history: None,
             size,
@@ -486,7 +493,7 @@ impl Slot {
 
     fn prepare_secondary(&mut self, device: &ID3D12Device, verify: bool) -> Result<(), String> {
         if verify && self.control.is_none() {
-            self.control = Some(Control::new(device, self.reflections)?);
+            self.control = Some(Control::new(device, self.reflections, self.weighted)?);
         }
         Ok(())
     }
@@ -593,7 +600,7 @@ struct Control {
 }
 
 impl Control {
-    fn new(device: &ID3D12Device, reflections: bool) -> Result<Self, String> {
+    fn new(device: &ID3D12Device, reflections: bool, weighted: bool) -> Result<Self, String> {
         const MEASURE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_PROOF_TRACE.dxil"));
         const FOUR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_FOUR_PROOF.dxil"));
         const CONTROL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_CONTROL.dxil"));
@@ -601,6 +608,8 @@ impl Control {
         const MIRROR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_MIRROR_PROOF.dxil"));
         const WIDE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_MIRROR_FOUR_PROOF.dxil"));
         let code = match (reflections, samples() > 1) {
+            (true, true) if weighted => include_bytes!(concat!(env!("OUT_DIR"), "/vipt_WEIGHTED_FOUR_PROOF.dxil")).as_slice(),
+            (true, false) if weighted => include_bytes!(concat!(env!("OUT_DIR"), "/vipt_WEIGHTED_PROOF.dxil")).as_slice(),
             (true, true) => WIDE,
             (true, false) => MIRROR,
             (false, true) => FOUR,
@@ -909,7 +918,7 @@ mod tests {
     fn only_a_resolved_change_counts_towards_diffuse_coverage() {
         let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
         let device = &gpu.device;
-        let mut control = Control::new(device, false).unwrap();
+        let mut control = Control::new(device, false, false).unwrap();
         let buffer = |n| rays::own_buffer(device, n).unwrap();
         let texel = |format, data: &[u8]| {
             let t = texture(device, [1, 1], format).unwrap();

@@ -215,6 +215,12 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
         // In retry mode compare against the original one-shadow result.
         // A visible winner must be identical in both resolves.
         path.baseline = path.radiance;
+#ifdef WEIGHTED_LAMPS
+        // At stage five the control adds the dominant term below. Do
+        // not fold the entire estimate into the prefix a second time.
+        path.selectHit = false;
+        if (stage == 4) path.baseline += lamp.value;
+#else
         if (stage == 4) {
             path.baseline += lamp.value;
             path.selectHit = any(path.secondLight > 0);
@@ -222,6 +228,7 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
             if (lamp.retryMode && !lamp.recovered) path.baseline += lamp.value;
             path.selectHit = (!lamp.retryMode || lamp.recovered) && any(lamp.value > 0);
         }
+#endif
         if (any(lamp.value > 0)) snapshot.InterlockedAdd(LAMP_STATS+40,1,previous);
 #endif
         path.radiance += lamp.value;
@@ -241,6 +248,20 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
         bool gi = (mode >> 5) != 0;
         float3 one = gi ? path.baseline : outgoing;
         float3 two = gi ? path.baseline : path.twoHits;
+#ifdef WEIGHTED_LAMPS
+        // Compare only rough, non-mirror receivers with an unblocked
+        // winner. Thus the original visible mode would have stopped at
+        // exactly this lamp, with the same continuation and screen terms.
+        if (stage == 5 && steps > 1 && normal[pixel].w >= 0.4 &&
+            any(lamp.dominant>0) && any(lamp.value>lamp.dominant)) {
+            snapshot.InterlockedAdd(COMPARE,1,previous);
+            if (previous < MAX_COMPARE) {
+                uint xy = pixel.x | (pixel.y << 16) | WEIGHT_ROW;
+                float3 base = min((path.baseline + lamp.dominant) * pair.y,65000);
+                snapshot.Store4(compareRow(previous),uint4(xy,packedRGB(base,base)));
+            }
+        }
+#endif
         if (stage != 5 && steps > 1 && any(path.radiance > one)) {
             snapshot.InterlockedAdd(COMPARE,1,previous);
             if (previous < MAX_COMPARE) {

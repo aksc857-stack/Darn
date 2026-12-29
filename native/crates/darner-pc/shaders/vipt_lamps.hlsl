@@ -46,7 +46,11 @@ cbuffer Camera : register(b1) { float4 viewRows[13]; };
 [numthreads(64,1,1)]
 void main(uint i : SV_DispatchThreadID) {
     if (!i) {
+#ifdef WEIGHTED_COPY
+        capture.Store(LAMP_DATA+36,7u);
+#else
         capture.Store(LAMP_DATA+36,(params.w>>20)&3);
+#endif
         capture.Store2(LAMP_DATA+40,capture.Load2(0));
         capture.Store3(LAMP_DATA+48,asuint(-viewRows[12].xyz));
     }
@@ -122,6 +126,9 @@ void main(uint i : SV_DispatchThreadID) {
         // Clipping and attenuation stay in the exact per-hit evaluation.
         float3 extent = (1.001 * rsqrt(inv) + 0.001) + abs(shape.xyz)*shape.w;
         float3 cell = asfloat(pos.xyz)/CELL_SIZE + 4;
+#ifdef WEIGHTED_COPY
+        cell += cellShift(-viewRows[12].xyz);
+#endif
         int3 lo = int3(floor(clamp(cell-extent/CELL_SIZE,0,8)));
         int3 hi = int3(floor(clamp(cell+extent/CELL_SIZE,-1,7)));
         [loop] for (int z=lo.z; z<=hi.z; ++z)

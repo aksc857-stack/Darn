@@ -19,6 +19,10 @@ Darner is free software under the **GNU General Public License, version 3 or lat
   room bounds and shadow distance from VIPT's `full_pt/lamps.hlsl` and `full_pt/trace.hlsl`.
   Native uses a private frame snapshot. The optional indirect mode uses the second diffuse hit only when
   the first gets no lamp contribution, with the wider distance term from VIPT's `full_pt/path.hlsl`.
+  The experimental `DARNER_VIPT_GI=weighted` variant builds on reflections and the weighted
+  direct-light estimate from VIPT's `trace.hlsl`. Native anchors its conservative cell masks in
+  world space and evaluates the dominant lamp plus two disjoint weighted samples at the hit.
+  It keeps no light history. Retain the opt-in only for evaluation against the one-lamp mode.
   The optional off-screen reflection draws on the mirror directions and roughness in `full_pt/path.hlsl`.
   Native uses its opaque specular guide and symmetric samples around the centre ray. For selected
   texture-and-tint materials it estimates the base texture only, without reconstructing paint or wear.

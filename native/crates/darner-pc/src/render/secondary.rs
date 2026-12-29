@@ -15,6 +15,7 @@ const MAX_RECORDS: u32 = 32768;
 const SKY_CAPTURE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_SKY_CAPTURE.dxil"));
 const LIGHT_MASK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_LIGHT_MASK.dxil"));
 const LIGHT_COPY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_LIGHT_COPY.dxil"));
+const WEIGHTED_COPY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vipt_WEIGHTED_COPY.dxil"));
 const CELL_BYTES: u64 = 512 * 32;
 const LAMP_BYTES: u64 = 64 + 248 * (64 + 192);
 const SKY_BYTES: u64 = 16 + 32 * 32 * 16;
@@ -82,10 +83,24 @@ fn continuations(opaque: bool, value: Option<&str>) -> usize {
     }
 }
 
+fn gi_mode(steps: usize, value: Option<&str>) -> u32 {
+    match (steps, value) {
+        (1.., Some("materials")) => 1,
+        (1.., Some("sky")) => 2,
+        (1.., Some("lights")) => 3,
+        (1.., Some("cells")) => 4,
+        (1.., Some("visible")) => 5,
+        (1.., Some("indirect")) => 6,
+        (1.., Some("reflections")) => 7,
+        (1.., Some("weighted")) => 8,
+        _ => 0,
+    }
+}
+
 // The control and the trace agree on what is subtracted at the RR input.
 fn trace_stage(gi: u32) -> u32 {
     match gi {
-        7 => 5,
+        7 | 8 => 5,
         6 => 4,
         _ => gi.min(3),
     }
@@ -187,7 +202,7 @@ impl Slot {
             None
         };
         let lamps = if sky.is_some() && gi >= 3 {
-            match (Kernel::new(device, LIGHT_MASK), Kernel::new(device, LIGHT_COPY)) {
+            match (Kernel::new(device, LIGHT_MASK), Kernel::new(device, if gi == 8 { WEIGHTED_COPY } else { LIGHT_COPY })) {
                 (Ok(mask), Ok(copy)) => Some([mask, copy]),
                 _ => {
                     tracing::warn!("VIPT local light kernels unavailable");
@@ -532,6 +547,12 @@ impl Hold {
                     "VIPT reflection frame={} smooth/hit/outside/material/lit/new_base/sun/lamp/sky/high_f0/rough/spread/base_gain/high_f0_gain/rough_gain={:?}",
                     self.frame,
                     &metrics[28..43]
+                );
+            }
+            if metrics[43] != 0 {
+                tracing::info!(
+                    "VIPT weighted frame={} cells/multi/sampled/shadows/blocked/additional={:?} RR rows/gain/over_1pct/errors={:?}",
+                    self.frame, &metrics[43..49], &metrics[52..56]
                 );
             }
             if self.slot.screen.load(Acquire) != 0 {
@@ -959,7 +980,11 @@ pub(in crate::render) struct Sample {
 
 impl State {
     pub(super) fn reflections(&self) -> bool {
-        self.gi == 7
+        matches!(self.gi, 7 | 8)
+    }
+
+    pub(super) fn weighted(&self) -> bool {
+        self.gi == 8
     }
 
     pub(super) fn enabled() -> Option<Mutex<Self>> {
@@ -968,16 +993,7 @@ impl State {
         }
         let opaque = std::env::var_os("DARNER_VIPT_OPAQUE").as_deref() == Some(std::ffi::OsStr::new("1"));
         let steps = continuations(opaque, std::env::var("DARNER_VIPT_BOUNCES").ok().as_deref());
-        let gi = match (steps, std::env::var("DARNER_VIPT_GI").as_deref()) {
-            (1.., Ok("materials")) => 1,
-            (1.., Ok("sky")) => 2,
-            (1.., Ok("lights")) => 3,
-            (1.., Ok("cells")) => 4,
-            (1.., Ok("visible")) => 5,
-            (1.., Ok("indirect")) => 6,
-            (1.., Ok("reflections")) => 7,
-            _ => 0,
-        };
+        let gi = gi_mode(steps, std::env::var("DARNER_VIPT_GI").ok().as_deref());
         let witness = std::env::var_os("DARNER_VIPT_WITNESS").filter(|p| !p.is_empty()).map(|file| {
             Arc::new(Witness {
                 steps,
@@ -1413,6 +1429,20 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn weighted_lamps_need_an_opaque_continuation_and_an_exact_opt_in() {
+        for (opaque, depth) in [(false, "8"), (true, "1"), (true, "9")] {
+            assert_eq!(gi_mode(continuations(opaque, Some(depth)), Some("weighted")), 0);
+        }
+        let steps = continuations(true, Some("8"));
+        for value in [None, Some("1"), Some("Weighted"), Some("weighted ")] {
+            assert_eq!(gi_mode(steps, value), 0);
+        }
+        assert_eq!(gi_mode(steps, Some("reflections")), 7);
+        assert_eq!(gi_mode(steps, Some("weighted")), 8);
+        assert_eq!(trace_stage(8), trace_stage(7));
+    }
+
     #[test]
     fn shift_and_extent_are_bounded_before_building_a_root_view() {
         assert_eq!(raw_range(0x10c, 116, 116), Some((0x100, 12, 116)));
