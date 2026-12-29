@@ -28,7 +28,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use darner_input::{Asked, mnk, pad};
+use darner_input::{Asked, OwnKey, mnk, own_keys, pad};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, VK_CONTROL};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -213,9 +213,27 @@ pub(crate) fn let_f10(on: bool) {
     F10_OPENS.store(on, Relaxed);
 }
 
-/// Whether F10 does nothing now. It works whatever the player chose while F1 is left to mods: one key must open the menu.
-fn f10_rests(key: usize, open: bool, panel_keys: bool, opens: bool) -> bool {
-    key == 0x79 && !open && panel_keys && !opens
+/// The keys that open the menu now: those of `controls.ini`, and F10 while F1 to F4 are left to mods (one key must open it).
+fn menu_keys() -> Vec<u8> {
+    let mut keys = own_keys(OwnKey::Menu);
+    if !PANEL_KEYS.load(Relaxed) && !keys.contains(&0x79) {
+        keys.push(0x79);
+    }
+    keys
+}
+
+/// Which of Darner's own keys besides the menu `key` is, with the bindings the caller gives.
+fn own_key(key: usize, keys: impl Fn(OwnKey) -> Vec<u8>) -> Option<OwnKey> {
+    [OwnKey::Limits, OwnKey::Stats, OwnKey::Fps, OwnKey::Panels]
+        .into_iter()
+        .find(|&which| keys(which).iter().any(|&vk| usize::from(vk) == key))
+}
+
+/// Whether F10 does nothing now: F10 is not one of the menu's keys, or the player turned it off. It is swallowed either
+/// way so that Windows does not open the window's own menu and the game stands still. While F1 is left to mods F10 opens the menu.
+/// A key chosen for another of Darner's own actions is not swallowed (`own`).
+fn f10_rests(key: usize, open: bool, panel_keys: bool, opens: bool, bound: bool, own: bool) -> bool {
+    key == 0x79 && !open && panel_keys && (!opens || !bound) && !own
 }
 
 fn left_alone(key: usize, open: bool, ours: bool) -> bool {
@@ -224,11 +242,6 @@ fn left_alone(key: usize, open: bool, ours: bool) -> bool {
 
 /// A message for the game's window. True: it was for a panel, and Windows has nothing more to do with it.
 pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
-    const F1: usize = 0x70;
-    const F2: usize = 0x71;
-    const F3: usize = 0x72;
-    const F4: usize = 0x73;
-    const F9: usize = 0x78;
     const F10: usize = 0x79;
     const STILL_DOWN: isize = 1 << 30;
     const IN_THE_MAKING: usize = 0xE5;
@@ -245,34 +258,38 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     let key = |down| tell(Event::Key { vk: which(wparam, lparam), down });
     // (While the menu waits for a key, any may be it.)
     let ours = !mnk::capturing_rebind();
-    if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) && left_alone(wparam, open(), PANEL_KEYS.load(Relaxed)) {
+    let key_message = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP);
+    let menu = if key_message { menu_keys() } else { Vec::new() };
+    let is_menu = |key: usize| menu.iter().any(|&vk| usize::from(vk) == key);
+    let own = if key_message { own_key(wparam, own_keys) } else { None };
+    if key_message && left_alone(wparam, open(), PANEL_KEYS.load(Relaxed)) {
         return false;
     }
     // (Windows is not to have it either: F10 opens a window's own menu there, and the game would stand still.)
-    if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) && f10_rests(wparam, open(), PANEL_KEYS.load(Relaxed), F10_OPENS.load(Relaxed)) {
+    if key_message && f10_rests(wparam, open(), PANEL_KEYS.load(Relaxed), F10_OPENS.load(Relaxed), is_menu(F10), own.is_some()) {
         return true;
     }
     match message {
-        WM_KEYDOWN | WM_SYSKEYDOWN if ours && wparam == F2 => {
+        WM_KEYDOWN | WM_SYSKEYDOWN if ours && own == Some(OwnKey::Limits) => {
             if !again {
                 rows::turn_limits();
             }
             true
         }
         // (With Alt it closes the window, which is Windows' affair.)
-        WM_KEYDOWN if ours && wparam == F4 => {
+        WM_KEYDOWN if ours && own == Some(OwnKey::Fps) => {
             if !again {
                 rows::turn_fps_line();
             }
             true
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN if ours && wparam == F9 => {
+        WM_KEYDOWN | WM_SYSKEYDOWN if ours && own == Some(OwnKey::Panels) => {
             if !again {
                 more_figures();
             }
             true
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN if ours && wparam == F3 => {
+        WM_KEYDOWN | WM_SYSKEYDOWN if ours && own == Some(OwnKey::Stats) => {
             if !again {
                 FIGURES.store(overlay::shown_or_not(FIGURES.load(Relaxed)), Relaxed);
                 tell(Event::Changed);
@@ -291,18 +308,18 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             }
             true
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN if open() || matches!(wparam, F1 | F10) => {
+        WM_KEYDOWN | WM_SYSKEYDOWN if open() || is_menu(wparam) => {
             if !again {
                 f1::textbox::window_has_a_key();
                 key(true);
             }
             true
         }
-        WM_KEYUP if wparam == F4 => {
+        WM_KEYUP if own == Some(OwnKey::Fps) => {
             key(false);
             true
         }
-        WM_KEYUP | WM_SYSKEYUP if open() || matches!(wparam, F1 | F2 | F3 | F9 | F10) => {
+        WM_KEYUP | WM_SYSKEYUP if open() || is_menu(wparam) || matches!(own, Some(OwnKey::Limits | OwnKey::Stats | OwnKey::Panels)) => {
             key(false);
             true
         }
@@ -380,8 +397,12 @@ fn which(wparam: usize, lparam: isize) -> u8 {
 
 /// What the menu is asked by the keys that are held, as Darner has them.
 fn wanted(keys: &[u8]) -> u32 {
+    wanted_with(&menu_keys(), keys)
+}
+
+fn wanted_with(menu: &[u8], keys: &[u8]) -> u32 {
     let of = |&vk: &u8| match vk {
-        0x70 | 0x79 => f1::TOGGLE,
+        vk if menu.contains(&vk) => f1::TOGGLE,
         0x26 => f1::UP,
         0x28 => f1::DOWN,
         0x25 => f1::LEFT,
@@ -682,10 +703,33 @@ mod tests {
 
     #[test]
     fn f10_can_rest_as_long_as_f1_opens_the_menu() {
-        let rests = |open, panel_keys, opens| (0x70..=0x7b).filter(|&key| super::f10_rests(key, open, panel_keys, opens)).collect::<Vec<usize>>();
-        assert_eq!(rests(false, true, false), [0x79]);
-        assert!(rests(false, false, false).is_empty(), "with F1 left to mods F10 is the only way in");
-        assert!(rests(true, true, false).is_empty() && rests(false, true, true).is_empty());
+        let rests = |open, panel_keys, opens, bound, own| {
+            (0x70..=0x7b).filter(|&key| super::f10_rests(key, open, panel_keys, opens, bound, own)).collect::<Vec<usize>>()
+        };
+        assert_eq!(rests(false, true, false, true, false), [0x79]);
+        assert!(rests(false, false, false, true, false).is_empty(), "with F1 left to mods F10 is the only way in");
+        assert_eq!(rests(false, true, true, false, false), [0x79], "not a key of the menu: swallowed, so Windows' own menu stays shut");
+        assert!(rests(false, true, true, true, true).is_empty(), "chosen for another of Darner's actions");
+        assert!(rests(true, true, false, true, false).is_empty() && rests(false, true, true, true, false).is_empty());
+    }
+
+    #[test]
+    fn chosen_keys_do_what_the_usual_ones_did() {
+        let said = |which| match which {
+            OwnKey::Limits => vec![0x78],
+            OwnKey::Stats => vec![0x75],
+            OwnKey::Fps => vec![0x76],
+            OwnKey::Panels => vec![0x77],
+            OwnKey::Menu => vec![0x70],
+        };
+        assert_eq!(
+            [0x78, 0x75, 0x76, 0x77, 0x70].map(|key| super::own_key(key, said)),
+            [Some(OwnKey::Limits), Some(OwnKey::Stats), Some(OwnKey::Fps), Some(OwnKey::Panels), None]
+        );
+        assert_eq!(super::wanted_with(&[0x78], &[0x78]), f1::TOGGLE);
+        assert_eq!(super::wanted_with(&[0x78], &[0x70]), 0, "F1 is no longer the menu");
+        assert_eq!(super::wanted_with(&[], &[0x79]), 0, "without keys the menu has none");
+        assert_eq!(super::wanted_with(&[0x78], &[0x26, 0x78]), f1::UP | f1::TOGGLE);
     }
 
     use super::*;
