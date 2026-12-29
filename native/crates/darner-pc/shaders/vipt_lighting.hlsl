@@ -285,7 +285,7 @@ void main(uint2 id : SV_DispatchThreadID) {
         if (index >= min(MAX_COMPARE,snapshot.Load(COMPARE))) return;
         row = compareRow(index);
         uint4 data = snapshot.Load4(row);
-        id = uint2(data.x & 65535, (data.x & ~WEIGHT_ROW) >> 16);
+        id = uint2(data.x & 65535, (data.x & ~(WEIGHT_ROW | PROFILE_ROW)) >> 16);
         terms = data.yzw;
     } else {
         // The first group keeps the selected ray and 24 neighbours.

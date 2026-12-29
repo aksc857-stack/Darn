@@ -76,7 +76,18 @@ void main(uint i : SV_DispatchThreadID) {
         if (flags & 0x1000000u) capture.InterlockedAdd(LAMP_STATS+48,1,ignored);
         if (lamps.Load(at+48)&0xffffff) capture.InterlockedAdd(LAMP_STATS+52,1,ignored);
     }
-    if ((flags & 0xc40000u) || (lamps.Load(at+48)&0xffffff)) return;
+    if (flags & 0xc40000u) return;
+    uint beam = lamps.Load(at+48)&0xffffff;
+#ifdef WEIGHTED_COPY
+    if (beam) {
+        uint base = capture.Load(LAMP_DATA+60);
+        if (!base || type != 1) return;
+        uint where = profileAt(base,i);
+        if (capture.Load(where+12) != beam || any(capture.Load2(where+36) != capture.Load2(0))) return;
+    }
+#else
+    if (beam) return;
+#endif
     float4 palette = asfloat(colors.Load4(params.y+16*tint));
     float3 rgb = palette.rgb * palette.a * asfloat(lamps.Load(at+88)) * min(share,1000);
     float inv = f16tof32(pos.w & 65535);
@@ -119,7 +130,7 @@ void main(uint i : SV_DispatchThreadID) {
     uint dest = LAMP_DATA + 64 + index * 64;
     capture.Store4(dest,uint4(pos.xyz,asuint(inv)));
     capture.Store4(dest+16,asuint(float4(rgb,radius*radius)));
-    capture.Store4(dest+32,uint4(asuint(fade),i,type | (count<<8) | (uint(invert)<<16)));
+    capture.Store4(dest+32,uint4(asuint(fade),i,type | (count<<8) | (uint(invert)<<16) | (uint(beam!=0)<<17)));
     capture.Store4(dest+48,asuint(shape));
     if (params.w & (1u<<20)) {
         // Bound by the entire influence sphere, extended along a tube.

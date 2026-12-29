@@ -5,7 +5,8 @@ struct LocalLight {
     float3 value;
 #ifdef PROOF_TRACE
 #ifdef WEIGHTED_LAMPS
-    float3 dominant;
+    float3 dominant, withoutBeam;
+    uint4 signature;
 #endif
     float3 source, direction;
     float factor, distance;
@@ -51,6 +52,19 @@ float lampFactor(float d2, float distanceTerm, float inv, float r2, float2 fade,
 #include "vipt_weights.hlsli"
 
 #ifdef WEIGHTED_LAMPS
+#include "vipt_projection.hlsli"
+
+#ifdef PROOF_TRACE
+uint lightStamp(Candidate q, float3 world) {
+    if (!q.score) return 0;
+    uint3 location = asuint(int3(round((world + q.direction*q.distance)*32)));
+    uint3 power = asuint(q.energy);
+    uint4 key = lampMix(uint4(location,q.number) ^ uint4(17,29,43,59));
+    uint4 h = lampMix(key ^ uint4(power,0));
+    return h.x ^ h.y ^ h.z ^ h.w;
+}
+#endif
+
 float3 visibleDraw(float3 origin, float3 rho, Candidate q, float sum, inout uint blocked) {
     if (!q.score) return 0;
     RayDesc shadow = {origin,0.004,q.direction,max(q.distance-0.35,0.01)};
@@ -143,10 +157,18 @@ LocalLight directLamp(float3 p, SurfaceHit h, bool later, bool replay) {
         if (profile <= 0) continue;
         float gain = lampFactor(d2,distanceTerm,lamp.w,rgb.a,asfloat(params.xy),cosine,h.distance,later);
         gain *= profile * roomWeight(params.z,params.w,-centre);
+#ifdef WEIGHTED_LAMPS
+        bool projected = (params.w & 0x20000u) != 0;
+        [branch] if (projected) {
+            if (type != 1) continue;
+            rgb.rgb *= projectedBeam(params.z,shape.xyz,v,d2);
+        }
+#endif
         float score = dot(rgb.rgb*h.reflectance,float3(.2126,.7152,.0722))*gain;
         if (!(score > 0 && isfinite(score))) continue;
         Candidate q = {l, rgb.rgb, sqrt(d2), score, gain, params.z | (type<<8)};
 #ifdef WEIGHTED_LAMPS
+        if (projected) q.number |= 0x10000u;
         if (weighted) {
             // Evict the previous leader into its own set just once.
             ++eligible;
@@ -186,11 +208,24 @@ LocalLight directLamp(float3 p, SurfaceHit h, bool later, bool replay) {
         float3 origin = p + h.geometric*0.012;
         uint blocked = 0;
         float3 first = visibleDraw(origin,h.reflectance,best,best.score,blocked);
-        float3 extra = visibleDraw(origin,h.reflectance,even.lamp,even.sum,blocked);
-        extra += visibleDraw(origin,h.reflectance,odd.lamp,odd.sum,blocked);
+        float3 a = visibleDraw(origin,h.reflectance,even.lamp,even.sum,blocked);
+        float3 b = visibleDraw(origin,h.reflectance,odd.lamp,odd.sum,blocked);
+        float3 extra = a+b;
         result.value = viptSkyFinite(first+extra) ? first+extra : first;
 #ifdef PROOF_TRACE
         result.dominant = first;
+        result.signature = uint4(lightStamp(best,world*CELL_SIZE), lightStamp(even.lamp,world*CELL_SIZE),
+            lightStamp(odd.lamp,world*CELL_SIZE), uint(any(first>0)) | (uint(any(a>0))<<1) | (uint(any(b>0))<<2));
+        bool mainBeam = (best.number&0x10000u)!=0;
+        bool evenBeam = (even.lamp.number&0x10000u)!=0;
+        bool oddBeam = (odd.lamp.number&0x10000u)!=0;
+        // Hold the draws fixed for the diagnostic. Do not select
+        // replacement lights for the removed contribution.
+        result.withoutBeam = (mainBeam ? 0 : first) + ((evenBeam ? 0 : a) + (oddBeam ? 0 : b));
+        if (!replay && (mainBeam || evenBeam || oddBeam)) {
+            snapshot.InterlockedAdd(PROFILE_STATS+12,1,ignored);
+            if (any(result.value>result.withoutBeam)) snapshot.InterlockedAdd(PROFILE_STATS+16,1,ignored);
+        }
         if (!replay) {
             uint draws = 1 + uint(even.sum>0) + uint(odd.sum>0);
             snapshot.InterlockedAdd(WEIGHT_STATS,1,ignored);

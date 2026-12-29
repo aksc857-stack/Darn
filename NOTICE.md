@@ -23,6 +23,11 @@ Darner is free software under the **GNU General Public License, version 3 or lat
   direct-light estimate from VIPT's `trace.hlsl`. Native anchors its conservative cell masks in
   world space and evaluates the dominant lamp plus two disjoint weighted samples at the hit.
   It keeps no light history. Retain the opt-in only for evaluation against the one-lamp mode.
+  The `profiles` experiment adapts spot orientation, beam tint and distance fade from
+  `full_pt/lamps.hlsl` and `full_pt/trace.hlsl::beam`. It captures a 16 by 16 approximation
+  from typed 2D file views only. Cube maps and vehicle beams remain excluded.
+  In weighted and profile witness runs a diagnostic CPU cache compares reflected lamp radiance
+  at matching world surfaces with fresh tracing. Its estimates are never supplied to RR.
   The optional off-screen reflection draws on the mirror directions and roughness in `full_pt/path.hlsl`.
   Native uses its opaque specular guide and symmetric samples around the centre ray. For selected
   texture-and-tint materials it estimates the base texture only, without reconstructing paint or wear.

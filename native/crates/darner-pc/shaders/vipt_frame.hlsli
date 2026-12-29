@@ -29,6 +29,13 @@ float3 cellShift(float3 eye) { return frac(eye / CELL_SIZE); }
 static const uint WEIGHT_STATS = METRICS + 43*4; // six words before HISTORY_STATS
 // Y is at most 16383 for a D3D12 texture. Tag diagnostic rows only.
 static const uint WEIGHT_ROW = 0x80000000u;
+static const uint PROFILE_ROW = 0x40000000u;
+// Unused words before continuation counters at byte 192 in each record.
+static const uint PROFILE_STATS = PATH + PATH_BYTES + 160;
+static const uint PROFILE_RR = PATH + 2*PATH_BYTES + 160;
+static const uint PROFILE_SIDE = 16;
+static const uint PROFILE_BYTES = 48 + PROFILE_SIDE*PROFILE_SIDE*8;
+uint profileAt(uint base, uint id) { return base + id*PROFILE_BYTES; }
 static const uint WEIGHT_RR = METRICS + 52*4;    // four before material 8
 uint compareRow(uint index) { return CELLS + 512*32 + index*16; }
 uint3 packedRGB(float3 a, float3 b) { return f32tof16(a) | (f32tof16(b) << 16); }

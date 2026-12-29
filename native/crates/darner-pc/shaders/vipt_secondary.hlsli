@@ -252,12 +252,32 @@ float4 secondaryLight(uint2 pixel, float3 o, float3 d) {
         // Compare only rough, non-mirror receivers with an unblocked
         // winner. Thus the original visible mode would have stopped at
         // exactly this lamp, with the same continuation and screen terms.
+        // The extra readback is exclusive to weighted witnesses. Cache
+        // reflected local radiance before exposure, never screen lighting.
+        if (stage == 5 && any(lamp.value>0)) {
+            uint tail = orderOK.Load(44);
+            if (tail) {
+                uint countAt = PATH + 3*PATH_BYTES + 160;
+                snapshot.InterlockedAdd(countAt,1,previous);
+                if (previous < 2048) {
+                    float3 eye = asfloat(orderOK.Load3(32));
+                    if (!previous) snapshot.Store3(countAt+4,asuint(eye));
+                    uint dst = tail + previous*80;
+                    snapshot.Store4(dst,uint4(asuint(p+eye),hit.tag));
+                    snapshot.Store4(dst+16,uint4(asuint(hit.geometric),hit.sceneIndex));
+                    snapshot.Store4(dst+32,uint4(hit.instanceId,hit.geometry,hit.primitive,hit.record));
+                    snapshot.Store4(dst+48,lamp.signature);
+                    snapshot.Store4(dst+64,uint4(asuint(lamp.value),1));
+                }
+            }
+        }
+        bool beam = any(lamp.value>lamp.withoutBeam);
         if (stage == 5 && steps > 1 && normal[pixel].w >= 0.4 &&
-            any(lamp.dominant>0) && any(lamp.value>lamp.dominant)) {
+            (beam || (any(lamp.dominant>0) && any(lamp.value>lamp.dominant)))) {
             snapshot.InterlockedAdd(COMPARE,1,previous);
             if (previous < MAX_COMPARE) {
-                uint xy = pixel.x | (pixel.y << 16) | WEIGHT_ROW;
-                float3 base = min((path.baseline + lamp.dominant) * pair.y,65000);
+                uint xy = pixel.x | (pixel.y << 16) | (beam ? PROFILE_ROW : WEIGHT_ROW);
+                float3 base = min((path.baseline + (beam ? lamp.withoutBeam : lamp.dominant)) * pair.y,65000);
                 snapshot.Store4(compareRow(previous),uint4(xy,packedRGB(base,base)));
             }
         }

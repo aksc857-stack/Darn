@@ -14,6 +14,7 @@ struct Changes {
     // While this snapshot is in flight a file is either in Views::keeps
     // or pinned here, even if its slot has since changed more than once.
     frozen: bool,
+    profiles: bool,
     retired: Vec<FileTexture>,
 }
 
@@ -26,11 +27,13 @@ impl Watchers {
     pub(super) fn changed(&self, slot: u32, before: &Option<Keep>) {
         let Some(all) = self.0.get() else { return };
         all.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| {
-            let Some(changes) = w.upgrade() else { return false };
+            let Some(changes) = w.upgrade() else {
+                return false;
+            };
             let mut c = changes.lock().unwrap_or_else(|e| e.into_inner());
             if c.frozen
                 && let Some(Keep::File(t)) = before
-                && color(&t.words)
+                && accepts(&t.words, c.profiles)
             {
                 c.retired.push(t.clone());
             }
@@ -60,7 +63,24 @@ fn color(w: &[u32; 10]) -> bool {
         )
 }
 
+// Single- and two-channel projected masks are useful as profiles only.
+// Cubes, arrays, integers and typeless views must never reach Texture2D.
+fn accepts(w: &[u32; 10], profiles: bool) -> bool {
+    color(w)
+        || (profiles
+            && w[1] == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32
+            && w[5] != 0
+            && matches!(
+                DXGI_FORMAT(w[0] as i32),
+                DXGI_FORMAT_R8_UNORM
+                    | DXGI_FORMAT_R8G8_UNORM
+                    | DXGI_FORMAT_BC4_UNORM
+                    | DXGI_FORMAT_BC5_UNORM
+            ))
+}
+
 pub(in crate::render) struct Images {
+    profiles: bool,
     changes: Arc<Mutex<Changes>>,
     heap: Heap,
     indices: Mapped,
@@ -76,6 +96,7 @@ impl Images {
         // SAFETY: this new mapping spans TITLE words. No reader yet.
         unsafe { std::ptr::write_bytes(indices.cpu as *mut u32, 0, TITLE as usize) };
         Ok(Self {
+            profiles: false,
             changes: Arc::default(),
             heap,
             indices,
@@ -95,7 +116,21 @@ impl Images {
     }
 
     pub(in crate::render) fn watch(views: &Views) -> Result<Self, String> {
+        Self::watch_for(views, false)
+    }
+
+    pub(in crate::render) fn watch_profiles(views: &Views) -> Result<Self, String> {
+        Self::watch_for(views, true)
+    }
+
+    fn watch_for(views: &Views, profiles: bool) -> Result<Self, String> {
         let mut images = Self::new(&views.device)?;
+        images.profiles = profiles;
+        images
+            .changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .profiles = profiles;
         views
             .captured_files
             .0
@@ -111,7 +146,7 @@ impl Images {
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
                 .filter_map(|(&s, k)| match k {
-                    Keep::File(t) if color(&t.words) => Some((s, t.clone())),
+                    Keep::File(t) if accepts(&t.words, profiles) => Some((s, t.clone())),
                     _ => None,
                 })
                 .collect();
@@ -126,7 +161,7 @@ impl Images {
         if slot == 0 || slot >= TITLE {
             return;
         }
-        let Some((resource, words)) = file.filter(|(_, w)| color(w)) else {
+        let Some((resource, words)) = file.filter(|(_, w)| accepts(w, self.profiles)) else {
             if let Some(i) = self.used.remove(&slot) {
                 self.indices.put(slot, 0);
                 self.free.push(i);
@@ -205,7 +240,21 @@ mod tests {
         let mut words = [0; 10];
         (words[0], words[1], words[5]) = (28, 4, u32::MAX);
         assert!(color(&words));
-        for (i, value) in [(0, 27), (0, 30), (0, 83), (1, 1), (1, 2), (1, 5), (1, 9), (5, 0)] {
+        let mut mask = words;
+        mask[0] = DXGI_FORMAT_BC4_UNORM.0 as u32;
+        assert!(accepts(&mask, true) && !accepts(&mask, false));
+        mask[1] = D3D12_SRV_DIMENSION_TEXTURECUBE.0 as u32;
+        assert!(!accepts(&mask, true));
+        for (i, value) in [
+            (0, 27),
+            (0, 30),
+            (0, 83),
+            (1, 1),
+            (1, 2),
+            (1, 5),
+            (1, 9),
+            (5, 0),
+        ] {
             let mut other = words;
             other[i] = value;
             assert!(!color(&other));
