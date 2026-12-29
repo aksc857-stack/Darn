@@ -259,10 +259,16 @@ pub(super) struct Built {
     pub(super) sum: u64,
     /// Made smaller since.
     pub(super) small: bool,
+    /// Cached `UpdateScratchDataSizeInBytes` from the build's prebuild query.
+    pub(super) update_scratch: u64,
 }
 
+/// Cached unpacked 16-bit index buffer for an updatable BLAS sub-geometry:
+/// `(title_numbers_va, triangles, vertices, turned, offset_in_ib_cache, bytes)`.
+type CachedIb = (u64, u32, u32, bool, u64, u64);
+
 /// Memory of one structure.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Taken {
     len: u64,
     /// It lies in the stretch the engine deals out by itself.
@@ -270,6 +276,8 @@ struct Taken {
     built: Option<Built>,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
+    /// Per-geometry cached unpacked 16-bit index buffers in [`Rays::ib_cache`].
+    unpacked_ibs: Vec<Option<CachedIb>>,
 }
 
 /// Programs of ours that run for builds.
@@ -305,7 +313,7 @@ pub(crate) struct Counts {
     pub(super) benches: AtomicU64,
     pub(super) bench_bytes: AtomicU64,
     /// Sizes the engine asked for; memory it took and gave back; what there was none for.
-    asked: AtomicU64,
+    pub(super) asked: AtomicU64,
     taken: AtomicU64,
     given_back: AtomicU64,
     refused: AtomicU64,
@@ -328,6 +336,8 @@ pub(crate) struct Rays {
     _numbers: Option<Numbers>,
     /// Where the triangles of a structure's geometry are kept, and for one of instances where each instance's are.
     pool: Field,
+    /// Persistent unpacked 16-bit index buffers for updatable bottom-level structures.
+    ib_cache: Field,
     /// For every [`ALIGN`] bytes of the structures' memory: where in the pool the triangles of the one that begins there are.
     places: Mapped,
     /// By their places. Each belongs to whoever took it, until it is given back.
@@ -361,6 +371,25 @@ pub(crate) struct Rays {
 unsafe impl Send for Rays {}
 // SAFETY: as above.
 unsafe impl Sync for Rays {}
+
+/// Narrow barrier after unpacking compute passes (`Triangles`, `Corners`, `Instances`):
+/// makes UAV writes visible to `BuildRaytracingAccelerationStructure` and `Positions` SRVs
+/// without draining unrelated graphics or ray-tracing work via `SYNC_ALL`.
+pub(super) fn barrier_after_unpack(list: &ID3D12GraphicsCommandList7) {
+    let unpack = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &unpack },
+    };
+    // SAFETY: a list of the caller's; the barrier lives for the call.
+    unsafe { list.Barrier(&[group]) };
+}
 
 /// What reads and writes structures, and what builds them, waits for what did before.
 pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
@@ -467,6 +496,7 @@ impl Rays {
         };
         let (structures, numbers) = apart(|| Field::new(device, mapper, SPAN, builds))?;
         let pool = Field::new(device, mapper, POOL, false)?;
+        let ib_cache = Field::new(device, mapper, 128 << 20, false)?;
         let places = Mapped::new(device, SPAN / ALIGN * 4)?;
         // SAFETY: the whole mapping, which is ours.
         unsafe { std::ptr::write_bytes(places.cpu as *mut u8, 0xff, places.bytes as usize) };
@@ -486,6 +516,7 @@ impl Rays {
             structures,
             _numbers: numbers,
             pool,
+            ib_cache,
             places,
             taken: Mutex::default(),
             fading: Mutex::default(),
@@ -683,6 +714,9 @@ impl Rays {
         if let Some((place, bytes)) = t.beside {
             self.pool.leave(place, bytes, now);
         }
+        for &(_, _, _, _, off, bytes) in t.unpacked_ibs.iter().flatten() {
+            self.ib_cache.leave(off, bytes, now);
+        }
         if t.dealt {
             self.structures.leave_memory(at, t.len, now);
         } else {
@@ -700,6 +734,50 @@ impl Rays {
             return None;
         }
         self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
+    }
+
+    /// Returns `(gpu_va, hit)` for an unpacked 16-bit index buffer belonging to `address` sub-geometry
+    /// `geom_idx`. When `allow_hit` is true and `(title_va, triangles, vertices, turned)` matches,
+    /// returns `(va, true)` so the unpack dispatch can be skipped on `PERFORM_UPDATE` refits.
+    pub(super) fn cached_ib(&self, address: u64, geom_idx: usize, key: (u64, u32, u32, bool), bytes: u64, allow_hit: bool) -> Option<(u64, bool)> {
+        if !self.holds(address) || bytes == 0 {
+            return None;
+        }
+        let at = address - self.structures.va;
+        let now = self.frame.load(Relaxed);
+        let mut taken = self.taken();
+        let t = taken.get_mut(&at)?;
+        if t.unpacked_ibs.len() <= geom_idx {
+            t.unpacked_ibs.resize(geom_idx + 1, None);
+        }
+        if allow_hit
+            && let Some((k0, k1, k2, k3, off, len)) = t.unpacked_ibs[geom_idx]
+            && (k0, k1, k2, k3) == key
+            && len >= bytes
+        {
+            return Some((self.ib_cache.va + off, true));
+        }
+        if let Some((_, _, _, _, old_off, old_len)) = t.unpacked_ibs[geom_idx].take() {
+            self.ib_cache.leave(old_off, old_len, now);
+        }
+        let off = self.ib_cache.take(bytes).ok()?;
+        t.unpacked_ibs[geom_idx] = Some((key.0, key.1, key.2, key.3, off, bytes));
+        Some((self.ib_cache.va + off, false))
+    }
+
+    /// Releases any previously cached unpacked index buffers for `address`.
+    pub(super) fn clear_cached_ibs(&self, address: u64) {
+        if !self.holds(address) {
+            return;
+        }
+        let at = address - self.structures.va;
+        let now = self.frame.load(Relaxed);
+        let mut taken = self.taken();
+        if let Some(t) = taken.get_mut(&at) {
+            for (_, _, _, _, off, bytes) in t.unpacked_ibs.drain(..).flatten() {
+                self.ib_cache.leave(off, bytes, now);
+            }
+        }
     }
 
     /// For people: what lies at an address where no structure's memory begins, and since when.
@@ -749,18 +827,23 @@ impl Rays {
         let [from, to] = [from, to].map(|a| a.wrapping_sub(self.structures.va));
         self.notes("made smaller at", from, self.structures.va + to);
         let mut taken = self.taken();
-        let Some(&source) = taken.get(&from) else { return };
+        let Some(source) = taken.get(&from).cloned() else { return };
         if !taken.contains_key(&to) {
             return;
         }
         if let Some(t) = taken.get_mut(&from) {
             t.beside = None;
+            t.unpacked_ibs.clear();
         }
         if let Some(t) = taken.get_mut(&to) {
+            let now = self.frame.load(Relaxed);
             if let Some((place, bytes)) = t.beside.take() {
-                self.pool.leave(place, bytes, self.frame.load(Relaxed));
+                self.pool.leave(place, bytes, now);
             }
-            (t.built, t.beside) = (source.built.map(|b| Built { small: true, ..b }), source.beside);
+            for (_, _, _, _, off, bytes) in t.unpacked_ibs.drain(..).flatten() {
+                self.ib_cache.leave(off, bytes, now);
+            }
+            (t.built, t.beside, t.unpacked_ibs) = (source.built.map(|b| Built { small: true, ..b }), source.beside, source.unpacked_ibs);
         }
         self.places.put((to / ALIGN) as u32, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
     }
@@ -800,6 +883,7 @@ impl Rays {
         }
         self.structures.frame(now);
         self.pool.frame(now);
+        self.ib_cache.frame(now);
         let old: Vec<_> = self.old.lock().unwrap_or_else(|e| e.into_inner()).extract_if(.., |(since, _)| *since + super::field::FRAMES <= now).collect();
         super::away::goes(old.into_iter().map(|(_, buffer)| buffer));
     }
@@ -811,7 +895,7 @@ impl Rays {
 
     /// Every structure in a line: its address, how much memory it has, what it was built as, and what is kept beside it.
     pub(super) fn text(&self) -> String {
-        let mut lines: Vec<(u64, Taken)> = self.taken().iter().map(|(&at, &t)| (at, t)).collect();
+        let mut lines: Vec<(u64, Taken)> = self.taken().iter().map(|(&at, t)| (at, t.clone())).collect();
         lines.sort_unstable_by_key(|(at, _)| *at);
         let mut text = format!("from {:#x}\n", self.structures.va);
         for (at, t) in lines {

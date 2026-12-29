@@ -300,3 +300,79 @@ fn an_instance_of_a_structure_of_instances_is_left_out() {
     s.d.rec.segment();
     s.d.quiet();
 }
+
+/// An updatable bottom-level structure with packed triangles reuses its unpacked index buffer and
+/// cached update scratch across `PERFORM_UPDATE` refits (including after compaction), while a full
+/// rebuild clears and re-unpacks cleanly.
+#[test]
+fn dynamic_packed_blas_reuses_unpacked_indices_and_update_scratch() {
+    let Some(mut s) = Scene::new() else { return };
+    let floats = |c: &[[f32; 3]]| c.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>();
+    let verts = HIGH + 0x100;
+    s.d.write(verts, &floats(&[corners(0.0, 5.0), corners(2.0, 6.0)].concat()));
+    // Two packed blocks: block 0 starts at index offset 0 (corners 0, 1, 2), block 1 at 3 (corners 3, 4, 5).
+    let packed = HIGH + 0x504;
+    let blocks = [2, 2, 0, 0, 0, 0, 0, 0, 3, 0, 0, 1 << 7 | 2 << 14, 1 << 21 | 1 << 7 | 2 << 14];
+    s.d.write(packed, &blocks);
+    s.d.write(packed + 52, &[1 << 16, 2 | 3 << 16, 4 | 5 << 16]);
+    let geom = s.geometry([53, 6], [6, 6], 0, packed, verts, 12);
+    let size = s.size_object(SIZES);
+    s.d.write(SIZES, &[0, 0]);
+    let (rec, at) = s.record(ALLOW_UPDATE | ALLOW_COMPACTION | 4, &[geom], size);
+
+    // Initial build unpacks the packed index buffer once and queries prebuild sizes once.
+    // SAFETY: record of the test's.
+    unsafe { s.d.rec.build(&[rec], &[at], &[0]) };
+    let unpacked_after_build = s.d.r.rays.counts.unpacked.load(Relaxed);
+    let asked_after_build = s.d.r.rays.counts.asked.load(Relaxed);
+    assert_eq!(unpacked_after_build, 1);
+
+    s.top(&[(0.0, 1, at)]);
+    let got = s.hits();
+    assert_eq!((got[0], got[1]), (hit(10000, 5.0, 2, 0.0), hit(10001, 6.0, 2, 2.0)));
+
+    // Refit with moved vertices: reuses cached unpacked IB and cached update scratch size.
+    s.d.write(verts, &floats(&[corners(0.0, 7.5), corners(2.0, 8.5)].concat()));
+    let asked_before_refit = s.d.r.rays.counts.asked.load(Relaxed);
+    // SAFETY: record of the test's.
+    unsafe { s.d.rec.build(&[rec], &[at], &[1]) };
+    assert_eq!(s.d.r.rays.counts.unpacked.load(Relaxed), unpacked_after_build, "packed IB should not be unpacked again on refit");
+    assert_eq!(s.d.r.rays.counts.asked.load(Relaxed), asked_before_refit, "update scratch size should be cached across refits");
+
+    s.top(&[(0.0, 2, at)]);
+    let got = s.hits();
+    assert_eq!((got[0], got[1]), (hit(20000, 7.5, 2, 0.0), hit(20001, 8.5, 2, 2.0)));
+
+    // Full non-update rebuild at the same address clears the cache and re-unpacks cleanly.
+    let unpacked_before_rebuild = s.d.r.rays.counts.unpacked.load(Relaxed);
+    let asked_before_rebuild = s.d.r.rays.counts.asked.load(Relaxed);
+    // SAFETY: record of the test's.
+    unsafe { s.d.rec.build(&[rec], &[at], &[0]) };
+    let unpacked_after_rebuild = s.d.r.rays.counts.unpacked.load(Relaxed);
+    assert_eq!(unpacked_after_rebuild, unpacked_before_rebuild + 1, "full rebuild should clear IB cache and re-unpack");
+    assert_eq!(s.d.r.rays.counts.asked.load(Relaxed), asked_before_rebuild + 1, "full rebuild should re-query prebuild sizes");
+
+    // Compact, release the old address, and refit the compacted structure: cache follows compaction.
+    let compact_size = s.d.memory(SIZES, 2)[0];
+    assert!(compact_size > 0x40);
+    let small = s.d.r.rays.take(compact_size.into()).unwrap();
+    // SAFETY: addresses of the test's.
+    unsafe { s.d.rec.make_small(&[at], &[small]) };
+    assert!(s.d.r.rays.given_back(at, ""));
+    (0..8).for_each(|_| s.d.r.frame());
+
+    s.d.write(verts, &floats(&[corners(0.0, 3.0), corners(2.0, 4.0)].concat()));
+    let asked_before_compact_refit = s.d.r.rays.counts.asked.load(Relaxed);
+    // SAFETY: record of the test's.
+    unsafe { s.d.rec.build(&[rec], &[small], &[1]) };
+    assert_eq!(s.d.r.rays.counts.unpacked.load(Relaxed), unpacked_after_rebuild, "cached IB should follow compaction");
+    assert_eq!(s.d.r.rays.counts.asked.load(Relaxed), asked_before_compact_refit, "cached update scratch should follow compaction");
+
+    s.top(&[(0.0, 3, small)]);
+    let got = s.hits();
+    assert_eq!((got[0], got[1]), (hit(30000, 3.0, 2, 0.0), hit(30001, 4.0, 2, 2.0)));
+    assert!(s.d.r.rays.counts.asked.load(Relaxed) > asked_after_build);
+
+    s.d.rec.segment();
+    s.d.quiet();
+}
