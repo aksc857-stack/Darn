@@ -289,18 +289,23 @@ fn weighted_lamp_races_keep_the_visible_energy_and_ignore_compaction_order() {
         r#"
         RWByteAddressBuffer output : register(u0, space1);
         [numthreads(64,1,1)] void main(uint i : SV_DispatchThreadID) {
-            uint seed = lampSeed(int3(i-16384,3,-7));
-            Draw forward = (Draw)0, reverse = (Draw)0;
+            float3 world = float3(i&63u,(i>>6)&31u,i>>11) - float3(32,16,8);
+            Draw forward = (Draw)0, reverse = (Draw)0, left = (Draw)0, right = (Draw)0;
             [unroll] for (uint j=0; j<3; ++j) {
                 Candidate q = (Candidate)0;
                 q.number = 2*j;
                 q.score = float(1u << j);
-                offer(forward,q,seed);
+                offer(forward,q,world);
+                // One millimetre either side of an exact world face.
+                float3 epsilon = float3(0.001/8,0,0);
+                offer(left,q,world-epsilon);
+                offer(right,q,world+epsilon);
                 q.number = 4-2*j;
                 q.score = float(4u >> j);
-                offer(reverse,q,seed);
+                offer(reverse,q,world);
             }
-            output.Store4(16*i,uint4(forward.lamp.number, reverse.lamp.number,
+            uint flip = uint(left.lamp.number != right.lamp.number);
+            output.Store4(16*i,uint4(forward.lamp.number, reverse.lamp.number | (flip<<8),
                 asuint(forward.sum / forward.lamp.score), asuint(reverse.sum / reverse.lamp.score)));
         }"#,
     );
@@ -315,17 +320,21 @@ fn weighted_lamp_races_keep_the_visible_energy_and_ignore_compaction_order() {
         rays::barrier(list);
     });
     let bytes = gpu.read_buffer(&out, 0, (16 * N) as u64);
+    let mut changed = 0;
     let mut seen = [0; 3];
     let mut mean = [0.; 3];
     let full = [1., 2., 0.];
     for record in bytes.chunks_exact(16) {
         let word = |i: usize| u32::from_le_bytes(record[i..i + 4].try_into().unwrap());
-        assert_eq!(word(0), word(4));
+        changed += word(4) >> 8;
+        assert_eq!(word(0), word(4) & 255);
         assert_eq!(word(8), word(12));
         let pick = word(0) as usize / 2;
         seen[pick] += 1;
         mean[pick] += full[pick] * f32::from_bits(word(8)) / N as f32;
     }
+    eprintln!("VIPT 2 mm face crossings changed {changed} of {N} lamps");
+    assert!(changed < 64);
     eprintln!("VIPT weighted 32768 cells {seen:?}, RGB {mean:?} vs {full:?}");
     for i in 0..3 {
         assert!((seen[i] as f32 / N as f32 - (1 << i) as f32 / 7.).abs() < 0.01);
@@ -460,7 +469,7 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     enum Emitter {
         Point,
         Cells(bool),
-        Weighted { eye: f32, power: f32, frame: u32 },
+        Weighted { eye: f32, power: f32, frame: u32, grid: bool },
         Retry(bool),
         Later(f32),
         Tube,
@@ -493,10 +502,10 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
                     mask[7] = u32::from(included) << 23;
                 }
             }
-            Emitter::Weighted { eye, power, frame } => {
+            Emitter::Weighted { eye, power, frame, grid } => {
                 // Three visible lamps of unequal strength, one room-clipped.
                 // The strongest sits behind the optional wall. Hit X=2.
-                header[lamp + 8..lamp + 13].copy_from_slice(&[4, 7, frame, 0, eye.to_bits()]);
+                header[lamp + 8..lamp + 13].copy_from_slice(&[4, 6 | u32::from(grid), frame, 0, eye.to_bits()]);
                 for i in 1..4 {
                     let pos = lamp + 16 + i * 16;
                     header.copy_within(lamp + 16..lamp + 32, pos);
@@ -509,7 +518,7 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
                 let x = ((eye + 2.) / 8.).floor() - (eye / 8.).floor();
                 let cells = &mut header[lamp + 16 + 248 * 64..];
                 cells.fill(0);
-                cells[(4 + x as usize + 8 * 4 + 64 * 4) * 8] = 15;
+                cells[(4 + x as usize + 8 * 4 + 64 * 4) * 8] = if grid { 15 } else { 0 };
             }
             Emitter::Retry(enabled) => {
                 // Dimmer source between the wall at -2 and the receiver.
@@ -700,7 +709,7 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
         assert!((alternative[i] - next * power / 8.).abs() < 1e-5);
     }
     let mut weighted = |eye, power, frame, wall| {
-        source.set(Emitter::Weighted { eye, power, frame });
+        source.set(Emitter::Weighted { eye, power, frame, grid: true });
         trace([a, wall], 102, 0, 1, 0, sun)
     };
     let all = weighted(0., 1., 0, b);
@@ -719,6 +728,11 @@ fn vipt_two_bounces_use_a_second_surface_and_its_own_sun_visibility() {
     assert_eq!(weighted(7., 1., 0, b), all);
     assert_eq!(weighted(7., 1., 1, b), [0.; 4]);
     assert_eq!(weighted(0., 1., 0, b), all);
+    // With no usable mask the full traversal must give the same weighted
+    // estimate and shadow, rather than dropping the two weaker sources.
+    source.set(Emitter::Weighted { eye: 0., power: 1., frame: 0, grid: false });
+    assert_eq!(trace([a, b], 102, 0, 1, 0, sun), all);
+    assert_eq!(trace([a, blocker], 102, 0, 1, 0, sun), shadowed);
     // Proof must compare the same pixel against the strongest lamp alone.
     // Quantization in this row is FP16. All three values are positive normals.
     let measured = trace([a, b], 171, 0, 1, 0, sun);

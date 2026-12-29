@@ -83,9 +83,11 @@ LocalLight directLamp(float3 p, SurfaceHit h, bool later, bool replay) {
 #ifdef WEIGHTED_LAMPS
     float3 eye = asfloat(snapshot.Load3(LAMP_DATA+48));
     location += cellShift(eye);
-    bool useCell = header.y == 7 && all(location >= 0) && all(location < 8);
-    int3 world = int3(floor(eye / CELL_SIZE)) + int3(floor(clamp(location,0,7))) - 4;
-    uint seed = lampSeed(world);
+    // The fallback changes traversal only. A light must not disappear
+    // because moving the camera moved a receiver past the grid's edge.
+    bool weighted = (header.y & 4u) != 0;
+    bool useCell = weighted && (header.y & 1u) && all(location >= 0) && all(location < 8);
+    float3 world = (p + asfloat(orderOK.Load3(32))) / CELL_SIZE;
     Draw even = (Draw)0, odd = (Draw)0;
     uint eligible = 0;
 #else
@@ -145,7 +147,7 @@ LocalLight directLamp(float3 p, SurfaceHit h, bool later, bool replay) {
         if (!(score > 0 && isfinite(score))) continue;
         Candidate q = {l, rgb.rgb, sqrt(d2), score, gain, params.z | (type<<8)};
 #ifdef WEIGHTED_LAMPS
-        if (useCell) {
+        if (weighted) {
             // Evict the previous leader into its own set just once.
             ++eligible;
             if (preferred(q,best)) {
@@ -154,8 +156,8 @@ LocalLight directLamp(float3 p, SurfaceHit h, bool later, bool replay) {
                 q = old;
             }
             if (q.score > 0) {
-                if (q.number & 1u) offer(odd,q,seed);
-                else offer(even,q,seed);
+                if (q.number & 1u) offer(odd,q,world);
+                else offer(even,q,world);
             }
             continue;
         }
@@ -180,7 +182,7 @@ LocalLight directLamp(float3 p, SurfaceHit h, bool later, bool replay) {
     if (!later && !replay) snapshot.InterlockedAdd(LAMP_STATS+36,1,ignored);
 #endif
 #ifdef WEIGHTED_LAMPS
-    [branch] if (useCell) {
+    [branch] if (weighted) {
         float3 origin = p + h.geometric*0.012;
         uint blocked = 0;
         float3 first = visibleDraw(origin,h.reflectance,best,best.score,blocked);
