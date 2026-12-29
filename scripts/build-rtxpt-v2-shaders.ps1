@@ -184,6 +184,9 @@ $s3OutSrc  = Join-Path $bridgeDir "V2Stage3OpaqueOut.hlsl"
 $finRrSrc  = Join-Path $bridgeDir "V2FinalizeRrGuides.hlsl"
 $sssSrc    = Join-Path $bridgeDir "V2SkinSss.hlsl"
 $waterSrc  = Join-Path $bridgeDir "V2WaterRefl.hlsl"
+$waterSunSrc = Join-Path $bridgeDir "V2WaterSunShadow.hlsl"
+$camMloSrc = Join-Path $bridgeDir "V2CamMloProbe.hlsl"
+$glassSrc  = Join-Path $bridgeDir "V2GlassRefl.hlsl"
 $gTransSrc = Join-Path $bridgeDir "V2GlassTransPrefilter.hlsl"
 $refAccSrc = Join-Path $bridgeDir "V2RefAccum.hlsl"
 $ommSrc    = Join-Path $bridgeDir "V2BakeOmm.hlsl"
@@ -303,9 +306,9 @@ Invoke-DxcBuild -Name "rtxpt_v2_sync_hdr" -Source $skySrc -Profile "cs_6_6" -Ent
 Invoke-DxcBuild -Name "rtxpt_v2_stage3_opaque_out" -Source $s3OutSrc -Profile $waterProfile -Entry "V2Stage3OpaqueOutCS" -ExtraDefines $waterExtra
 Invoke-DxcBuild -Name "rtxpt_v2_finalize_rr_guides" -Source $finRrSrc -Profile "cs_6_6" -Entry "V2FinalizeRrGuidesCS" -ExtraDefines @("-DPATH_TRACER_MODE=2")
 Invoke-DxcBuild -Name "rtxpt_v2_water_refl" -Source $waterSrc -Profile $waterProfile -Entry "V2WaterReflCS" -ExtraDefines $waterExtra
-Invoke-DxcBuild -Name "rtxpt_v2_water_sun_shadow" -Source $waterSrc -Profile $waterProfile -Entry "V2WaterSunShadowCS" -ExtraDefines $waterExtra
-Invoke-DxcBuild -Name "rtxpt_v2_cam_mlo_probe" -Source $waterSrc -Profile $waterProfile -Entry "V2CamMloProbeCS" -ExtraDefines $waterExtra
-Invoke-DxcBuild -Name "rtxpt_v2_glass_refl" -Source $waterSrc -Profile $waterProfile -Entry "V2GlassReflCS" -ExtraDefines $waterExtra
+Invoke-DxcBuild -Name "rtxpt_v2_water_sun_shadow" -Source $waterSunSrc -Profile $waterProfile -Entry "V2WaterSunShadowCS" -ExtraDefines $waterExtra
+Invoke-DxcBuild -Name "rtxpt_v2_cam_mlo_probe" -Source $camMloSrc -Profile $waterProfile -Entry "V2CamMloProbeCS" -ExtraDefines $waterExtra
+Invoke-DxcBuild -Name "rtxpt_v2_glass_refl" -Source $glassSrc -Profile $waterProfile -Entry "V2GlassReflCS" -ExtraDefines $waterExtra
 Invoke-DxcBuild -Name "rtxpt_v2_glass_trans_mip" -Source $gTransSrc -Profile "cs_6_6" -Entry "V2GlassTransPrefilterMipCS" -ExtraDefines @()
 Invoke-DxcBuild -Name "rtxpt_v2_glass_trans_blur" -Source $gTransSrc -Profile "cs_6_6" -Entry "V2GlassTransBlurCS" -ExtraDefines @()
 Invoke-DxcBuild -Name "rtxpt_v2_water_seabed_denoise" -Source $gTransSrc -Profile "cs_6_6" -Entry "V2WaterSeabedDenoiseCS" -ExtraDefines @()

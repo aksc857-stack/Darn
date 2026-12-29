@@ -7291,6 +7291,12 @@ pub(crate) fn record_glass_reflections(
     } else {
         write_null_raw_srv(device, slot_cpu(3));
     }
+    if let Some(ref cards) = snap.shadow_cards {
+        write_raw_srv(device, &cards.resource, cards.offset, cards.size, slot_cpu(6));
+        list.keep(&cards.resource);
+    } else {
+        write_null_raw_srv(device, slot_cpu(6));
+    }
     if let Some(ref pool) = tlas.positions_pool {
         // SAFETY: live positions pool buffer.
         let pool_sz = unsafe { pool.GetDesc().Width };
@@ -7483,7 +7489,7 @@ pub(crate) fn record_glass_reflections(
                 base_slot,
                 srv_off: 0,
                 mat_tables_off: mat_off,
-                patch_shadow_cards: false,
+                patch_shadow_cards: true,
                 patch_inv_pre_exp: false,
                 local_srv_base: None,
                 patch_live_lights: false,

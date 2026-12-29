@@ -693,7 +693,8 @@ inline bool RageSampleTreeImpostorSurface(
     out bool outHasNormal,
     out float outRoughness,
     out float outTranslucency,
-    out float outAo)
+    out float outAo,
+    uint instIdOverride = 0xFFFFFFFFu)
 {
     outAlb = float3(0.0f, 0.0f, 0.0f);
     outNormalW = float3(0.0f, 0.0f, 1.0f);
@@ -711,7 +712,9 @@ inline bool RageSampleTreeImpostorSurface(
 
     uint attrBytes = 0u;
     t_RageAttributes.GetDimensions(attrBytes);
-    uint instID = t_RageInstances.Load(instanceIndex * 64u + 48u) & 0x00FFFFFFu;
+    uint instID = (instIdOverride != 0xFFFFFFFFu)
+        ? (instIdOverride & 0x00FFFFFFu)
+        : (t_RageInstances.Load(instanceIndex * 64u + 48u) & 0x00FFFFFFu);
     uint entitySlot = (instID >> 10u) & 0x1FFFu;
     uint attrBase = entitySlot * 68u;
     if (attrBase + 52u > attrBytes)
