@@ -955,6 +955,12 @@ fn is_darners(row: &str) -> bool {
     DARNERS.contains(&row) || darner_input::actions::is(row)
 }
 
+/// Rows the window message handler reads itself: the screenshot and Darner's own keys. They work whatever has the keyboard and
+/// mouse, so TrueKeys does not leave them out.
+pub(crate) fn is_own_hotkey(row: &str) -> bool {
+    row == "screenshot" || darner_input::OwnKey::ALL.iter().any(|own| own.line() == row)
+}
+
 fn line_of(row: &str) -> Option<(&'static str, &'static [&'static str])> {
     LINES.iter().copied().find(|(_, rows)| rows.contains(&row))
 }
