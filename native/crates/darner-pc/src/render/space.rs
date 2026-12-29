@@ -183,15 +183,16 @@ impl Drop for OwnedRam {
     }
 }
 
-/// Temporarily reserves (`MEM_RESERVE`, 0 RAM, 0 VRAM) any `MEM_FREE` holes of usable size in
-/// `[card, card + own)` from `start` until the first `MEM_FREE` region of size `>= card + own`.
+/// Temporarily reserves (`MEM_RESERVE`, 0 RAM, 0 VRAM) ALL `MEM_FREE` trap holes of usable size in
+/// `[card, card + own)` across the entire user-mode VA space so WDDM `Map()` cannot land inside
+/// any narrow hole anywhere (regardless of whether WDDM maps low, high, bottom-up, or top-down).
 fn plug_narrow_holes(start: usize, card: u64, own: u64, plugs: &mut Vec<OwnedRam>) {
     let gran = GRANULE as usize;
     let need_one = card as usize;
     let need_both = (card + own) as usize;
     let mut addr = start.max(gran);
-    for _ in 0..8192 {
-        if plugs.len() >= 256 || addr >= 0x7FFF_0000_0000 {
+    for _ in 0..32768 {
+        if plugs.len() >= 1024 || addr >= 0x7FFF_0000_0000 {
             break;
         }
         let mut m = MEMORY_BASIC_INFORMATION::default();
@@ -203,10 +204,8 @@ fn plug_narrow_holes(start: usize, card: u64, own: u64, plugs: &mut Vec<OwnedRam
         if m.State == MEM_FREE {
             let aligned = (m.BaseAddress as usize).next_multiple_of(gran);
             let usable = end.saturating_sub(aligned) & !(gran - 1);
-            if usable >= need_both {
-                break;
-            }
             if usable >= need_one
+                && usable < need_both
                 && let Some(plug) = OwnedRam::alloc(Some(aligned), usable as u64, MEM_RESERVE, PAGE_NOACCESS)
             {
                 plugs.push(plug);
@@ -1663,6 +1662,7 @@ impl Space {
                             self.counts.heaps.fetch_sub(discarded, Relaxed);
                             tracing::info!(
                                 tries = attempts,
+                                plugs = plugs.len(),
                                 card_mib = card >> 20,
                                 own_mib = own >> 20,
                                 "space: frames' data placed on card (top-down vacated)"
@@ -1670,14 +1670,21 @@ impl Space {
                             return Ok((vec![a], Some(ram), card, 0));
                         }
                     }
-                    plug_narrow_holes(target, card, own, &mut plugs);
                 }
                 others.push(a);
             }
+            let last_cpu = others.last().map_or(0, |h| h.cpu);
             let discarded = others.len() as u64 * card;
             drop(others);
             self.counts.heaps.fetch_sub(discarded, Relaxed);
-            tracing::warn!(card_mib = card >> 20, own_mib = own >> 20, tries = max_tries, "space: frames' data fell back to ordinary memory");
+            tracing::warn!(
+                card_mib = card >> 20,
+                own_mib = own >> 20,
+                tries = max_tries,
+                plugs = plugs.len(),
+                last_cpu = format_args!("{last_cpu:#x}"),
+                "space: frames' data fell back to ordinary memory"
+            );
         }
         let fallback = self.heap_of(card + own, cvv::ORDINARY, D3D12_HEAP_FLAG_NONE)?;
         Ok((vec![fallback], None, 0, card + own))
